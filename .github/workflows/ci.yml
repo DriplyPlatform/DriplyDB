@@ -75,7 +75,8 @@ jobs:
   # Coverage-guided fuzz smoke test: one minute per target, from an empty corpus. It
   # catches a target that no longer builds or crashes almost at once; the long runs
   # are done by hand (fuzz/README.md). Linux only: on Windows the binaries need the
-  # MSVC AddressSanitizer DLL on PATH. NOT YET RUN on a CI service (no remote exists).
+  # MSVC AddressSanitizer DLL on PATH. The target is given explicitly: the prebuilt cargo-fuzz
+  # binary is built for musl and otherwise defaults to it, where AddressSanitizer cannot link.
   fuzz-smoke:
     runs-on: ubuntu-latest
     steps:
@@ -92,7 +93,7 @@ jobs:
         run: |
           for target in $(cargo fuzz list); do
             echo "::group::$target"
-            cargo fuzz run "$target" -- -max_total_time=60 -rss_limit_mb=2048
+            cargo fuzz run --target x86_64-unknown-linux-gnu "$target" -- -max_total_time=60 -rss_limit_mb=2048
             echo "::endgroup::"
           done
       - name: Keep crash inputs

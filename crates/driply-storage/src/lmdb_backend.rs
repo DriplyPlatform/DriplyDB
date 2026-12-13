@@ -49,12 +49,70 @@ fn map_err(e: heed::Error) -> Error {
     }
 }
 
+/// Checks an existing LMDB file before it is mapped into memory.
+///
+/// LMDB maps the file and trusts its two meta pages. On Unix, a page the meta page claims
+/// but the file does not contain (a truncated file) is past the end of the file, and
+/// touching it raises SIGBUS, which kills the process instead of returning an error. Seen in
+/// CI on Linux and macOS; Windows does not show it. So the file is refused as
+/// `Corruption` unless both meta pages are present and well formed and the newest one's
+/// last page lies inside the file. This does not catch damage inside the file's length, or a
+/// file truncated by someone else while it is open (threat model T33).
+///
+/// Layout (LMDB data version 1, 64-bit): each page starts with a 16-byte header whose flags
+/// (bytes 10-11) mark a meta page with `P_META` (0x08); the meta data follows: magic at +0,
+/// version at +4, the page size in the free-list database's `md_pad` at +24, `mm_last_pg` at
+/// +120 and `mm_txnid` at +128.
+fn check_existing_file(path: &Path) -> Result<()> {
+    use std::io::Read;
+    const MAGIC: u32 = 0xBEEF_C0DE;
+    const P_META: u16 = 0x08;
+    const HDR: usize = 16;
+    let corrupt = |why: &str| Err(Error::Corruption(format!("not a valid LMDB file: {why}")));
+    let len = match std::fs::metadata(path) {
+        Ok(m) => m.len(),
+        Err(_) => return Ok(()), // missing: LMDB creates it (or reports the error itself)
+    };
+    if len == 0 {
+        return Ok(());
+    }
+    let mut head = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(2 * 65_536).read_to_end(&mut head))
+        .map_err(|e| Error::Io(e.to_string()))?;
+    let u16_at = |b: &[u8], o: usize| b.get(o..o + 2).map(|x| u16::from_le_bytes([x[0], x[1]]));
+    let u32_at = |b: &[u8], o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+    let u64_at = |b: &[u8], o: usize| b.get(o..o + 8).map(|x| u64::from_le_bytes(x.try_into().unwrap()));
+    // (last_pg, txnid) of the meta page at `page`, or None if it is not a meta page.
+    let meta = |page: usize| -> Option<(u64, u64)> {
+        if u16_at(&head, page + 10)? & P_META == 0 || u32_at(&head, page + HDR)? != MAGIC {
+            return None;
+        }
+        Some((u64_at(&head, page + HDR + 120)?, u64_at(&head, page + HDR + 128)?))
+    };
+    let Some(psize) = u32_at(&head, HDR + 24) else { return corrupt("shorter than a meta page") };
+    if !(512..=65_536).contains(&psize) || !psize.is_power_of_two() {
+        return corrupt("bad page size");
+    }
+    let psize = psize as u64;
+    if len < 2 * psize {
+        return corrupt("shorter than its two meta pages");
+    }
+    let (Some(m0), Some(m1)) = (meta(0), meta(psize as usize)) else { return corrupt("missing meta page") };
+    let (last_pg, _) = if m1.1 > m0.1 { m1 } else { m0 };
+    match last_pg.checked_add(1).and_then(|n| n.checked_mul(psize)) {
+        Some(needed) if needed <= len => Ok(()),
+        _ => corrupt("truncated: the file ends before its last page"),
+    }
+}
+
 impl LmdbBackend {
     pub fn open(path: impl AsRef<Path>, opts: BackendOptions) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if !opts.create && !path.exists() {
             return Err(Error::Io(format!("database not found: {}", path.display())));
         }
+        check_existing_file(&path)?;
         let map_size = usize::try_from(opts.max_size_bytes).unwrap_or(usize::MAX);
         let mut flags = EnvFlags::NO_SUB_DIR;
         if opts.durability == Durability::NoSync {
