@@ -240,8 +240,7 @@ fn verify_flag_accepts_healthy_files_and_refuses_damaged_ones() {
             assert_eq!(run(&[], &["put", "c", &format!("id{i}"), &format!("\"{}\"", "x".repeat(300))]).0, 0);
         }
         assert_eq!(run(&["--verify"], &["get", "c", "id7"]).0, 0, "{backend}: a healthy file must open verified");
-        // Release builds only: redb has a debug-only page walk that panics even when verifying.
-        if backend == "redb" && !cfg!(debug_assertions) {
+        if backend == "redb" {
             let mut bytes = std::fs::read(&t.0).unwrap();
             let mut refused = 0;
             for n in 1..20usize {
@@ -260,8 +259,7 @@ fn verify_flag_accepts_healthy_files_and_refuses_damaged_ones() {
 }
 
 /// Small files are verified by default; `--no-verify` turns that off. A byte flipped at
-/// the start of a page is the case a plain open can panic on (release builds only).
-#[cfg(not(debug_assertions))]
+/// the start of a page is the case a plain open can panic on.
 #[test]
 fn small_files_are_verified_by_default() {
     let t = Temp::new("verify-default");
