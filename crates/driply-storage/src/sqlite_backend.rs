@@ -23,6 +23,9 @@ pub struct SqliteBackend {
     path: PathBuf,
     pending_writers: AtomicUsize,
     opts: BackendOptions,
+    /// Name of a registered SQLite VFS to open every connection with; `None` is the default.
+    /// Only the power-loss tests set it (`tests/power_loss_sqlite.rs`).
+    vfs: Option<String>,
 }
 
 fn map_err(e: rusqlite::Error) -> Error {
@@ -42,13 +45,17 @@ fn poisoned<T>(_: T) -> Error {
 }
 
 impl SqliteBackend {
-    fn connect(path: &Path, opts: &BackendOptions, create: bool) -> Result<Connection> {
+    fn connect(path: &Path, opts: &BackendOptions, create: bool, vfs: Option<&str>) -> Result<Connection> {
         let mut flags =
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
         if create {
             flags |= OpenFlags::SQLITE_OPEN_CREATE;
         }
-        let conn = Connection::open_with_flags(path, flags).map_err(map_err)?;
+        let conn = match vfs {
+            None => Connection::open_with_flags(path, flags),
+            Some(name) => Connection::open_with_flags_and_vfs(path, flags, name),
+        }
+        .map_err(map_err)?;
         let sync = match opts.durability {
             Durability::Durable => "FULL",
             Durability::NoSync => "OFF",
@@ -62,11 +69,17 @@ impl SqliteBackend {
     }
 
     pub fn open(path: impl AsRef<Path>, opts: BackendOptions) -> Result<Self> {
+        Self::open_with_vfs(path, opts, None)
+    }
+
+    /// Open with a named SQLite VFS that the caller has registered. For the power-loss tests.
+    #[doc(hidden)]
+    pub fn open_with_vfs(path: impl AsRef<Path>, opts: BackendOptions, vfs: Option<&str>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if !opts.create && !path.exists() {
             return Err(Error::Io(format!("database not found: {}", path.display())));
         }
-        let writer = Self::connect(&path, &opts, opts.create)?;
+        let writer = Self::connect(&path, &opts, opts.create, vfs)?;
         writer
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS kv (k BLOB PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;",
@@ -78,6 +91,7 @@ impl SqliteBackend {
             path,
             pending_writers: AtomicUsize::new(0),
             opts,
+            vfs: vfs.map(str::to_owned),
         })
     }
 }
@@ -114,7 +128,7 @@ impl Backend for SqliteBackend {
         let pooled = self.readers.lock().map_err(poisoned)?.pop();
         let conn = match pooled {
             Some(c) => c,
-            None => Self::connect(&self.path, &self.opts, false)?,
+            None => Self::connect(&self.path, &self.opts, false, self.vfs.as_deref())?,
         };
         // A deferred transaction takes its snapshot at the first read.
         conn.execute_batch("BEGIN").map_err(map_err)?;
