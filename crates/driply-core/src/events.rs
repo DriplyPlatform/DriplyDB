@@ -117,10 +117,13 @@ impl WriteTxn<'_> {
             return Ok(Appended { seq: be_u64(&existing)?, duplicate: true });
         }
         let hkey = head_key(self.ws, sid);
-        let seq = match self.kv.get(&hkey)? {
+        let head = match self.kv.get(&hkey)? {
             Some(b) => be_u64(&b)?,
             None => 0,
-        } + 1;
+        };
+        let seq = head
+            .checked_add(1)
+            .ok_or_else(|| Error::corrupt(format!("stream {stream:?} has no sequence numbers left")))?;
         let body = Value::List(vec![Value::Str(event_id.to_string()), payload.clone()]).encode()?;
         self.put_tracked(&event_key(self.ws, sid, seq), &encode_envelope(seq, &body), None)?;
         self.put_tracked(&id_key, &seq.to_be_bytes(), None)?;

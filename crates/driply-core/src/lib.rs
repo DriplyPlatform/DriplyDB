@@ -580,7 +580,7 @@ impl WriteTxn<'_> {
         let delta = self.delta + added as i64 - removed as i64;
         if added > removed {
             if let Some(quota) = self.quota {
-                let total = used as i64 + delta;
+                let total = i64::try_from(used).unwrap_or(i64::MAX).saturating_add(delta);
                 if total > quota as i64 {
                     return Err(Error::QuotaExhausted(format!(
                         "storage quota of {quota} bytes would be exceeded ({total} bytes)"
@@ -607,7 +607,10 @@ impl WriteTxn<'_> {
 
     fn bump(&mut self, counter: &str) -> Result<u64> {
         let key = meta_key(counter);
-        let next = read_u64(&*self.kv, &key)?.unwrap_or(0) + 1;
+        let next = read_u64(&*self.kv, &key)?
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| Error::corrupt(format!("counter {counter} cannot be incremented")))?;
         write_u64(&mut *self.kv, &key, next)?;
         Ok(next)
     }
@@ -638,7 +641,8 @@ impl WriteTxn<'_> {
                 return Err(Error::conflict(format!("{collection}/{id} is at version {current}, expected {expected}")));
             }
         }
-        let version = current + 1;
+        let version =
+            current.checked_add(1).ok_or_else(|| Error::corrupt(format!("{collection}/{id} has no version left")))?;
         let stored = encode_envelope(version, &value.encode()?);
         self.put_tracked(&key, &stored, old.map(|o| o.len()))?;
         Ok(version)
@@ -675,7 +679,8 @@ impl WriteTxn<'_> {
     /// Atomically and (by default) durably publish every change made in this transaction.
     pub fn commit(mut self) -> Result<()> {
         if self.delta != 0 {
-            let used = (self.used.unwrap_or(0) as i64 + self.delta).max(0) as u64;
+            let used =
+                i64::try_from(self.used.unwrap_or(0)).unwrap_or(i64::MAX).saturating_add(self.delta).max(0) as u64;
             write_u64(&mut *self.kv, &meta_key("used_bytes"), used)?;
         }
         self.kv.commit()
