@@ -4,6 +4,7 @@
 //! through `Db::open` on a real file, and that other engines accept it.
 
 use driply_core::{BackendKind, Db, Durability, Options, Read as _, Value};
+#[cfg(not(debug_assertions))]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 fn temp(tag: &str) -> std::path::PathBuf {
