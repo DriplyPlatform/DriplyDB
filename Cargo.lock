@@ -249,6 +249,7 @@ version = "0.2.0-alpha"
 dependencies = [
  "driply-core",
  "driply-types",
+ "rusqlite",
 ]
 
 [[package]]
