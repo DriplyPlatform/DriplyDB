@@ -16,6 +16,8 @@ libfuzzer-sys = "0.4"
 driply-types = { path = "../crates/driply-types" }
 driply-storage = { path = "../crates/driply-storage" }
 driply-ql = { path = "../crates/driply-ql" }
+# ql_differential runs every query on redb and on SQLite.
+driply-core = { path = "../crates/driply-core", features = ["sqlite"] }
 
 [[bin]]
 name = "ql_parse"
@@ -32,5 +34,11 @@ doc = false
 [[bin]]
 name = "crypto_open"
 path = "fuzz_targets/crypto_open.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "ql_differential"
+path = "fuzz_targets/ql_differential.rs"
 test = false
 doc = false
