@@ -4,7 +4,6 @@
 //! through `Db::open` on a real file, and that other engines accept it.
 
 use driply_core::{BackendKind, Db, Durability, Options, Read as _, Value};
-#[cfg(not(debug_assertions))]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 fn temp(tag: &str) -> std::path::PathBuf {
@@ -42,10 +41,9 @@ fn every_engine_opens_a_healthy_file_with_verification_on() {
     }
 }
 
-/// Release builds only. In a debug build the same bytes are refused far less often
-/// (1 of 40 against 21 of 40 here); the cause is not understood, and redb has debug-only
-/// code that runs at open. Verification is therefore only claimed for release builds.
-#[cfg(not(debug_assertions))]
+/// Runs in debug and release builds, with the same outcome in both (21 of 40 refused,
+/// the rest open with every record intact; see T28 for why debug builds once looked
+/// different).
 #[test]
 fn a_damaged_redb_file_is_refused_not_panicked_when_verified() {
     let p = temp("damage");
@@ -78,10 +76,9 @@ fn a_damaged_redb_file_is_refused_not_panicked_when_verified() {
 /// The first byte of a page says what kind of page it is, and is the byte redb trusts
 /// before it has checked anything. Flip it in every page of a file, one page at a time.
 ///
-/// Release builds only: redb itself contains a walk over all pages that exists only
-/// when `debug_assertions` are on, and it panics on exactly this damage even with
-/// verification requested. So in a debug build, verification is NOT a guarantee.
-#[cfg(not(debug_assertions))]
+/// Runs in debug and release builds. Without verification, a debug build of redb panics
+/// on this damage in a page walk that exists only with `debug_assertions`
+/// (`mark_allocated_page_for_debug`), but an integrity check at open skips that walk.
 #[test]
 fn damage_to_the_first_byte_of_any_page_is_refused_when_verified() {
     let p = temp("pageflip");
