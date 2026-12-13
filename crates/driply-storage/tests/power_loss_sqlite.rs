@@ -16,8 +16,9 @@
 //! Scope, stated plainly: this is the same disk model as the redb test, with the same
 //! simplification (creating and deleting files is treated as durable at once, as if the
 //! directory were always synced). It checks SQLite's WAL protocol as Driply uses it, not
-//! SQLite's other journal modes, a disk that lies about sync, bit rot, or a second power
-//! loss during recovery. The `-shm` file is not kept: SQLite rebuilds it from the WAL.
+//! SQLite's other journal modes, a disk that lies about sync, or bit rot. The `-shm` file
+//! is not kept: SQLite rebuilds it from the WAL. A second power loss, during the session
+//! that recovers the files a first one left, is covered below ("a second power loss").
 
 #![cfg(feature = "sqlite")]
 #![allow(clippy::missing_safety_doc)]
@@ -377,8 +378,21 @@ fn surviving(durable: &[u8], pending: &[Pending], survivors: Survivors, salt: u6
 
 /// The state of both files after the first `upto` events, as a disk that may lie about sync.
 fn replay(events: &[Event], upto: usize, lies: bool) -> (BTreeMap<u8, FileState>, usize, usize) {
+    replay_from(&BTreeMap::new(), events, upto, lies)
+}
+
+/// `replay`, starting from files that are already fully on disk.
+fn replay_from(
+    initial: &BTreeMap<u8, Vec<u8>>,
+    events: &[Event],
+    upto: usize,
+    lies: bool,
+) -> (BTreeMap<u8, FileState>, usize, usize) {
     let key = |k: Kind| k as u8;
-    let mut files: BTreeMap<u8, FileState> = BTreeMap::new();
+    let mut files: BTreeMap<u8, FileState> = initial
+        .iter()
+        .map(|(k, d)| (*k, FileState { exists: true, durable: d.clone(), pending: Vec::new() }))
+        .collect();
     let (mut begun, mut acked) = (0, 0);
     for e in &events[..upto] {
         match e {
@@ -594,6 +608,215 @@ fn report(name: &str, o: &Outcome, at_least: usize) {
         "{name}: too few failure points inside a commit ({}) to mean anything",
         o.mid_commit
     );
+}
+
+// ------------------------------ a second power loss ------------------------------
+//
+// Take a set of files the first power cut could have left, write them to disk, and run a
+// second session on them through the recording file layer: SQLite opens them (its
+// recovery rebuilds the WAL index from the surviving WAL), everything is read, one more
+// commit is made (key [2, 0]) and the database is closed (closing checkpoints the WAL into
+// the main file and deletes it). Then, for every point of the SECOND log, the files a power
+// cut could leave are rebuilt from the first set (now fully on the platter) plus any subset
+// of the second session's unsynced writes, and SQLite reopens them. The rules: the first
+// run's rules still hold; the state the second session read is the state found (recovery
+// never changes what it recovered); the second session's commit is all or nothing, and
+// present once acknowledged (durable mode).
+
+const AFTER: &[u8] = &[2, 0];
+
+/// The surviving files of the first cut, as bytes (only files that exist).
+fn first_cut_files(files: &BTreeMap<u8, FileState>, survivors: Survivors) -> BTreeMap<u8, Vec<u8>> {
+    files
+        .iter()
+        .filter(|(_, f)| f.exists)
+        .map(|(k, f)| (*k, surviving(&f.durable, &f.pending, survivors, *k as u64)))
+        .collect()
+}
+
+fn put_files(dir: &Dir, files: &BTreeMap<u8, Vec<u8>>) {
+    let as_state =
+        files.iter().map(|(k, d)| (*k, FileState { exists: true, durable: d.clone(), pending: Vec::new() })).collect();
+    write_files(dir, &as_state, Survivors::None);
+}
+
+struct SecondSession {
+    events: Vec<Event>,
+    /// What the second session read after recovery.
+    observed: State,
+}
+
+/// Run the second session on `files` through the recording VFS `vfs`.
+fn record_second(
+    vfs: &str,
+    log: &Log,
+    dir: &Dir,
+    files: &BTreeMap<u8, Vec<u8>>,
+    durability: Durability,
+) -> Option<SecondSession> {
+    put_files(dir, files);
+    log.lock().unwrap().clear();
+    let backend = SqliteBackend::open_with_vfs(dir.db(), options(durability), Some(vfs)).ok()?;
+    let observed = read_all(&backend).ok()?;
+    log.lock().unwrap().push(Event::CommitBegins);
+    let mut w = backend.write().ok()?;
+    w.put(AFTER, b"after").ok()?;
+    w.commit().ok()?;
+    log.lock().unwrap().push(Event::CommitAcknowledged);
+    drop(backend);
+    let events = std::mem::take(&mut *log.lock().unwrap());
+    Some(SecondSession { events, observed })
+}
+
+fn check_second(
+    dir: &Dir,
+    allowed: &[State],
+    first: (usize, usize),
+    second: (usize, usize),
+    observed: &State,
+    durability: Durability,
+) -> Result<(), String> {
+    let (begun1, acked1) = first;
+    let (begun2, acked2) = second;
+    let backend = match std::panic::catch_unwind(|| SqliteBackend::open(dir.db(), options(durability))) {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => return if acked1 == 0 && acked2 == 0 { Ok(()) } else { Err(format!("cannot reopen: {e}")) },
+        Err(_) => return Err("PANIC while reopening".into()),
+    };
+    let mut state = read_all(&backend).map_err(|e| format!("cannot read after reopening: {e}"))?;
+    match state.remove(AFTER) {
+        Some(v) if v.as_slice() != b"after" => return Err("the second session's commit is torn".into()),
+        Some(_) if begun2 == 0 => return Err("a commit that never started is present".into()),
+        None if acked2 > 0 && durability == Durability::Durable => {
+            return Err("the second session's acknowledged commit is lost".into())
+        }
+        _ => {}
+    }
+    let lowest = if durability == Durability::Durable { acked1 } else { 0 };
+    let highest = begun1.min(allowed.len() - 1);
+    if !(lowest..=highest).any(|k| allowed[k] == state) {
+        return Err(format!(
+            "state of {} keys matches no whole number of the first run's commits between {lowest} and {highest}",
+            state.len()
+        ));
+    }
+    if state != *observed {
+        return Err(format!("recovery read {} keys, after the second cut {} are found", observed.len(), state.len()));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct SecondOutcome {
+    violations: Vec<String>,
+    first_sets: usize,
+    second_points: usize,
+    files: usize,
+    /// Second-cut points inside the second session's commit.
+    inside_commit: usize,
+    /// Second-cut points after the commit was acknowledged (inside the closing checkpoint).
+    inside_close: usize,
+    /// Second sessions whose recovery found WAL frames to replay (a WAL file was present).
+    with_wal: usize,
+}
+
+fn explore_second(durability: Durability, lies_second: bool, first_step: usize, variants: u64) -> SecondOutcome {
+    let events = record_workload(durability);
+    let allowed = states(&workload());
+    let (vfs, log) = register_vfs();
+    let rec_dir = Dir::new("second-record");
+    let dir = Dir::new("second-replay");
+    let mut o = SecondOutcome::default();
+    for upto in (0..=events.len()).step_by(first_step).chain([events.len()]) {
+        let (files1, begun1, acked1) = replay(&events, upto, false);
+        for s1 in [Survivors::None, Survivors::All, Survivors::Random(upto as u64 * 7919 + 1)] {
+            let first = first_cut_files(&files1, s1);
+            if !first.contains_key(&(Kind::Db as u8)) {
+                continue; // nothing was ever created
+            }
+            let Some(second) = record_second(&vfs, &log, &rec_dir, &first, durability) else {
+                if acked1 > 0 {
+                    o.violations
+                        .push(format!("first cut after event {upto} ({s1:?}): the second session could not run"));
+                }
+                continue;
+            };
+            o.first_sets += 1;
+            o.with_wal += usize::from(first.get(&(Kind::Wal as u8)).is_some_and(|w| w.len() > 32));
+            for upto2 in 0..=second.events.len() {
+                let (files2, begun2, acked2) = replay_from(&first, &second.events, upto2, lies_second);
+                o.second_points += 1;
+                o.inside_commit += usize::from(begun2 > acked2);
+                o.inside_close += usize::from(acked2 > 0 && upto2 < second.events.len());
+                let mut all = vec![Survivors::None, Survivors::All];
+                all.extend((0..variants).map(|v| Survivors::Random((upto * 1000 + upto2) as u64 * 31 + v)));
+                for s2 in all {
+                    o.files += 1;
+                    write_files(&dir, &files2, s2);
+                    if let Err(why) =
+                        check_second(&dir, &allowed, (begun1, acked1), (begun2, acked2), &second.observed, durability)
+                    {
+                        o.violations.push(format!(
+                            "first cut after event {upto} ({s1:?}), second cut after event {upto2} of {} ({s2:?}): {why}",
+                            second.events.len()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    o
+}
+
+fn report_second(name: &str, o: &SecondOutcome) {
+    eprintln!(
+        "{name}: {} first-cut file sets reopened ({} with a WAL to recover), {} second-cut points ({} inside the next commit, {} inside the closing checkpoint), {} file sets checked, {} violations",
+        o.first_sets,
+        o.with_wal,
+        o.second_points,
+        o.inside_commit,
+        o.inside_close,
+        o.files,
+        o.violations.len()
+    );
+}
+
+fn assert_second(name: &str, o: &SecondOutcome) {
+    report_second(name, o);
+    assert!(
+        o.violations.is_empty(),
+        "{name}: {} violations, first: {:#?}",
+        o.violations.len(),
+        &o.violations[..o.violations.len().min(5)]
+    );
+    assert!(o.with_wal >= 10, "{name}: only {} second sessions had a WAL to recover", o.with_wal);
+    assert!(
+        o.inside_commit >= 20 && o.inside_close >= 20,
+        "{name}: too few second cuts inside the commit or the checkpoint"
+    );
+}
+
+#[test]
+fn a_second_power_loss_after_recovery_keeps_whole_commits() {
+    let (step, variants) = if cfg!(debug_assertions) { (12, 1) } else { (1, 2) };
+    let o = explore_second(Durability::Durable, false, step, variants);
+    assert_second("sqlite durable, second power loss", &o);
+}
+
+#[test]
+fn a_second_power_loss_after_recovery_without_sync_is_never_corrupt() {
+    let (step, variants) = if cfg!(debug_assertions) { (12, 1) } else { (1, 2) };
+    let o = explore_second(Durability::NoSync, false, step, variants);
+    assert_second("sqlite no sync, second power loss", &o);
+}
+
+/// The second-session check must be able to fail: on a disk that ignores sync during the
+/// second session, its acknowledged commit is lost.
+#[test]
+fn the_second_power_loss_check_notices_a_disk_that_lies_about_sync() {
+    let o = explore_second(Durability::Durable, true, if cfg!(debug_assertions) { 30 } else { 9 }, 1);
+    report_second("sqlite, lying disk in the second session", &o);
+    assert!(!o.violations.is_empty(), "a disk that ignores sync in the second session went unnoticed");
 }
 
 #[test]
