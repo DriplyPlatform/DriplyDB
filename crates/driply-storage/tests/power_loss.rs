@@ -399,6 +399,71 @@ fn open_and_read(image: Vec<u8>) -> Result<State, String> {
     read_all(&*backend)
 }
 
+/// Like `open_and_read`, but redb verifies the checksum of every page on open.
+fn open_verified_and_read(image: Vec<u8>) -> Result<State, String> {
+    let db = redb::Database::builder()
+        .set_check_integrity_on_open(true)
+        .create_with_backend(PowerBackend(Disk::new(image, None, false)))
+        .map_err(|e| e.to_string())?;
+    let backend = RedbBackend::from_database(db, "simulated.drip".into(), options(Durability::Durable))
+        .map_err(|e| e.to_string())?;
+    read_all(&backend)
+}
+
+/// Random damage to a valid file, the same cases for every strategy.
+fn damage(valid: &[u8], rng: &mut Rng) -> (Vec<u8>, usize) {
+    let mut img = valid.to_vec();
+    let how = rng.below(4);
+    match how {
+        0 => (0..1 + rng.below(8)).for_each(|_| {
+            let at = rng.below(img.len());
+            img[at] ^= 1 << rng.below(8);
+        }),
+        1 => (0..1 + rng.below(8)).for_each(|_| {
+            let at = rng.below(16_384.min(img.len()));
+            img[at] ^= 1 << rng.below(8);
+        }),
+        2 => img.truncate(rng.below(img.len())),
+        _ => {
+            let at = rng.below(img.len());
+            let end = (at + 1 + rng.below(SECTOR * 4)).min(img.len());
+            img[at..end].fill(0);
+        }
+    }
+    (img, how)
+}
+
+/// The prototype for T28: with verification on open, damage is refused with an error and
+/// never panics or aborts. The same 3000 damaged files that crash a plain open are used.
+/// A file may still open when the damage fell in unused space or a slack byte; then the
+/// contents must be exactly the original, because every used page has a checksum.
+#[test]
+fn verified_open_refuses_every_damaged_file() {
+    let (disk, _) = run_workload(None, false, Durability::Durable, None);
+    let valid = disk.0.lock().unwrap().view.clone();
+    assert!(open_verified_and_read(valid.clone()).is_ok(), "the undamaged file must pass verification");
+    let expected = states(&workload()).pop().unwrap();
+    let mut rng = Rng(0xBAD);
+    let (mut refused, mut intact, mut wrong, mut panics) = (0, 0, Vec::new(), Vec::new());
+    for case in 0..3000 {
+        let (img, how) = damage(&valid, &mut rng);
+        match catch_unwind(AssertUnwindSafe(|| open_verified_and_read(img))) {
+            Err(_) => panics.push(format!("case {case} (kind {how})")),
+            Ok(Err(_)) => refused += 1,
+            Ok(Ok(state)) if state == expected => intact += 1,
+            Ok(Ok(_)) => wrong.push(format!("case {case} (kind {how})")),
+        }
+    }
+    eprintln!(
+        "verified open: {refused} refused, {intact} opened with intact contents, {} wrong data, {} panics",
+        wrong.len(),
+        panics.len()
+    );
+    assert!(wrong.is_empty(), "verified open returned WRONG DATA for {:?}", &wrong[..wrong.len().min(5)]);
+    assert!(panics.is_empty(), "verified open panicked for {:?}", &panics[..panics.len().min(5)]);
+    assert!(refused > 1000, "too few refusals ({refused}): the damage may not be reaching used pages");
+}
+
 /// A damaged file must be refused with an error, never take the process down. This is
 /// not about power loss as such: it is what an application sees if a disk misbehaves.
 /// Random single-byte flips (anywhere, and in the header region), truncations and
@@ -413,24 +478,7 @@ fn damaged_redb_files_are_refused_not_panicked() {
     let (mut panics, mut refused, mut opened_with_other_data) = (Vec::new(), 0, 0);
     let expected = states(&workload()).pop().unwrap();
     for case in 0..3000 {
-        let mut img = valid.clone();
-        let how = rng.below(4);
-        match how {
-            0 => (0..1 + rng.below(8)).for_each(|_| {
-                let at = rng.below(img.len());
-                img[at] ^= 1 << rng.below(8);
-            }),
-            1 => (0..1 + rng.below(8)).for_each(|_| {
-                let at = rng.below(16_384.min(img.len()));
-                img[at] ^= 1 << rng.below(8);
-            }),
-            2 => img.truncate(rng.below(img.len())),
-            _ => {
-                let at = rng.below(img.len());
-                let end = (at + 1 + rng.below(SECTOR * 4)).min(img.len());
-                img[at..end].fill(0);
-            }
-        }
+        let (img, how) = damage(&valid, &mut rng);
         if std::env::var("POWER_LOSS_TRACE").is_ok() {
             eprintln!("TRACE case {case} kind {how}");
         }
@@ -450,4 +498,48 @@ fn damaged_redb_files_are_refused_not_panicked() {
         panics.len(),
         &panics[..panics.len().min(5)]
     );
+}
+
+/// Cost of verification on open, measured on real files. Run by hand:
+/// `cargo test --release -p driply-storage --test power_loss -- --ignored --nocapture verify_cost`
+#[test]
+#[ignore = "timing measurement, run by hand"]
+fn verify_cost() {
+    use std::time::Instant;
+    for mib in [10usize, 100, 500, 1000] {
+        let path = std::env::temp_dir().join(format!("driply-verify-cost-{}-{mib}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let db = redb::Database::create(&path).unwrap();
+            let table: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("kv");
+            let value = vec![7u8; 1024];
+            let per_txn = 4096; // 4 MiB a commit
+            for t in 0..(mib * 256 / per_txn).max(1) {
+                let mut w = db.begin_write().unwrap();
+                w.set_durability(redb::Durability::None).unwrap();
+                {
+                    let mut tb = w.open_table(table).unwrap();
+                    for i in 0..per_txn {
+                        tb.insert(((t * per_txn + i) as u64).to_be_bytes().as_slice(), value.as_slice()).unwrap();
+                    }
+                }
+                w.commit().unwrap();
+            }
+            let w = db.begin_write().unwrap();
+            w.commit().unwrap(); // a durable commit ends the run
+        }
+        let size = std::fs::metadata(&path).unwrap().len() >> 20;
+        let time = |verify: bool| {
+            let start = Instant::now();
+            let db = redb::Database::builder().set_check_integrity_on_open(verify).create(&path).unwrap();
+            let t = start.elapsed();
+            drop(db);
+            t
+        };
+        let plain = time(false);
+        let verified = time(true);
+        let verified_again = time(true);
+        eprintln!("{size} MiB file: plain open {plain:?}, verified open {verified:?} / {verified_again:?}");
+        let _ = std::fs::remove_file(&path);
+    }
 }

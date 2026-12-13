@@ -14,7 +14,7 @@ use serde_json::{json, Value as Json};
 use std::io::Write;
 
 const USAGE: &str = "\
-usage: driply [--backend redb|sqlite|lmdb] [--cache-mib N] [--key-file FILE | --passphrase-env VAR] <DB> <command> [args]
+usage: driply [--backend redb|sqlite|lmdb] [--cache-mib N] [--verify] [--key-file FILE | --passphrase-env VAR] <DB> <command> [args]
        driply keygen <key-file>
 
 --backend chooses the engine for a NEW database (default redb). An existing
@@ -22,6 +22,11 @@ file always opens with the engine that wrote it.
 
 --cache-mib sets the page cache of redb and SQLite in MiB (default 32). More helps
 reads when the hot data is bigger than the cache; it costs that much memory.
+
+--verify checks every page of the file when opening it (redb only; other engines
+ignore it). A damaged file is then refused with an error instead of possibly
+crashing the process. It reads the whole file: about 1.3 s per GiB when the file is
+in the OS cache, disk speed otherwise.
 
 Encryption at rest. Giving --key-file or --passphrase-env creates a NEW database
 encrypted, and is required to open an encrypted one. A key file holds 32 raw bytes
@@ -380,6 +385,11 @@ fn main() {
     let mut options = Options::default();
     // Leading flags, in any order.
     loop {
+        if args.first() == Some(&"--verify") {
+            options.verify_on_open = true;
+            args.drain(..1);
+            continue;
+        }
         match args.first().copied() {
             Some("--backend") => match args.get(1).map(|v| BackendKind::parse(v)) {
                 Some(Ok(kind)) => options.backend = kind,

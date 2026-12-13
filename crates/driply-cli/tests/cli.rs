@@ -225,3 +225,36 @@ fn cache_mib_is_validated_and_does_not_change_results() {
         assert!(err.contains("--cache-mib needs"), "{err}");
     }
 }
+
+/// `--verify` opens a healthy file on every engine, and refuses a damaged redb file
+/// with an error exit instead of crashing (docs/threat-model.md T28).
+#[test]
+fn verify_flag_accepts_healthy_files_and_refuses_damaged_ones() {
+    for backend in ["redb", "sqlite", "lmdb"] {
+        let t = Temp::new(&format!("verify-{backend}"));
+        let run = |extra: &[&str], cmd: &[&str]| {
+            let out = Command::new(BIN).args(["--backend", backend]).args(extra).arg(&t.0).args(cmd).output().unwrap();
+            (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+        for i in 0..200 {
+            assert_eq!(run(&[], &["put", "c", &format!("id{i}"), &format!("\"{}\"", "x".repeat(300))]).0, 0);
+        }
+        assert_eq!(run(&["--verify"], &["get", "c", "id7"]).0, 0, "{backend}: a healthy file must open verified");
+        // Release builds only: redb has a debug-only page walk that panics even when verifying.
+        if backend == "redb" && !cfg!(debug_assertions) {
+            let mut bytes = std::fs::read(&t.0).unwrap();
+            let mut refused = 0;
+            for n in 1..20usize {
+                let original = bytes.clone();
+                let at = bytes.len() * n / 20;
+                bytes[at] ^= 0x40;
+                std::fs::write(&t.0, &bytes).unwrap();
+                let (code, err) = run(&["--verify"], &["get", "c", "id7"]);
+                assert!(code == 0 || code == 1, "damage at {at}: exit {code} (a crash?) {err}");
+                refused += usize::from(code == 1);
+                bytes = original;
+            }
+            assert!(refused > 5, "only {refused} of 19 damaged copies were refused");
+        }
+    }
+}

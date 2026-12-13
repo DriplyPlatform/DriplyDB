@@ -41,6 +41,7 @@ impl RedbBackend {
         }
         let mut builder = redb::Database::builder();
         builder.set_cache_size(opts.cache_bytes);
+        builder.set_check_integrity_on_open(opts.verify_on_open);
         // `create` opens an existing database, or initializes a missing or empty file.
         let db = if opts.create { builder.create(&path) } else { builder.open(&path) }.map_err(map_err)?;
         Self::from_database(db, path, opts)

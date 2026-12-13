@@ -173,6 +173,11 @@ pub struct BackendOptions {
     /// Encrypt values at rest. See [`Encryption`]. `None` opens a plaintext database;
     /// opening an encrypted one without a key is refused.
     pub encryption: Option<Encryption>,
+    /// Check the integrity of the whole file when opening it, so that a damaged file is
+    /// refused with `corruption` instead of risking a panic later (docs/threat-model.md
+    /// T28). Reads the entire file: about 1.3 s per GiB with the file in the OS cache,
+    /// disk speed otherwise. Only redb implements it; SQLite and LMDB ignore it.
+    pub verify_on_open: bool,
 }
 
 impl Default for BackendOptions {
@@ -184,6 +189,7 @@ impl Default for BackendOptions {
             durability: Durability::Durable,
             max_size_bytes: 16 * 1024 * 1024 * 1024,
             encryption: None,
+            verify_on_open: false,
         }
     }
 }

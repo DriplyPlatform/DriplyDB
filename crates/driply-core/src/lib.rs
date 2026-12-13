@@ -58,6 +58,9 @@ pub struct Options {
     /// this is set; an existing encrypted database needs it to open; an existing
     /// plaintext database is refused rather than silently treated as encrypted.
     pub encryption: Option<Encryption>,
+    /// Verify every page of the file on open (redb only). See
+    /// `driply_storage::BackendOptions::verify_on_open`.
+    pub verify_on_open: bool,
 }
 
 impl Default for Options {
@@ -73,6 +76,7 @@ impl Default for Options {
             durability: b.durability,
             max_size_bytes: b.max_size_bytes,
             encryption: None,
+            verify_on_open: b.verify_on_open,
         }
     }
 }
@@ -186,6 +190,7 @@ impl Db {
             durability: options.durability,
             max_size_bytes: options.max_size_bytes,
             encryption: options.encryption.clone(),
+            verify_on_open: options.verify_on_open,
         }
     }
 
