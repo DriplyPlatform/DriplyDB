@@ -690,3 +690,312 @@ fn quota_accounting_is_identical_with_encryption_on_every_backend() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Backup (DRIP-003, DRIP-008)
+// ---------------------------------------------------------------------------
+//
+// `backup` promises one consistent point-in-time copy, taken while writers keep
+// committing. Three things are checked, on every backend:
+//   1. After random histories (records, events, checkpoints, tasks, trims, consumer
+//      offsets) a backup holds exactly the key space of its source at that moment,
+//      byte for byte, and stays that way while the source moves on. Conversion to
+//      another key, or to and from plaintext, changes only the encryption.
+//   2. While a writer commits transactions that each touch several keys, every backup
+//      equals the state after exactly some number of whole transactions (never a torn
+//      mix), and some backups were taken while the writer was running.
+//   3. A backup refuses to overwrite, and the copy is independent of the original.
+
+/// Every key and value from 0x00 up to (not including) 0xFF, as `backup` copies them.
+type Dump = BTreeMap<Vec<u8>, Vec<u8>>;
+
+fn dump(db: &Db) -> Dump {
+    let r = db.read().unwrap();
+    let mut out = BTreeMap::new();
+    let (mut start, end) = (vec![0u8], vec![0xFFu8]);
+    loop {
+        let page = r.kv().scan(&start, &end, 1000, false).unwrap();
+        out.extend(page.iter().cloned());
+        match page.last() {
+            Some((k, _)) if page.len() == 1000 => {
+                start = k.clone();
+                start.push(0);
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+fn reopen(t: &Temp, options: &Options) -> Db {
+    Db::open(&t.0, Options { create: false, ..options.clone() }).unwrap()
+}
+
+fn run_backup_history(kind: BackendKind, encrypted: bool, seed: u64, steps: usize) {
+    let tag = format!("b{seed}{}", if encrypted { "e" } else { "p" });
+    let src = Temp::new(kind, &format!("{tag}s"));
+    let options = Options {
+        backend: kind,
+        durability: Durability::NoSync,
+        max_size_bytes: 256 * 1024 * 1024,
+        encryption: encrypted.then(|| Encryption::raw_key([8; 32])),
+        ..Options::default()
+    };
+    let db = Db::open(&src.0, options.clone()).unwrap();
+    let mut rng = Rng(seed.wrapping_mul(0xD6E8_FEB8_6659_FD93) | 1);
+    let mut taken: Vec<(Temp, Dump, Options)> = Vec::new();
+    let mut consumers_used = false;
+
+    for step in 0..steps {
+        let ctx = format!("{} encrypted={encrypted} seed={seed} step={step}", kind.as_str());
+        match rng.below(10) {
+            0 => {
+                let (s, c) = (rng.pick(&STREAMS), rng.pick(&["w1", "w2"]));
+                let seq = rng.below(6) as u64;
+                let _ = db.update(|t| {
+                    if rng.below(4) == 0 {
+                        t.reset_consumer(s, c, seq)
+                    } else {
+                        t.ack(s, c, seq).map(|_| ())
+                    }
+                });
+                consumers_used = true;
+            }
+            1 => {
+                let (s, e) = (rng.pick(&STREAMS), rng.below(6) as u64);
+                let _ = db.update(|t| t.trim(s, e, false));
+            }
+            _ => {
+                let ops: Vec<Op> = (0..1 + rng.below(3)).map(|_| random_op(&mut rng)).collect();
+                let _ = db.update(|t| {
+                    for op in &ops {
+                        apply(t, op)?;
+                    }
+                    Ok(())
+                });
+            }
+        }
+        if step % 25 == 24 {
+            let copy = Temp::new(kind, &format!("{tag}c{step}"));
+            let expected = dump(&db);
+            let copied = db.backup(&copy.0).unwrap();
+            assert_eq!(copied as usize, expected.len(), "{ctx}: backup reported a different number of pairs");
+            let opened = reopen(&copy, &options);
+            assert_eq!(dump(&opened), expected, "{ctx}: backup differs from its source");
+            assert_eq!(opened.info().unwrap().logical_bytes, db.info().unwrap().logical_bytes, "{ctx}: size differs");
+            drop(opened);
+
+            // Conversion changes only how the file is protected.
+            let other = if encrypted { None } else { Some(Encryption::raw_key([9; 32])) };
+            let conv = Temp::new(kind, &format!("{tag}v{step}"));
+            db.backup_with(&conv.0, other.clone()).unwrap();
+            let conv_options = Options { encryption: other, ..options.clone() };
+            assert_eq!(dump(&reopen(&conv, &conv_options)), expected, "{ctx}: converted backup differs");
+            if encrypted {
+                // Opening the converted copy as if it were still encrypted must be refused or empty-handed.
+                assert_eq!(
+                    Db::open(&conv.0, Options { create: false, ..options.clone() }).err().map(|e| e.code()),
+                    Some("invalid_input"),
+                    "{ctx}: a key given for a plaintext copy must be refused"
+                );
+            }
+            taken.push((copy, expected, options.clone()));
+        }
+    }
+    assert!(consumers_used && taken.len() >= steps / 25 - 1, "backup history did not run as intended");
+
+    // The copies were taken at different times and must not have moved since.
+    for (i, (copy, expected, opts)) in taken.iter().enumerate() {
+        assert_eq!(
+            &dump(&reopen(copy, opts)),
+            expected,
+            "{} seed={seed}: backup {i} changed after it was taken",
+            kind.as_str()
+        );
+    }
+    // A copy is its own database: writing to it must not reach the source.
+    if let Some((copy, _, opts)) = taken.last() {
+        let before = dump(&db);
+        let c = reopen(copy, opts);
+        c.put("only_in_copy", "x", &Value::Int(1)).unwrap();
+        drop(c);
+        assert_eq!(dump(&db), before, "writing to a backup changed the source");
+    }
+    // Refuses to overwrite, and leaves the existing file alone.
+    let (existing, _, _) = &taken[0];
+    let before = std::fs::read(&existing.0).unwrap();
+    assert_eq!(db.backup(&existing.0).unwrap_err().code(), "invalid_input");
+    assert_eq!(std::fs::read(&existing.0).unwrap(), before, "a refused backup modified the target");
+}
+
+#[test]
+fn backups_equal_their_source_after_random_histories() {
+    for kind in BackendKind::available() {
+        for encrypted in [false, true] {
+            for seed in [1, 2, 3] {
+                run_backup_history(kind, encrypted, seed, 150);
+            }
+        }
+    }
+}
+
+/// What the database must hold after exactly `k` whole writer transactions.
+fn expected_after(k: u64) -> (BTreeMap<String, i64>, u64) {
+    let mut records = BTreeMap::new();
+    for i in 1..=k {
+        records.insert(format!("k{}", i % 5), i as i64);
+    }
+    if k > 0 {
+        records.insert("ctr".to_string(), k as i64);
+    }
+    (records, k)
+}
+
+fn check_consistent(db: &Db, ctx: &str) -> u64 {
+    let r = db.read().unwrap();
+    let k = r.get("c", "ctr").unwrap().map_or(0, |rec| match rec.value {
+        Value::Int(i) => i as u64,
+        other => panic!("{ctx}: counter is {other:?}"),
+    });
+    let (want_records, want_events) = expected_after(k);
+    let got: BTreeMap<String, i64> = r
+        .scan("c", None, 100)
+        .unwrap()
+        .into_iter()
+        .map(|rec| match rec.value {
+            Value::Int(i) => (rec.id, i),
+            other => panic!("{ctx}: unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(got, want_records, "{ctx}: records are not the state after {k} whole transactions (torn snapshot)");
+    assert_eq!(r.stream_head("log").unwrap(), want_events, "{ctx}: event head disagrees with the counter {k}");
+    let events = r.events("log", 0, 100_000).unwrap();
+    assert_eq!(events.len() as u64, k, "{ctx}: wrong number of events for counter {k}");
+    for (i, e) in events.iter().enumerate() {
+        assert_eq!((e.seq, e.event_id.as_str()), (i as u64 + 1, format!("e{}", i + 1).as_str()), "{ctx}");
+    }
+    k
+}
+
+fn backups_taken_while_writing(kind: BackendKind, encrypted: bool) {
+    use std::sync::atomic::AtomicBool;
+    let src = Temp::new(kind, if encrypted { "wre" } else { "wrp" });
+    let options = Options {
+        backend: kind,
+        durability: Durability::NoSync,
+        max_size_bytes: 256 * 1024 * 1024,
+        encryption: encrypted.then(|| Encryption::raw_key([10; 32])),
+        ..Options::default()
+    };
+    let db = Db::open(&src.0, options.clone()).unwrap();
+    // Enough filler that a backup needs several pages, so the writer can commit between
+    // them: a copy that did not use one snapshot throughout would then be torn.
+    db.update(|t| {
+        for i in 0..2500 {
+            t.put("fill", &format!("f{i:05}"), &Value::Int(i))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let stop = AtomicBool::new(false);
+    let written = AtomicUsize::new(0);
+    let mut seen: Vec<u64> = Vec::new();
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut i = 0u64;
+            // Capped: every backup copies every event so far, so an unbounded writer would
+            // make each backup slower than the last.
+            while !stop.load(Ordering::Relaxed) && i < 2000 {
+                i += 1;
+                db.update(|t| {
+                    t.put("c", &format!("k{}", i % 5), &Value::Int(i as i64))?;
+                    t.append("log", &format!("e{i}"), &Value::Int(i as i64))?;
+                    t.put("c", "ctr", &Value::Int(i as i64))?;
+                    Ok(())
+                })
+                .unwrap();
+                written.store(i as usize, Ordering::Relaxed);
+            }
+        });
+        // Wait for the writer to get going, then take backups until several have
+        // been captured with the writer still running.
+        while written.load(Ordering::Relaxed) < 50 {
+            std::thread::yield_now();
+        }
+        for n in 0..8 {
+            let copy = Temp::new(kind, &format!("wr{encrypted}{n}"));
+            db.backup(&copy.0).unwrap();
+            let c = reopen(&copy, &options);
+            let k = check_consistent(&c, &format!("{} encrypted={encrypted} backup {n}", kind.as_str()));
+            seen.push(k);
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    let finished = check_consistent(&db, "the source after the writer stopped");
+    assert!(seen.windows(2).all(|w| w[0] <= w[1]), "later backups hold less than earlier ones: {seen:?}");
+    assert!(
+        seen.iter().any(|&k| k > 0 && k < finished),
+        "no backup was taken while writes were in flight: {seen:?} of {finished}"
+    );
+}
+
+#[test]
+fn backups_taken_while_writers_commit_are_never_torn() {
+    for kind in BackendKind::available() {
+        backups_taken_while_writing(kind, false);
+        backups_taken_while_writing(kind, true);
+    }
+}
+
+/// `backup` copies a thousand pairs at a time. Sizes either side of every page boundary
+/// must come out whole, including exactly one and two full pages.
+#[test]
+fn backups_are_whole_across_page_boundaries() {
+    for kind in BackendKind::available() {
+        for encrypted in [false, true] {
+            let src = Temp::new(kind, if encrypted { "pgE" } else { "pgP" });
+            let options = Options {
+                backend: kind,
+                durability: Durability::NoSync,
+                max_size_bytes: 256 * 1024 * 1024,
+                encryption: encrypted.then(|| Encryption::raw_key([11; 32])),
+                ..Options::default()
+            };
+            let db = Db::open(&src.0, options.clone()).unwrap();
+            let mut made = 0;
+            // Total pairs to aim for, each added one record at a time from the base size.
+            for target in [999usize, 1000, 1001, 1999, 2000, 2001, 3500] {
+                loop {
+                    let have = dump(&db).len();
+                    if have >= target {
+                        assert_eq!(have, target, "{}: could not land on {target} pairs (had {have})", kind.as_str());
+                        break;
+                    }
+                    db.update(|t| {
+                        for _ in have..target.min(have + 200) {
+                            made += 1;
+                            t.put("pg", &format!("p{made:06}"), &Value::Int(made as i64))?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                let copy = Temp::new(kind, &format!("pgc{target}{encrypted}"));
+                let copied = db.backup(&copy.0).unwrap();
+                assert_eq!(
+                    copied as usize,
+                    target,
+                    "{} encrypted={encrypted}: pairs reported for {target}",
+                    kind.as_str()
+                );
+                assert_eq!(
+                    dump(&reopen(&copy, &options)),
+                    dump(&db),
+                    "{} encrypted={encrypted}: backup of {target} pairs",
+                    kind.as_str()
+                );
+            }
+        }
+    }
+}
