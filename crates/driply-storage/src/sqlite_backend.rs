@@ -85,6 +85,10 @@ impl SqliteBackend {
         if !opts.create && !path.exists() {
             return Err(Error::Io(format!("database not found: {}", path.display())));
         }
+        if vfs.is_none() {
+            // A custom VFS decides where files live; only the default one uses `path` as is.
+            crate::owner_only::prepare(BackendKind::Sqlite, &path, &opts)?;
+        }
         let writer = Self::connect(&path, &opts, opts.create, vfs)?;
         writer
             .execute_batch(

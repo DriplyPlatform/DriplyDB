@@ -39,6 +39,7 @@ impl RedbBackend {
         if !opts.create && !path.exists() {
             return Err(Error::Io(format!("database not found: {}", path.display())));
         }
+        crate::owner_only::prepare(BackendKind::Redb, &path, &opts)?;
         let mut builder = redb::Database::builder();
         builder.set_cache_size(opts.cache_bytes);
         builder.set_check_integrity_on_open(opts.verify_on_open);

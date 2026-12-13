@@ -15,6 +15,7 @@ mod crypto;
 mod encrypted_backend;
 #[cfg(feature = "lmdb")]
 mod lmdb_backend;
+pub mod owner_only;
 mod redb_backend;
 #[cfg(feature = "sqlite")]
 mod sqlite_backend;
@@ -181,6 +182,11 @@ pub struct BackendOptions {
     /// T28). Reads the entire file: about 1.3 s per GiB with the file in the OS cache,
     /// disk speed otherwise. Only redb implements it; SQLite and LMDB ignore it.
     pub verify_on_open: bool,
+    /// Create new files readable and writable by their owner only (Unix mode 0600;
+    /// Windows: a protected DACL for the current user and SYSTEM). Existing files are
+    /// never changed. On Windows, missing engine sidecar files are created with the
+    /// main file's DACL. See [`owner_only`] and docs/threat-model.md T31. Default on.
+    pub owner_only: bool,
 }
 
 impl Default for BackendOptions {
@@ -193,6 +199,7 @@ impl Default for BackendOptions {
             max_size_bytes: 16 * 1024 * 1024 * 1024,
             encryption: None,
             verify_on_open: false,
+            owner_only: true,
         }
     }
 }

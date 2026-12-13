@@ -53,9 +53,27 @@ What you must know (full list in [ADR 0003](docs/adr/0003-encryption-at-rest.md)
 - No protection against rollback to an older copy, or against a hostile host process.
 - The design is the author's own and has not been independently reviewed.
 
+### File permissions
+
+The files Driply creates can be read and written by their owner only: a new database
+and the engine files next to it (SQLite `-wal`/`-shm`, LMDB `-lock`), backups
+(including the temporary `.partial` file), migration backups, and key files from
+`driply keygen`. On Unix they get mode 0600. On Windows they get a protected DACL
+that allows only your account and SYSTEM, with nothing inherited from the folder.
+The permissions are set in the call that creates the file, so the file never exists
+with wider access. This also protects plaintext databases, and the names and IDs
+that encryption leaves visible, from other local users. It does not protect them from
+administrators, root or your own other processes.
+
+Files that already exist keep their permissions, so an application that shares a
+database on purpose keeps working. To create databases and backups with the folder's
+default permissions instead, set `Options::owner_only = false` (CLI:
+`--no-owner-only`). Key files are always owner-only. The Windows behaviour is
+tested. The Unix code has not been run yet. See T31 in `docs/threat-model.md`.
+
 ### What the tests cover
 
-255 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
+269 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.

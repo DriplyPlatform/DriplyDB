@@ -113,6 +113,7 @@ impl LmdbBackend {
             return Err(Error::Io(format!("database not found: {}", path.display())));
         }
         check_existing_file(&path)?;
+        crate::owner_only::prepare(BackendKind::Lmdb, &path, &opts)?;
         let map_size = usize::try_from(opts.max_size_bytes).unwrap_or(usize::MAX);
         let mut flags = EnvFlags::NO_SUB_DIR;
         if opts.durability == Durability::NoSync {

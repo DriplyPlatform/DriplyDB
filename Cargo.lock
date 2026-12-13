@@ -265,6 +265,7 @@ dependencies = [
  "heed",
  "redb",
  "rusqlite",
+ "windows-sys",
  "zeroize",
 ]
 

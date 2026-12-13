@@ -13,7 +13,7 @@ mod events;
 mod migrate;
 mod state;
 
-pub use driply_storage::{BackendKind, Durability, Encryption, KdfParams, KeySource, Secret};
+pub use driply_storage::{owner_only, BackendKind, Durability, Encryption, KdfParams, KeySource, Secret};
 pub use driply_types::{Error, Result, Value};
 pub use events::{Appended, Event, StreamRead};
 pub use migrate::{MigrationPlan, MigrationPolicy, MigrationStep};
@@ -63,6 +63,11 @@ pub struct Options {
     /// Verify every page of the file on open (redb only). See
     /// `driply_storage::BackendOptions::verify_on_open`.
     pub verify_on_open: bool,
+    /// Create new files (the database, its engine sidecar files, backups and the
+    /// backup's temporary `.partial` file) readable and writable by their owner only.
+    /// Existing files are never changed. Default on. See
+    /// `driply_storage::BackendOptions::owner_only` and docs/threat-model.md T31.
+    pub owner_only: bool,
 }
 
 impl Default for Options {
@@ -79,6 +84,7 @@ impl Default for Options {
             max_size_bytes: b.max_size_bytes,
             encryption: None,
             verify_on_open: b.verify_on_open,
+            owner_only: b.owner_only,
         }
     }
 }
@@ -193,6 +199,7 @@ impl Db {
             max_size_bytes: options.max_size_bytes,
             encryption: options.encryption.clone(),
             verify_on_open: options.verify_on_open,
+            owner_only: options.owner_only,
         }
     }
 
@@ -384,6 +391,8 @@ impl Db {
 
     /// Copy one consistent snapshot into a new database file at `dest`.
     /// Writers may keep committing meanwhile; the copy reflects a single point in time.
+    /// The copy is created owner-only unless this handle was opened with
+    /// `Options::owner_only` off (docs/threat-model.md T31).
     /// Returns the number of key-value pairs copied.
     pub fn backup(&self, dest: impl AsRef<Path>) -> Result<u64> {
         self.backup_with(dest, self.options.encryption.clone())
