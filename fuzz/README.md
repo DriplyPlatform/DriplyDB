@@ -84,3 +84,15 @@ length control had only raised the input length limit to 29 bytes by then, so ev
 set and query list was small: about 14 bytes for writes and 14 for queries. A longer run, or
 `-len_control=0 -max_len=1024`, would reach bigger data sets. The seeded in-tree test uses
 inputs of 16 to 615 bytes.
+
+13 Dec 2026, `ql_differential`, 1 hour, `-len_control=0 -max_len=1024`, Windows/MSVC,
+nightly, ASan, from an empty corpus (the 10-minute corpus stayed in a deleted worktree).
+The machine was also running two test sessions, so executions per second are low. No crash,
+mismatch, hang or memory-limit hit; `fuzz/artifacts/ql_differential` is empty.
+
+| Target | Executions | Coverage points | Corpus |
+|---|---|---|---|
+| `ql_differential` | 103.5 K (28 a second) | 6,467 | 1,734 inputs, about 200 bytes each on average |
+
+Inputs now reach up to 1,024 bytes, so data sets and query lists are larger than in the
+10-minute run. Coverage was still growing at the end (2,220 new inputs in the run).
