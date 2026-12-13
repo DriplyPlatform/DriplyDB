@@ -26,8 +26,9 @@
 //!
 //! Scope: redb with an ideal disk only. SQLite and LMDB are not driven through this model
 //! (their files cannot be intercepted this way), nor is a second power loss during the
-//! re-run, a disk that lies about sync (except as the control below), or the optional
-//! pre-migration backup file (`Db::open_migrating` writes it through the real filesystem).
+//! re-run or a disk that lies about sync (except as the control below). The optional
+//! pre-migration backup file, which `Db::open_migrating` writes through the real
+//! filesystem, is covered on Windows by `migration_backup_power_loss.rs`.
 
 use driply_core::{Db, Durability, Encryption, MigrationPlan, MigrationPolicy, MigrationStep, Options, Result, Value};
 use driply_storage::{wrap_with_encryption, Backend, BackendKind, BackendOptions, KvRead, KvWrite, RedbBackend};

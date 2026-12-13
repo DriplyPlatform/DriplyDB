@@ -16,10 +16,13 @@
 //!   * with durable commits, never fewer than the commits that had been acknowledged;
 //!   * never more than the commits that had been started, and never a mixture.
 //!
-//! Scope, stated plainly: this covers redb only, with an ideal disk model. It does not
-//! cover SQLite or LMDB (their files cannot be intercepted this way; see
-//! `sqlite_wal_tail_loss` below for a weaker SQLite check and docs/threat-model.md),
-//! a disk that lies about sync, bit rot, or a second power loss during recovery.
+//! A second section cuts the power AGAIN, at every file operation of the reopen that
+//! follows (redb's recovery) and of the first commit after it, starting from files the
+//! first cut left: see "A second power loss" below.
+//!
+//! Scope, stated plainly: this covers redb only, with an ideal disk model (SQLite and LMDB
+//! have their own files: `power_loss_sqlite.rs`, `power_loss_lmdb.rs`). It does not cover a
+//! disk that lies about sync (except as controls), bit rot, or a third power loss.
 
 use driply_storage::{wrap_with_encryption, Backend, BackendOptions, Durability, Encryption, RedbBackend};
 use redb::{BackendError, StorageBackend};
@@ -392,6 +395,240 @@ fn the_test_notices_a_disk_that_lies_about_sync() {
     let (violations, images, _) = explore(Durability::Durable, None, true, 2);
     eprintln!("lying disk: {} violations in {images} files", violations.len());
     assert!(!violations.is_empty(), "a disk that ignores sync went unnoticed: this test cannot detect lost commits");
+}
+
+// ---------------------------------------------------------------------------------------
+// A second power loss, during recovery (or the first commit after it)
+// ---------------------------------------------------------------------------------------
+//
+// Take a file the first power cut could have left. Reopen it on a fresh simulated disk
+// whose durable state IS that file (it is what is on the platter now), let redb run its
+// recovery, read everything, make one more commit (key [2, 0]) and close. Cut the power
+// again before every file operation of that second run, rebuild the surviving files the
+// same way (durable + any subset of later writes, whole, dropped or torn), and reopen.
+// The rules:
+//   * the first run's rules still hold: a whole number of the first run's commits, never
+//     fewer than it acknowledged (durable mode), never more than it started;
+//   * recovery never changes what it recovered: if the second run got as far as reading,
+//     the state it read is the state found after the second power cut;
+//   * the second run's own commit is all or nothing, and present if it was acknowledged
+//     (durable mode).
+
+const AFTER: &[u8] = &[2, 0];
+
+#[derive(Debug, Default)]
+struct Second {
+    /// What the second run read after recovery, if it got that far with power on.
+    observed: Option<State>,
+    /// Operations recovery performed before the read (writes and syncs of the repair).
+    recovery_ops: usize,
+    extra_started: bool,
+    extra_acked: bool,
+    total_ops: usize,
+}
+
+fn run_second(
+    image: Vec<u8>,
+    crash_at: Option<usize>,
+    lies: bool,
+    durability: Durability,
+    enc: Option<&Encryption>,
+) -> (Arc<Disk>, Second) {
+    let disk = Disk::new(image, crash_at, lies);
+    let mut s = Second::default();
+    let opened = catch_unwind(AssertUnwindSafe(|| open_on(disk.clone(), durability, enc)));
+    if let Ok(Ok(backend)) = opened {
+        if let Ok(state) = read_all(&*backend) {
+            if !disk.dead() {
+                s.observed = Some(state);
+                s.recovery_ops = disk.ops();
+            }
+            s.extra_started = true;
+            let committed = backend.write().and_then(|mut w| {
+                w.put(AFTER, b"after")?;
+                w.commit()
+            });
+            s.extra_acked = committed.is_ok() && !disk.dead();
+        }
+        drop(backend);
+    }
+    s.total_ops = disk.ops();
+    (disk, s)
+}
+
+fn check_second(
+    image: Vec<u8>,
+    first: &Run,
+    second: &Second,
+    allowed: &[State],
+    durability: Durability,
+    enc: Option<&Encryption>,
+) -> Result<(), String> {
+    let backend = match open_on(Disk::new(image, None, false), durability, enc) {
+        Ok(b) => b,
+        Err(e) => {
+            return if first.acked == 0 && !second.extra_acked { Ok(()) } else { Err(format!("cannot reopen: {e}")) }
+        }
+    };
+    let mut state = read_all(&*backend).map_err(|e| format!("cannot read after reopening: {e}"))?;
+    let extra = state.remove(AFTER);
+    match &extra {
+        Some(v) if v.as_slice() != b"after" => return Err("the second run's commit is torn".into()),
+        Some(_) if !second.extra_started => return Err("a commit that never started is present".into()),
+        None if second.extra_acked && durability == Durability::Durable => {
+            return Err("the second run's acknowledged commit is lost".into())
+        }
+        _ => {}
+    }
+    let lowest = if durability == Durability::Durable { first.acked } else { 0 };
+    let highest = first.started.min(allowed.len() - 1);
+    if !(lowest..=highest).any(|k| allowed[k] == state) {
+        return Err(format!(
+            "state of {} keys matches no whole number of the first run's commits between {lowest} and {highest}",
+            state.len()
+        ));
+    }
+    if let Some(seen) = &second.observed {
+        if *seen != state {
+            return Err(format!(
+                "recovery read {} keys, but after the second power cut {} keys are found",
+                seen.len(),
+                state.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct SecondTally {
+    violations: Vec<String>,
+    first_files: usize,
+    second_points: usize,
+    files: usize,
+    /// Second-run failure points that fell inside recovery, after it had written something.
+    inside_repair: usize,
+    /// Second-run failure points inside the second run's commit.
+    inside_extra_commit: usize,
+}
+
+/// `first_step`: try every `first_step`-th failure point of the first run.
+fn explore_second(
+    durability: Durability,
+    enc: Option<&Encryption>,
+    lies_second: bool,
+    first_step: usize,
+    variants: u64,
+) -> SecondTally {
+    let allowed = states(&workload());
+    let (_, full) = run_workload(None, false, durability, enc);
+    let mut t = SecondTally::default();
+    for crash1 in (0..=full.total_ops).step_by(first_step) {
+        let (disk1, run1) = run_workload(Some(crash1), false, durability, enc);
+        let state1 = disk1.0.lock().unwrap();
+        for s1 in [Survivors::None, Survivors::All, Survivors::Random(crash1 as u64 * 7919 + 1)] {
+            let image1 = surviving_file(&state1, s1);
+            // Only files the first run's rules accept are worth recovering again.
+            if check(image1.clone(), &run1, &allowed, durability, enc).is_err() {
+                t.violations.push(format!("first cut before operation {crash1}, {s1:?}: already wrong"));
+                continue;
+            }
+            t.first_files += 1;
+            let (_, clean) = run_second(image1.clone(), None, lies_second, durability, enc);
+            for crash2 in 0..=clean.total_ops {
+                let (disk2, run2) = run_second(image1.clone(), Some(crash2), lies_second, durability, enc);
+                t.second_points += 1;
+                // Recovery's own operations come first: opening redb on a file that was not
+                // closed cleanly repairs it, writing and syncing before the read.
+                t.inside_repair += usize::from(crash2 > 0 && crash2 < clean.recovery_ops);
+                t.inside_extra_commit += usize::from(run2.extra_started && !run2.extra_acked);
+                let state2 = disk2.0.lock().unwrap();
+                let mut all = vec![Survivors::None, Survivors::All];
+                all.extend((0..variants).map(|v| Survivors::Random((crash1 * 1000 + crash2) as u64 * 31 + v)));
+                for s2 in all {
+                    t.files += 1;
+                    let image2 = surviving_file(&state2, s2);
+                    let verdict = catch_unwind(AssertUnwindSafe(|| {
+                        check_second(image2, &run1, &run2, &allowed, durability, enc)
+                    }))
+                    .unwrap_or_else(|_| Err("PANIC while reopening or reading".to_string()));
+                    if let Err(why) = verdict {
+                        t.violations.push(format!(
+                            "first cut before operation {crash1} ({s1:?}), second cut before operation {crash2} ({s2:?}): {why}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    t
+}
+
+fn report_second(name: &str, t: &SecondTally) {
+    eprintln!(
+        "{name}: {} first-cut files recovered again, {} second-cut points ({} inside recovery after it wrote, {} inside the next commit), {} surviving files checked, {} violations",
+        t.first_files,
+        t.second_points,
+        t.inside_repair,
+        t.inside_extra_commit,
+        t.files,
+        t.violations.len()
+    );
+}
+
+fn assert_second(name: &str, t: &SecondTally) {
+    report_second(name, t);
+    assert!(
+        t.violations.is_empty(),
+        "{name}: {} violations, first: {:#?}",
+        t.violations.len(),
+        &t.violations[..t.violations.len().min(5)]
+    );
+    // Success guard: the second cuts must land inside recovery's own writes and inside
+    // the next commit, or this proves little.
+    assert!(t.inside_repair >= 20, "{name}: only {} second cuts fell inside recovery", t.inside_repair);
+    assert!(
+        t.inside_extra_commit >= 20,
+        "{name}: only {} second cuts fell inside the next commit",
+        t.inside_extra_commit
+    );
+}
+
+#[test]
+fn a_second_power_loss_during_recovery_keeps_whole_commits() {
+    let step = if cfg!(debug_assertions) { 5 } else { 1 };
+    let t = explore_second(Durability::Durable, None, false, step, 2);
+    assert_second("redb durable, second power loss", &t);
+}
+
+#[test]
+fn a_second_power_loss_during_recovery_keeps_whole_commits_with_encryption() {
+    let enc = Encryption::raw_key([4; 32]);
+    let step = if cfg!(debug_assertions) { 9 } else { 2 };
+    let t = explore_second(Durability::Durable, Some(&enc), false, step, 1);
+    assert_second("redb durable encrypted, second power loss", &t);
+}
+
+#[test]
+fn a_second_power_loss_during_recovery_without_sync_is_never_torn() {
+    let step = if cfg!(debug_assertions) { 6 } else { 1 };
+    let t = explore_second(Durability::NoSync, None, false, step, 2);
+    report_second("redb no sync, second power loss", &t);
+    assert!(
+        t.violations.is_empty(),
+        "{} violations, first: {:#?}",
+        t.violations.len(),
+        &t.violations[..t.violations.len().min(5)]
+    );
+}
+
+/// The second-run check must be able to fail: if the disk ignores sync during the second
+/// run, its acknowledged commit is lost, and that has to be seen.
+#[test]
+fn the_second_power_loss_check_notices_a_disk_that_lies_about_sync() {
+    let t = explore_second(Durability::Durable, None, true, 12, 1);
+    report_second("redb, lying disk in the second run", &t);
+    assert!(!t.violations.is_empty(), "a disk that ignores sync during recovery went unnoticed");
 }
 
 fn open_and_read(image: Vec<u8>) -> Result<State, String> {

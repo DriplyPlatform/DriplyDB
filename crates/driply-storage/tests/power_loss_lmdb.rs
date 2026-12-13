@@ -1,12 +1,19 @@
-//! Power loss for the LMDB backend (DRIP-003, DRIP-008): a WEAKER check than redb's or
-//! SQLite's, and this header says exactly how.
+//! Power loss for the LMDB backend (DRIP-003, DRIP-008). Two checks.
 //!
-//! LMDB's own file calls cannot be intercepted from here (it maps the file into memory and
-//! calls the operating system directly), so the order and timing of its writes and syncs is
-//! NOT observed. What can be tested is the other half of its commit protocol: LMDB never
-//! overwrites a page the last committed state uses; a commit writes new pages into free
-//! space, syncs, and only then overwrites one of two meta pages (0 and 1) to publish them.
-//! If that ordering holds, then after a power failure the file is one of:
+//! 1. On Windows, the write ORDER is observed (`observed` at the end of this file): LMDB's
+//!    `WriteFile`, `GetOverlappedResult` and `FlushFileBuffers` calls are intercepted by
+//!    patching the test executable's import table (`tests/winfs`), recorded during a real
+//!    run, and replayed at every event under the same disk model as the redb and SQLite
+//!    tests. This is the strong check; it exists on Windows only.
+//!
+//! 2. On every platform, a WEAKER check that does not observe the order (below). LMDB maps
+//!    the file into memory and calls the operating system directly, so outside Windows its
+//!    file calls are not intercepted here. What this tests is the other half of its commit
+//!    protocol.
+//!
+//! LMDB never overwrites a page the last committed state uses; a commit writes new pages
+//! into free space, syncs, and only then overwrites one of two meta pages (0 and 1) to
+//! publish them. If that ordering holds, then after a power failure the file is one of:
 //!   * the old file plus ANY subset of the new commit's data pages, with the old meta page:
 //!     must open as the previous commit;
 //!   * the old file plus all the new data pages and the new meta page: the new commit.
@@ -18,11 +25,12 @@
 //! page, only some of the data) and requires that it is detected as damaged, which shows the
 //! check can fail.
 //!
-//! Not covered: whether LMDB (and the FlushFileBuffers call Driply adds on Windows) really
-//! syncs data before the meta page; a torn meta page (LMDB assumes a single-sector write is
-//! atomic, which is the same assumption the redb and SQLite models make); `Durability::NoSync`,
-//! where no ordering is promised at all; a disk that lies about sync. Treat this as a check
-//! of LMDB's recovery given its ordering, not of the ordering.
+//! Not covered by the weaker check: whether LMDB really syncs data before the meta page
+//! (the Windows check covers that); a torn meta page (LMDB assumes a single-sector write
+//! is atomic, which is the same assumption the redb and SQLite models make). Not covered
+//! by either: the write order on Linux and macOS (`pwrite` and `fdatasync` are not
+//! intercepted); a disk that lies about sync, except as a control. `Durability::NoSync` is
+//! explored on Windows by hand and is a finding (docs/threat-model.md T32).
 
 #![cfg(feature = "lmdb")]
 
@@ -179,6 +187,10 @@ fn put_page(img: &mut Vec<u8>, from: &[u8], p: usize, rng: &mut Rng, torn: bool)
 
 /// Open an image with LMDB and return its contents, then prove it still takes a write.
 fn open_image(dir: &Dir, img: &[u8]) -> Result<State, String> {
+    open_image_then(dir, img, true)
+}
+
+fn open_image_then(dir: &Dir, img: &[u8], write_after: bool) -> Result<State, String> {
     let _ = std::fs::remove_file(dir.db());
     let _ = std::fs::remove_file(format!("{}-lock", dir.db().display()));
     std::fs::write(dir.db(), img).unwrap();
@@ -190,6 +202,9 @@ fn open_image(dir: &Dir, img: &[u8]) -> Result<State, String> {
         Err(_) => return Err("PANIC while opening".into()),
     };
     let state = read_all(&backend).map_err(|e| format!("cannot read: {e}"))?;
+    if !write_after {
+        return Ok(state);
+    }
     let mut w = backend.write().map_err(|e| format!("not writable: {e}"))?;
     w.put(&[2, 0], b"after").map_err(|e| e.to_string())?;
     w.commit().map_err(|e| format!("commit after recovery: {e}"))?;
@@ -279,4 +294,228 @@ fn lmdb_recovers_from_any_subset_of_a_commits_pages() {
         control_detected >= control_total / 2,
         "the negative control (new meta page without its data) was detected in only {control_detected} of {control_total} cases, so this test may not be able to see a broken commit"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// The write ORDER, observed (Windows only)
+// ---------------------------------------------------------------------------------------
+//
+// On Windows, LMDB's file calls can be seen after all: lmdb-master-sys is compiled into
+// this test executable, so its `WriteFile`, `GetOverlappedResult` and `FlushFileBuffers`
+// calls go through the executable's import table, which `winfs` patches (see that
+// module). Driply opens LMDB without `MDB_WRITEMAP`, so every page reaches the file through
+// `WriteFile`, never through a writable map. In durable mode LMDB writes the data pages
+// through an overlapped write-through handle, waits for all of them, and only then writes
+// the meta page through a second write-through handle; Driply then calls
+// `FlushFileBuffers`. The recording is replayed under the `winfs` disk model at EVERY
+// event (synced bytes plus any subset of unsynced writes, whole, dropped or torn at
+// sectors), and LMDB must open each file as a whole number of commits, never fewer than
+// acknowledged, and still take a write.
+//
+// Names use the journaled model (the creation of the file is on disk once any file was
+// flushed, as on NTFS); the other backends' models treat creation as durable at once.
+
+#[cfg(windows)]
+mod winfs;
+
+#[cfg(windows)]
+mod observed {
+    use super::*;
+    use crate::winfs::{Ev, Lies, Names, Recorder, Recording, Snapshot, Survivors};
+
+    pub fn record(durability: Durability) -> Recording {
+        let dir = Dir::new("observed");
+        let rec = Recorder::start(&dir.0, &["-lock"]);
+        let opts = BackendOptions { durability, ..options() };
+        let backend = LmdbBackend::open(dir.db(), opts).unwrap();
+        for commit in workload() {
+            rec.mark("begin");
+            let mut w = backend.write().unwrap();
+            for (k, v) in &commit {
+                match v {
+                    Some(v) => w.put(k, v).unwrap(),
+                    None => {
+                        w.delete(k).unwrap();
+                    }
+                }
+            }
+            w.commit().unwrap();
+            rec.mark("acked");
+        }
+        drop(backend);
+        rec.finish()
+    }
+
+    #[derive(Default)]
+    pub struct Outcome {
+        pub violations: Vec<String>,
+        pub files: usize,
+        pub points: usize,
+        pub mid_commit: usize,
+        /// Unopenable files from a power cut while the database was being created.
+        pub unopenable_while_creating: usize,
+        /// Unopenable files from a power cut after creation returned, before the first
+        /// commit was acknowledged.
+        pub unopenable_before_first_ack: usize,
+    }
+
+    fn count(snap: &Snapshot, what: &str) -> usize {
+        snap.marks.iter().filter(|m| **m == what).count()
+    }
+
+    /// `Ok(true)`: a whole number of commits; `Ok(false)`: unopenable, nothing acknowledged.
+    /// `write_after`: also require that the file takes a new commit.
+    fn check(
+        dir: &Dir,
+        img: Option<&Vec<u8>>,
+        snap: &Snapshot,
+        allowed: &[State],
+        durable: bool,
+        write_after: bool,
+    ) -> Result<bool, String> {
+        let (begun, acked) = (count(snap, "begin"), count(snap, "acked"));
+        let lowest = if durable { acked } else { 0 };
+        let opened = match img {
+            Some(img) => open_image_then(dir, img, write_after),
+            // No file is the empty database; only acceptable if no commit had to survive.
+            None if lowest == 0 => return Ok(true),
+            None => return Err("the database file is gone".into()),
+        };
+        match opened {
+            Ok(state) => {
+                let highest = begun.min(allowed.len() - 1);
+                if (lowest..=highest).any(|k| allowed[k] == state) {
+                    Ok(true)
+                } else {
+                    Err(format!(
+                        "state of {} keys matches no whole number of commits between {lowest} and {highest}",
+                        state.len()
+                    ))
+                }
+            }
+            Err(_) if acked == 0 => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn explore(durability: Durability, lies: Lies, variants: u64, write_after: bool) -> Outcome {
+        let rec = record(durability);
+        assert!(rec.problems.is_empty(), "calls the model cannot describe: {:?}", rec.problems);
+        let allowed = states(&workload());
+        let dir = Dir::new("observed-replay");
+        let durable = durability == Durability::Durable;
+        let mut o = Outcome::default();
+        for upto in 0..=rec.log.len() {
+            let snap = rec.snapshot(upto, lies);
+            let begun = count(&snap, "begin");
+            o.points += 1;
+            o.mid_commit += usize::from(begun > count(&snap, "acked"));
+            let mut all = vec![Survivors::None, Survivors::All];
+            all.extend((0..variants).map(|v| Survivors::Random(upto as u64 * 1000 + v)));
+            for s in all {
+                o.files += 1;
+                let files = snap.files_after(Names::Journaled, s);
+                match check(&dir, files.get("test.drip"), &snap, &allowed, durable, write_after) {
+                    Ok(true) => {}
+                    Ok(false) if begun == 0 => o.unopenable_while_creating += 1,
+                    Ok(false) => o.unopenable_before_first_ack += 1,
+                    Err(why) => {
+                        o.violations.push(format!("power lost after event {upto} of {}, {s:?}: {why}", rec.log.len()))
+                    }
+                }
+            }
+        }
+        o
+    }
+
+    pub fn summary(name: &str, o: &Outcome) {
+        eprintln!(
+            "{name}: {} failure points, {} file sets, {} inside a commit, unopenable while creating {} / after creation but before the first acknowledged commit {}, {} violations",
+            o.points,
+            o.files,
+            o.mid_commit,
+            o.unopenable_while_creating,
+            o.unopenable_before_first_ack,
+            o.violations.len()
+        );
+    }
+
+    /// The recording must contain what the model depends on, or the exploration proves little.
+    #[test]
+    fn lmdb_file_calls_are_observed() {
+        let hooked = winfs::hooked();
+        for f in ["CreateFileW", "WriteFile", "GetOverlappedResult", "FlushFileBuffers", "CloseHandle"] {
+            assert!(hooked.contains(&f), "{f} is not imported by the test executable; hooked: {hooked:?}");
+        }
+        let rec = record(Durability::Durable);
+        let n = |f: &dyn Fn(&Ev) -> bool| rec.log.iter().filter(|e| f(e)).count();
+        let writes = n(&|e| matches!(e, Ev::Write { .. }));
+        let overlapped = n(&|e| matches!(e, Ev::Write { key: Some(_), synced: false, .. }));
+        let through = n(&|e| matches!(e, Ev::Write { synced: true, .. }));
+        let completes = n(&|e| matches!(e, Ev::Complete { .. }));
+        let flushes = n(&|e| matches!(e, Ev::Flush { .. }));
+        eprintln!(
+            "lmdb recording: {} events, {writes} writes ({overlapped} overlapped, {through} written through at once), {completes} completions, {flushes} flushes",
+            rec.log.len()
+        );
+        assert!(rec.problems.is_empty(), "{:?}", rec.problems);
+        // Every overlapped write but the first (the initial meta pages, written through
+        // the ordinary handle when the file is created) is waited for.
+        assert!(overlapped >= 9 && completes + 1 >= overlapped, "the overlapped data writes are not seen");
+        assert!(through >= 9, "the write-through meta page writes are not seen");
+        assert!(flushes >= 9, "Driply's FlushFileBuffers after each durable commit is not seen");
+        // The ordering itself, read straight off the log: no meta page write (pages 0
+        // and 1) while a data write of the same commit is still outstanding.
+        let mut outstanding = 0usize;
+        for e in &rec.log {
+            match e {
+                Ev::Write { off, key: Some(_), synced: false, .. } if *off >= 2 * PAGE as u64 => outstanding += 1,
+                Ev::Complete { .. } => outstanding = outstanding.saturating_sub(1),
+                Ev::Write { off, synced: true, .. } if *off < 2 * PAGE as u64 => {
+                    assert_eq!(outstanding, 0, "a meta page was written while data writes were outstanding")
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn lmdb_durable_commits_survive_power_loss_at_every_observed_point() {
+        let o = explore(Durability::Durable, Lies::default(), if cfg!(debug_assertions) { 3 } else { 8 }, true);
+        summary("lmdb durable, observed order", &o);
+        assert!(
+            o.violations.is_empty(),
+            "{} violations, first: {:#?}",
+            o.violations.len(),
+            &o.violations[..o.violations.len().min(5)]
+        );
+        assert!(o.mid_commit >= 50, "too few failure points inside a commit ({})", o.mid_commit);
+    }
+
+    /// The check must be able to fail: if write-through were not honoured, the meta page
+    /// could reach the disk before the data it points to.
+    #[test]
+    fn lmdb_observed_check_notices_a_disk_that_ignores_write_through() {
+        let o = explore(Durability::Durable, Lies { write_through: true, flush: false }, 3, false);
+        summary("lmdb, write-through ignored", &o);
+        assert!(!o.violations.is_empty(), "a disk that ignores write-through went unnoticed");
+    }
+
+    /// FINDING (docs/threat-model.md T32): with `Durability::NoSync` LMDB writes data and
+    /// meta pages through the ordinary handle and nothing is ever flushed, so after a power
+    /// loss the meta page can survive without its data. Files with wrong contents and
+    /// files LMDB rejects result, and one such file made LMDB fail an internal assertion
+    /// (`mdb_page_dirty`, `rc == 0`) on the next write, which aborts the whole process. The
+    /// check here is read-only for that reason. Run by hand:
+    /// `cargo test -p driply-storage --features lmdb --test power_loss_lmdb -- --ignored --nocapture lmdb_nosync`
+    #[test]
+    #[ignore = "FINDING T32: LMDB NoSync can leave a corrupt file after power loss; run by hand"]
+    fn lmdb_nosync_after_power_loss() {
+        let o = explore(Durability::NoSync, Lies::default(), 3, false);
+        summary("lmdb no sync, observed order (read-only check)", &o);
+        for v in o.violations.iter().take(8) {
+            eprintln!("  {v}");
+        }
+        assert!(o.violations.is_empty(), "{} file sets are not a whole number of commits", o.violations.len());
+    }
 }
