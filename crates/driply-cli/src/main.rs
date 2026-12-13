@@ -14,7 +14,7 @@ use serde_json::{json, Value as Json};
 use std::io::Write;
 
 const USAGE: &str = "\
-usage: driply [--backend redb|sqlite|lmdb] [--cache-mib N] [--verify] [--key-file FILE | --passphrase-env VAR] <DB> <command> [args]
+usage: driply [--backend redb|sqlite|lmdb] [--cache-mib N] [--verify | --no-verify] [--key-file FILE | --passphrase-env VAR] <DB> <command> [args]
        driply keygen <key-file>
 
 --backend chooses the engine for a NEW database (default redb). An existing
@@ -23,10 +23,11 @@ file always opens with the engine that wrote it.
 --cache-mib sets the page cache of redb and SQLite in MiB (default 32). More helps
 reads when the hot data is bigger than the cache; it costs that much memory.
 
---verify checks every page of the file when opening it (redb only; other engines
-ignore it). A damaged file is then refused with an error instead of possibly
-crashing the process. It reads the whole file: about 1.3 s per GiB when the file is
-in the OS cache, disk speed otherwise.
+Opening checks every page of an existing redb file smaller than 256 MiB (a few
+tenths of a second at most), so a damaged file is refused with an error instead of
+possibly crashing the process. --verify does the same for a file of any size (about
+1.3 s per GiB when the file is in the OS cache, disk speed otherwise); --no-verify
+skips it. Other engines ignore these flags.
 
 Encryption at rest. Giving --key-file or --passphrase-env creates a NEW database
 encrypted, and is required to open an encrypted one. A key file holds 32 raw bytes
@@ -379,14 +380,19 @@ fn new_key(args: &[&str]) -> Option<Result<Encryption>> {
     }
 }
 
+/// Files smaller than this are verified on open unless --no-verify is given. At about
+/// 1.3 s per GiB, 256 MiB costs a few tenths of a second (docs/threat-model.md T28).
+const VERIFY_BY_DEFAULT_BELOW: u64 = 256 * 1024 * 1024;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut options = Options::default();
+    let mut verify: Option<bool> = None;
     // Leading flags, in any order.
     loop {
-        if args.first() == Some(&"--verify") {
-            options.verify_on_open = true;
+        if let Some(&flag @ ("--verify" | "--no-verify")) = args.first() {
+            verify = Some(flag == "--verify");
             args.drain(..1);
             continue;
         }
@@ -430,6 +436,8 @@ fn main() {
         eprintln!("{USAGE}");
         std::process::exit(2);
     }
+    options.verify_on_open = verify
+        .unwrap_or_else(|| std::fs::metadata(args[0]).is_ok_and(|m| m.is_file() && m.len() < VERIFY_BY_DEFAULT_BELOW));
     let result = Db::open(args[0], options).and_then(|mut db| match (args[1], &args[2..]) {
         ("rekey", rest) => match new_key(rest) {
             Some(Ok(key)) => db.rekey(key).map(|()| Outcome::Json(json!({ "rekeyed": true }))),

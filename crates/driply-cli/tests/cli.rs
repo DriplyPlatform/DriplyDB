@@ -258,3 +258,29 @@ fn verify_flag_accepts_healthy_files_and_refuses_damaged_ones() {
         }
     }
 }
+
+/// Small files are verified by default; `--no-verify` turns that off. A byte flipped at
+/// the start of a page is the case a plain open can panic on (release builds only).
+#[cfg(not(debug_assertions))]
+#[test]
+fn small_files_are_verified_by_default() {
+    let t = Temp::new("verify-default");
+    for i in 0..200 {
+        assert_eq!(driply(&t, &["put", "c", &format!("id{i}"), &format!("\"{}\"", "x".repeat(300))]).0, 0);
+    }
+    let valid = std::fs::read(&t.0).unwrap();
+    assert!(valid.len() < 256 << 20);
+    let (mut refused_default, mut crashed) = (0, 0);
+    for page in 0..valid.len() / 4096 {
+        let mut b = valid.clone();
+        b[page * 4096] ^= 0x41;
+        std::fs::write(&t.0, &b).unwrap();
+        let (code, _, _) = driply(&t, &["get", "c", "id7"]);
+        refused_default += usize::from(code == 1);
+        crashed += usize::from(code != 0 && code != 1);
+    }
+    assert_eq!(crashed, 0, "a damaged file crashed the CLI under the default verification");
+    assert!(refused_default > 10, "only {refused_default} damaged files were refused");
+    std::fs::write(&t.0, &valid).unwrap();
+    assert_eq!(driply(&t, &["get", "c", "id7"]).0, 0, "the undamaged file must open");
+}

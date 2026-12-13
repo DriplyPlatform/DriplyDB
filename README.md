@@ -55,7 +55,7 @@ What you must know (full list in [ADR 0003](docs/adr/0003-encryption-at-rest.md)
 
 ### What the tests cover
 
-206 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
+209 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.
@@ -75,7 +75,7 @@ Not covered: power loss, torn writes, other operating systems, mobile.
 
 ### Damaged files
 
-A damaged redb file can make redb panic, and in one case abort the process. `Options::verify_on_open` (CLI `--verify`) checks every page when opening and refuses a damaged file with a `corruption` error. It reads the whole file (about 1.3 s per GiB with the file cached), so it is off by default. It is tested for **release builds only** (debug builds of redb behave differently), and only redb implements it; SQLite and LMDB ignore it. See T28 in `docs/threat-model.md`.
+A damaged redb file can make redb panic, and in one case abort the process. `Options::verify_on_open` (CLI `--verify`) checks every page when opening and refuses a damaged file with a `corruption` error. It reads the whole file (about 1.3 s per GiB with the file cached), so the library leaves it off by default. **The CLI turns it on for existing files under 256 MiB** (a few tenths of a second at most) and `--no-verify` switches that off; larger files need `--verify`. It is tested for **release builds only** (debug builds of redb behave differently), and only redb implements it; SQLite and LMDB ignore it. See T28 in `docs/threat-model.md`.
 
 ### Choosing a storage backend
 
