@@ -44,7 +44,8 @@ can use a fake one; applications should use `open_migrating` with `MigrationPlan
 - No real migration has been written, so no step has run against real v1 data other than test-only fake steps.
 - Crash safety is as good as each engine's atomic commit (see the power-loss findings for redb); the tests inject
   failures at the storage trait (failed put, failed commit, commit that landed but was not acknowledged), not a real
-  kill of the process or a torn write.
+  kill of the process. Torn and lost writes at power loss are simulated for redb only
+  (`tests/migration_power_loss.rs`, threat model T30): no violation at any failure point of a four-step fake plan.
 - The backup is logical (key-value copy), not a byte copy of the file, and is not verified after writing.
 - Migrations that rewrite the whole database in one transaction hold the single writer for as long as they take and are
   bounded by backend transaction limits; a step for a very large file may need to be written in batches. Not designed here.

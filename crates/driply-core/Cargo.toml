@@ -14,3 +14,4 @@ lmdb = ["driply-storage/lmdb"]
 
 [dev-dependencies]
 driply-storage = { workspace = true, features = ["sqlite", "lmdb"] }
+redb.workspace = true
