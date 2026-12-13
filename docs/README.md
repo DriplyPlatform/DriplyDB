@@ -16,6 +16,7 @@
 | [0001](adr/0001-storage-backend.md) | redb is the default storage backend; SQLite is the DriplyQL test oracle; LMDB is the performance comparison | Accepted 12 Dec 2026 |
 | [0002](adr/0002-build-toolchain.md) | MSVC toolchain with Build Tools; SQLite and LMDB are optional features | Accepted 12 Dec 2026 |
 | [0003](adr/0003-encryption-at-rest.md) | Values are encrypted at rest in v1, as a layer over every backend (XChaCha20-Poly1305, wrapped data key) | Requirement accepted 12 Dec 2026; design awaiting review |
+| [0004](adr/0004-format-migrations.md) | Format changes ship as ordered one-transaction steps; newer files refused, older ones migrate only on opt-in (experimental API) | Proposed 13 Dec 2026 |
 
 ## Reproducing the benchmark files
 
