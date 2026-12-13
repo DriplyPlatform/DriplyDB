@@ -12,3 +12,6 @@ driply-core.workspace = true
 # SQLite is the oracle for the differential test (tests/differential.rs). The test
 # builds an in-memory table and compares DriplyQL's answers with SQL's.
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+# The backend differential test (tests/backend_differential.rs) runs every query on
+# redb and on the SQLite backend.
+driply-storage = { workspace = true, features = ["sqlite"] }

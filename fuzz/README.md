@@ -5,7 +5,32 @@ Optional and nightly-only. Not part of the workspace, so `cargo build` and
 `tests/fuzz_like.rs` in each crate; this directory is for longer, coverage-guided runs.
 
 Targets: `ql_parse` (DriplyQL text), `value_decode` (stored value bytes and the envelope),
-`crypto_open` (encryption header and sealed values).
+`crypto_open` (encryption header and sealed values), and `ql_differential` (DriplyQL
+*execution*: the bytes become writes and queries, run on redb and on SQLite, and the two
+must agree; see below).
+
+`ql_differential` shares its checker with the in-tree test
+`crates/driply-ql/tests/backend_differential.rs` (`crates/driply-ql/tests/qldiff/mod.rs`).
+Per input it decodes puts and deletes over up to three transactions (every value type,
+odd record IDs), up to eight queries (structured, or a token soup) with `$parameters`, scan bounds and
+collection permissions, and whether the queries run in a snapshot or inside the still-open
+last write transaction. It panics if redb and SQLite differ in any write result, row,
+`count`, records read, or error; if the stored data differs from an in-memory model
+(full scans, paged scans, point reads); or if a query and the same query behind a leading
+`limit 9223372036854775807` (no pushdown, point lookup, early stop or count-while-reading)
+return different rows, or only the planned form fails. The databases stay open across
+inputs (one per backend, emptied at the start of each input) because creating files for
+every input ran at about ten inputs a second; a run leaves those two files, plus SQLite's
+`-wal`/`-shm`, in the temp folder as `driply-qldiff-<pid>-*`.
+
+The in-tree test also adds, for a 0xFF first byte, 990 to 1019 records so scans cross the
+executor's 1000-row page. The fuzz target leaves that out: under ASan on Windows such an
+input took about four seconds (and the next input's cleanup another second), and
+libFuzzer kept them for their coverage until the first ten-minute run managed 1,106
+inputs in all (slowest 15 s). That run is not counted below.
+
+`-s none` (no sanitizer) does not link on Windows/MSVC: the sanitizer-coverage section
+symbols come from the ASan runtime.
 
 ```powershell
 cargo install cargo-fuzz
@@ -45,3 +70,17 @@ no crash, hang or memory-limit hit.
 `crypto_open` found nothing new after the first minutes, so its reachable code looks
 exhausted for this fuzzer. `ql_parse` was still finding new coverage late in the hour
 (last new input at about 17.1 M executions of 18.4 M). No finding is not a proof of none.
+
+13 Dec 2026, `ql_differential` (new), 10 minutes, Windows/MSVC, nightly, ASan, alone on the
+machine, continuing from the corpus of the discarded bulk run: no crash, mismatch, hang or
+memory-limit hit.
+
+| Target | Executions | Coverage points | Corpus |
+|---|---|---|---|
+| `ql_differential` | 43.6 K (72 a second) | 6,243 | 966 inputs |
+
+New coverage was still being found at the end (1,008 new inputs in the run). libFuzzer's
+length control had only raised the input length limit to 29 bytes by then, so every data
+set and query list was small: about 14 bytes for writes and 14 for queries. A longer run, or
+`-len_control=0 -max_len=1024`, would reach bigger data sets. The seeded in-tree test uses
+inputs of 16 to 615 bytes.

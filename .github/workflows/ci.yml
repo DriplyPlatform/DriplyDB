@@ -72,6 +72,36 @@ jobs:
             exit 1
           fi
 
+  # Coverage-guided fuzz smoke test: one minute per target, from an empty corpus. It
+  # catches a target that no longer builds or crashes almost at once; the long runs
+  # are done by hand (fuzz/README.md). Linux only: on Windows the binaries need the
+  # MSVC AddressSanitizer DLL on PATH. NOT YET RUN on a CI service (no remote exists).
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Run every fuzz target for 60 seconds
+        working-directory: fuzz
+        run: |
+          for target in $(cargo fuzz list); do
+            echo "::group::$target"
+            cargo fuzz run "$target" -- -max_total_time=60 -rss_limit_mb=2048
+            echo "::endgroup::"
+          done
+      - name: Keep crash inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+
   # Known-vulnerability check of Cargo.lock against the RustSec database. Runs on a
   # schedule too, since new advisories appear without any change in this repository.
   audit:
