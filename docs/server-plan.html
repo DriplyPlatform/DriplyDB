@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DriplyDB server plan</title>
+<meta name="claude:search" content="Plan for the DriplyDB server (DRIP-007): goals and non-goals, architecture with one embedded database per workspace, deterministic commands, Raft replication per shard (OpenRaft against raft-rs), fenced ownership transfer, wire protocol and API, authentication, TLS and authorization tied to the threat model, operations, test strategy, milestones S0 to S4 with definitions of done, decisions for the owner and risks.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: one reading column, summary first, then phases, then the spec-by-spec ledger; tables scroll inside their own frames. */
+:root {
+  --bg: #f4f6f7;
+  --surface: #ffffff;
+  --ink: #14232b;
+  --muted: #5a6b74;
+  --line: #d5dde1;
+  --accent: #0b6b7a;
+  --accent-soft: #e0f0f2;
+  --done: #1f7a4d;
+  --done-soft: #e1f2e8;
+  --part: #9a6200;
+  --part-soft: #fbefd6;
+  --none: #66757d;
+  --none-soft: #e8ecee;
+  --miss: #a8382c;
+  --font-display: "Bricolage Grotesque", "Segoe UI", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0f191e; --surface: #17242b; --ink: #e4ecef; --muted: #9aabb3; --line: #2b3d46;
+    --accent: #5cc3d1; --accent-soft: #143840;
+    --done: #6fcf9a; --done-soft: #17382a; --part: #e8b657; --part-soft: #3d3014;
+    --none: #9aabb3; --none-soft: #25343c; --miss: #ef8d80;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0f191e; --surface: #17242b; --ink: #e4ecef; --muted: #9aabb3; --line: #2b3d46;
+  --accent: #5cc3d1; --accent-soft: #143840;
+  --done: #6fcf9a; --done-soft: #17382a; --part: #e8b657; --part-soft: #3d3014;
+  --none: #9aabb3; --none-soft: #25343c; --miss: #ef8d80;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 400 16px/1.55 var(--font-body);
+}
+main { max-width: 1040px; margin: 0 auto; padding: 40px 20px 80px; display: flex; flex-direction: column; gap: 56px; }
+header { display: flex; flex-direction: column; gap: 12px; }
+h1, h2, h3 { font-family: var(--font-display); text-wrap: balance; margin: 0; line-height: 1.15; }
+h1 { font-size: clamp(2rem, 5vw, 2.9rem); font-weight: 700; letter-spacing: -0.02em; }
+h2 { font-size: 1.55rem; font-weight: 700; letter-spacing: -0.01em; }
+h3 { font-size: 1.05rem; font-weight: 500; }
+p { margin: 0; max-width: 68ch; }
+.lede { font-size: 1.1rem; color: var(--muted); }
+.meta { font: 500 0.8rem var(--font-mono); color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px 18px; }
+section { display: flex; flex-direction: column; gap: 18px; }
+.note { color: var(--muted); font-size: 0.93rem; }
+code { font: 0.88em var(--font-mono); background: var(--none-soft); padding: 1px 5px; border-radius: 4px; }
+a { color: var(--accent); }
+a:focus-visible, nav a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+nav { display: flex; flex-wrap: wrap; gap: 8px; }
+nav a {
+  font-size: 0.85rem; text-decoration: none; color: var(--ink);
+  border: 1px solid var(--line); background: var(--surface); padding: 5px 11px; border-radius: 999px;
+}
+nav a:hover { border-color: var(--accent); color: var(--accent); }
+
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.tile { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 4px; }
+.tile b { font: 700 2rem/1 var(--font-display); font-variant-numeric: tabular-nums; }
+.tile span { font-size: 0.86rem; color: var(--muted); }
+
+.pill {
+  display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+  font: 500 0.74rem var(--font-mono); padding: 3px 9px; border-radius: 999px;
+}
+.pill::before { content: ""; width: 9px; height: 9px; border-radius: 50%; border: 2px solid currentColor; flex: none; }
+.pill.done { color: var(--done); background: var(--done-soft); }
+.pill.done::before { background: currentColor; }
+.pill.part { color: var(--part); background: var(--part-soft); }
+.pill.part::before { background: linear-gradient(90deg, currentColor 50%, transparent 50%); }
+.pill.none { color: var(--none); background: var(--none-soft); }
+
+.phases { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; }
+.phase { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px; display: flex; flex-direction: column; gap: 10px; border-top: 4px solid var(--none); }
+.phase.done { border-top-color: var(--done); }
+.phase.part { border-top-color: var(--part); }
+.phase-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.phase-id { font: 700 1.3rem var(--font-display); }
+.phase-when { font: 0.78rem var(--font-mono); color: var(--muted); }
+.phase ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: 0.92rem; }
+.phase li { display: grid; grid-template-columns: 18px 1fr; gap: 6px; }
+.phase li::before { font: 500 0.85rem var(--font-mono); }
+.phase li.y::before { content: "✓"; color: var(--done); }
+.phase li.h::before { content: "◐"; color: var(--part); }
+.phase li.n::before { content: "○"; color: var(--none); }
+
+.frame { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+th, td { text-align: left; vertical-align: top; padding: 11px 14px; border-bottom: 1px solid var(--line); }
+tr:last-child td { border-bottom: 0; }
+th { font: 500 0.74rem var(--font-mono); text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); background: var(--bg); white-space: nowrap; }
+td.id { font: 500 0.82rem var(--font-mono); white-space: nowrap; color: var(--accent); }
+td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.miss { color: var(--miss); font-weight: 600; }
+td.unk { color: var(--muted); }
+.ledger td:nth-child(3), .ledger td:nth-child(4) { min-width: 250px; }
+
+ol.steps { margin: 0; padding: 0; list-style: none; counter-reset: s; display: flex; flex-direction: column; gap: 12px; }
+ol.steps > li {
+  counter-increment: s; background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+  padding: 16px 18px 16px 64px; position: relative; display: flex; flex-direction: column; gap: 6px;
+}
+ol.steps > li::before {
+  content: counter(s); position: absolute; left: 18px; top: 14px;
+  font: 700 1.5rem var(--font-display); color: var(--accent); font-variant-numeric: tabular-nums;
+}
+ol.steps p { font-size: 0.93rem; }
+.tag { font: 0.74rem var(--font-mono); color: var(--muted); }
+
+.decisions { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; }
+.decision { background: var(--surface); border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 6px; font-size: 0.92rem; }
+.decision .rec { background: var(--accent-soft); border-radius: 6px; padding: 8px 10px; }
+.decision .rec b { color: var(--accent); }
+
+ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 8px; max-width: 72ch; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px; }
+footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--line); padding-top: 18px; }
+@media (max-width: 480px) { main { padding: 28px 16px 60px; gap: 44px; } ol.steps > li { padding-left: 52px; } }
+/* Additions for this page only; everything above is copied from docs/plan.html. */
+pre.diagram { margin: 0; overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; font: 0.8rem/1.45 var(--font-mono); color: var(--ink); }
+h3.sub { font-weight: 700; }
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; display: flex; flex-direction: column; gap: 8px; font-size: 0.93rem; }
+.card ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; }
+.done-means { background: var(--done-soft); border-radius: 6px; padding: 8px 10px; font-size: 0.9rem; }
+.done-means b { color: var(--done); }
+.decision .opts { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+</style>
+</head>
+<body>
+<main>
+
+<header>
+  <div class="meta"><span>DRIP-007 · P5</span><span>Workspace 0.2.0-alpha</span><span>13 December 2026</span><span>ADR 0005 (proposed)</span></div>
+  <h1>DriplyDB server plan</h1>
+  <p class="lede">How the embedded engine becomes an authenticated network service, and later a replicated one. Planning only: no server code exists, nothing here is measured, and nothing is committed until you answer the decisions at the end.</p>
+  <nav aria-label="Sections">
+    <a href="#summary">In short</a>
+    <a href="#goals">Goals</a>
+    <a href="#architecture">Architecture</a>
+    <a href="#replication">Replication</a>
+    <a href="#fencing">Ownership and fencing</a>
+    <a href="#protocol">Protocol and API</a>
+    <a href="#security">Security</a>
+    <a href="#ops">Operations</a>
+    <a href="#tests">Tests</a>
+    <a href="#milestones">Milestones</a>
+    <a href="#decisions">Decisions for you</a>
+    <a href="#risks">Risks and unknowns</a>
+  </nav>
+</header>
+
+<section id="summary">
+  <h2>In short</h2>
+  <div class="tiles">
+    <div class="tile"><b>0</b><span>lines of server code today; DRIP-007 is "not started" in the build plan</span></div>
+    <div class="tile"><b>5</b><span>milestones, S0 to S4; offline mesh deferred</span></div>
+    <div class="tile"><b>2</b><span>Raft libraries to spike before choosing (OpenRaft, raft-rs)</span></div>
+    <div class="tile"><b>12</b><span>decisions for you, each with a recommendation</span></div>
+  </div>
+  <ul class="plain">
+    <li><strong>One workspace is one embedded database.</strong> The server holds a <code>driply_core::Db</code> per workspace, each in its own <code>.drip</code> file. No new storage format and no shared files between tenants.</li>
+    <li><strong>Writes are deterministic commands from day one.</strong> A client sends a batch of operations with preconditions; the server runs it in one write transaction. No transaction stays open across the network. The same command can later be replayed from a replicated log with the same result.</li>
+    <li><strong>Single node first.</strong> The first server release (S1) is authenticated, TLS-only, audited and backed up, but not replicated. Then one replicated shard as a prototype (S2), then routing across shards with fenced ownership transfer (S3), then operational readiness (S4).</li>
+    <li><strong>Raft per shard, library chosen by a spike.</strong> OpenRaft is the candidate DRIP-007 names; raft-rs is the alternative. Both are run through the same simulated-network harness before any product code depends on one.</li>
+    <li><strong>Correctness evidence in this project's style:</strong> models and oracles, a deliberately injected bug for every check, simulated power loss (the harness already exists), deterministic simulation of partitions, then Jepsen-style runs on real Linux machines.</li>
+  </ul>
+</section>
+
+<section id="goals">
+  <h2>Goals and non-goals for the first server release</h2>
+  <p class="note">"First server release" means S1 below. Replication is a later milestone and is marked as such.</p>
+  <div class="two">
+    <div class="card">
+      <h3 class="sub">Goals</h3>
+      <ul>
+        <li>Remote access to everything the embedded API does today: records, DriplyQL queries, events and consumer offsets, agent checkpoints, task leases with fencing, reconcile, memory recall and context (DRIP-003, 004, 005).</li>
+        <li>Workspace routing: many workspaces in one process, each isolated in its own file (DRIP-007 P2).</li>
+        <li>Authenticated workspace identity and least privilege on every operation (DRIP-008, DRIP-016). TLS for every remote connection.</li>
+        <li>Safe retries over an unreliable network: a retried command takes effect at most once (extends threat T7).</li>
+        <li>Encryption at rest as decided for v1 (ADR 0003), owner-only file permissions as decided on 13 December.</li>
+        <li>Online, snapshot-consistent, encrypted backups and a tested restore.</li>
+        <li>Audit of access, policy changes and action intent, with payloads redacted (DRIP-008).</li>
+        <li>An API and command format that replication (S2) can reuse unchanged.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3 class="sub">Non-goals</h3>
+      <ul>
+        <li>Replication or automatic failover in S1. Machine loss is covered by backups only.</li>
+        <li>Interactive transactions held open across the network.</li>
+        <li>Cross-workspace atomic writes; global snapshots across workspaces (both excluded by DRIP-007 for the MVP).</li>
+        <li>Full SQL, PostgreSQL or Redis wire protocols (DRIP-012 puts these later, with compatibility matrices).</li>
+        <li>Offline mesh and device sync (DRIP-013).</li>
+        <li>Hostile-tenant isolation beyond separate files and per-request authorization: the server process itself is trusted.</li>
+        <li>Promised RPO/RTO or throughput figures. DRIP-007 says these are defined per deployment after testing.</li>
+        <li>Internet exposure before an independent security review (see decision 9).</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section id="architecture">
+  <h2>Architecture</h2>
+
+  <h3 class="sub">Process model</h3>
+  <p>A new optional crate, <code>driply-server</code>, depends on core, memory and ql. Core stays synchronous and network-free, as DRIP-001 requires; the dependency still points toward core. The server is async at its boundary (tokio) and does all database work on blocking threads:</p>
+  <ul class="plain">
+    <li><strong>One writer per open workspace.</strong> Each workspace has a bounded command queue drained by one thread that owns its write transactions. This keeps core's single-writer rule as it is, and a full queue answers <code>quota_exhausted</code> just like the embedded writer admission (default 64 waiting writers).</li>
+    <li><strong>Readers on a shared blocking pool.</strong> Reads open a snapshot (<code>Db::view</code>), so they never wait for the writer.</li>
+    <li><strong>A system database</strong> (<code>system.drip</code>, encrypted) holds tokens, roles, the routing table and the audit stream. It is an ordinary Driply database, so it gets the same tests, backups and migrations.</li>
+    <li><strong>Bounded open workspaces.</strong> Idle workspaces are closed. Each open redb handle has its own page cache (32 MiB by default, a manual setting by your 12 December decision), and reopening costs about 30 ms on the Windows development machine (ADR 0001, caveat 7; not measured on Linux). Both feed the limit, which is a configuration value until measured.</li>
+  </ul>
+<pre class="diagram" aria-label="Single-node server architecture">
+ clients: Rust SDK, Python SDK, CLI, later MCP tools (DRIP-012)
+          |  TLS, bearer token
+          v
+ +-------------------------- driply-server process ---------------------------+
+ |  listener -> authenticate -> authorize (workspace, role) -> route -> audit  |
+ |                                         |                                   |
+ |            +----------------------------+-------------------+               |
+ |            v                            v                   v               |
+ |   workspace 7                  workspace 12             system database     |
+ |   command queue + 1 writer     command queue + 1 writer  tokens, roles,     |
+ |   snapshot readers             snapshot readers          routing, audit     |
+ |   Db  -> data/ws/7.drip        Db  -> data/ws/12.drip    data/system.drip   |
+ +-----------------------------------------------------------------------------+
+     files: owner-only permissions; values encrypted (ADR 0003)
+</pre>
+
+  <h3 class="sub">Workspace routing and how a shard maps to an embedded database</h3>
+  <p>DRIP-002's key encoding already starts with the workspace ID, and a <code>Db</code> opened with the wrong workspace is refused as <code>unauthorized</code>. The server uses one file per workspace, so routing is a map from workspace ID to file (S1) and later to shard and node (S3). Threat-model assumption 5 ("the workspace ID is not a security boundary") stops being true over the network, because the server takes the workspace from the authenticated token, never from the request alone.</p>
+  <p>A <strong>shard</strong> is the unit of replication and placement: a set of workspaces that share one Raft log. Each workspace in it is still its own <code>Db</code> file. Moving a workspace means moving it between shards. Prototype with one workspace per shard; whether production groups several is decision 12.</p>
+
+  <h3 class="sub">Commands: the bridge between single node and replication</h3>
+  <p>Today an embedded caller writes inside <code>Db::update(|tx| ...)</code>, a closure that can read, decide and write. That cannot cross a network or be replayed from a log. The server instead accepts a <strong>command</strong>:</p>
+  <ul class="plain">
+    <li>A client-chosen <strong>command ID</strong>, a target workspace, the ownership epoch the client's router believed in (S3), and a list of operations: <code>put</code>, <code>put_if</code>, <code>delete</code>, <code>checkpoint</code> (with expected version), <code>append</code> (with event ID), <code>ack</code>, <code>task_create</code>, <code>task_lease</code>, <code>task_finish</code> (with fencing token), <code>task_reconcile</code>, <code>remember</code>, <code>forget</code>.</li>
+    <li>Executed in one <code>WriteTxn</code>: all operations commit or none do. A failed precondition returns <code>conflict</code> and the index of the operation that failed.</li>
+    <li><strong>Time is chosen once.</strong> <code>task_lease</code> needs <code>now_ms</code>. Core never reads the clock, so the node that accepts the command stamps the time into it; replay uses the stamped value. Apply takes the larger of the stamp and the last applied time, so a leader with a clock behind the previous one cannot move lease time backwards.</li>
+    <li><strong>Retries are safe.</strong> The command ID and its result are written in the same transaction as its effects. A retry with the same ID returns the stored result and changes nothing. How long IDs are kept is a configuration bound; after it, a retry is refused, not re-applied.</li>
+  </ul>
+  <p>This covers the whole DRIP-003 agent protocol: lease, persist intent and checkpoint in one command; perform the external action; persist outcome and next checkpoint in a second command; reconcile when the outcome is uncertain. What is lost is read-then-decide logic inside one transaction; clients express it as preconditions instead (decision 3).</p>
+</section>
+
+<section id="replication">
+  <h2>Replication (S2 onward)</h2>
+  <p>DRIP-007 asks for a single authoritative leader per shard, replicated ordered commands, acknowledgement after quorum persistence, deterministic apply with no clock or random decisions, snapshots that carry the applied log index and catalog version, linearizable reads validated with the leader or quorum, and explicitly stale follower reads. The command model above is designed to drop into that:</p>
+  <ul class="plain">
+    <li><strong>Log entries are commands.</strong> The leader assigns order; every replica applies the same commands in the same order to its own <code>Db</code> files.</li>
+    <li><strong>Apply is idempotent across restarts.</strong> Each workspace database stores the last applied log index in the same transaction as the command. After a crash a replica replays from there.</li>
+    <li><strong>Acknowledge after quorum persistence and leader apply.</strong> The client gets the command's result, which only apply can produce (a precondition may fail).</li>
+    <li><strong>Snapshots are backups.</strong> <code>Db::backup</code> is already snapshot-consistent, encrypted with the source's key, and tested under interruption. A snapshot is that copy plus applied index and catalog version, sent to a lagging follower in chunks.</li>
+    <li><strong>Reads.</strong> Default linearizable (confirmed with the quorum before serving from the leader's snapshot). A request may ask for stale reads, which any replica serves and which reports how far behind it is.</li>
+    <li><strong>Two durable writes per command</strong> (Raft log, then the workspace database). Whether the database may skip its own sync because the log can replay it is a later optimisation, only after the power-loss tests show it is safe. Default: both durable.</li>
+  </ul>
+<pre class="diagram" aria-label="One replicated shard">
+             shard 3 (Raft group)                        routing group (Raft, small)
+   +-----------+   +-----------+   +-----------+         workspace -> shard, epoch
+   |  node A   |   |  node B   |   |  node C   |
+   |  leader   |-->| follower  |   | follower  |<--+
+   | raft log  |   | raft log  |   | raft log  |   |  append entries, snapshots
+   | ws 7.drip |   | ws 7.drip |   | ws 7.drip |   |  (mutual TLS between nodes)
+   | ws 9.drip |   | ws 9.drip |   | ws 9.drip |---+
+   +-----------+   +-----------+   +-----------+
+   apply(command) -> one WriteTxn per command, applied index stored in the same transaction
+</pre>
+
+  <h3 class="sub">Choosing how to replicate</h3>
+  <div class="frame">
+    <table>
+      <thead><tr><th>Option</th><th>For</th><th>Against</th><th>Verdict</th></tr></thead>
+      <tbody>
+        <tr><td><strong>OpenRaft</strong></td>
+          <td>The candidate DRIP-007 names. Async, so it fits a tokio server. Ships membership change, snapshot transfer and a linearizable-read check, so we write less consensus code. Storage and network are traits we implement over Driply files and our own transport.</td>
+          <td>Pre-1.0, and its API has changed between minor releases: pin a version and budget for upgrades. It runs its own async tasks, so a fully deterministic simulation needs a simulated runtime (to evaluate in the spike). Our implementation of its storage traits is where bugs would sit.</td>
+          <td>First candidate, subject to the spike.</td></tr>
+        <tr><td><strong>raft-rs</strong> (the etcd Raft design in Rust)</td>
+          <td>Years of production use in TiKV. A plain state machine with no I/O of its own: deterministic by construction, easy to simulate, close to core's synchronous style.</td>
+          <td>We write the log storage, transport, snapshot sending, timers and driving loop ourselves: more of our code on the safety-critical path. Also pre-1.0.</td>
+          <td>Alternative, decided by the same spike.</td></tr>
+        <tr><td><strong>Our own Raft</strong></td>
+          <td>Full control; built for our simulator from the start.</td>
+          <td>Consensus is easy to get subtly wrong; DRIP-016's "never invent" rule for cryptography applies in spirit. Large effort, no product gain.</td>
+          <td>Rejected.</td></tr>
+        <tr><td><strong>Primary/backup with an external coordinator</strong> (etcd or similar)</td>
+          <td>Simple data path.</td>
+          <td>Another system to deploy and operate, against "embedded first, small". Safety rests on lease timing and clocks.</td>
+          <td>Rejected.</td></tr>
+        <tr><td><strong>File or page shipping</strong></td>
+          <td>No consensus; good for disaster-recovery copies.</td>
+          <td>redb has no page log to ship. Asynchronous, so a failover can lose acknowledged writes. No fencing.</td>
+          <td>Rejected for replication; backup shipping is S1's recovery story.</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p><strong>Spike criteria</strong> (S0, both libraries, same toy key-value state machine): passes the simulated-partition checks below with the injected bugs caught; can run under seeded, deterministic simulation (time, message order, crashes) without patching the library; snapshot install and membership change demonstrated; amount and kind of glue code we had to write; licence and dependency audit (<code>cargo audit</code>, as the core already does). The result is written into ADR 0005 before S2 starts.</p>
+</section>
+
+<section id="fencing">
+  <h2>Ownership, fencing and offline mesh</h2>
+  <div class="two">
+    <div class="card">
+      <h3 class="sub">Two kinds of fencing</h3>
+      <ul>
+        <li><strong>Task fencing tokens</strong> (DRIP-003) already exist: a per-workspace counter bumped by every lease, checked by <code>task_finish</code>. They are data in the workspace, so replication carries them unchanged and a new leader can never reissue an old token.</li>
+        <li><strong>Ownership epochs</strong> are new. Each workspace's catalog records which shard owns it and at which epoch. Every command carries the epoch its router used; apply refuses a mismatch with a redirect. A Raft term stops two leaders in one group; the epoch stops two groups that both believe they own a workspace.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3 class="sub">Fenced ownership transfer (S3)</h3>
+      <ul>
+        <li>1. Snapshot the workspace from the source shard and install it on the target as a non-owner.</li>
+        <li>2. Catch up by replaying the source's commands for that workspace.</li>
+        <li>3. Write a <strong>fence</strong> command (epoch + 1, "moved to shard T") into the source's log. From its apply on, the source refuses the workspace's commands.</li>
+        <li>4. Target applies the last commands up to the fence, takes ownership at the new epoch.</li>
+        <li>5. Update the routing group. Clients that hit the old owner get a redirect.</li>
+      </ul>
+      <p class="note">The workspace is unavailable for writes between 3 and 4. How long is unknown until measured.</p>
+    </div>
+    <div class="card">
+      <h3 class="sub">Offline mesh: deferred</h3>
+      <p>DRIP-007 describes replicating selected immutable events and mergeable fields between offline peers, with critical records authoritative and conflicts turned into proposals. That is DRIP-013's design and needs device identity, tombstones and conflict policies first. None of the milestones here builds it.</p>
+      <p>What the server keeps so it is not precluded: per-stream commit-order sequences, record versions, stable command IDs, and peer authentication by mutual TLS.</p>
+    </div>
+  </div>
+</section>
+
+<section id="protocol">
+  <h2>Wire protocol and API surface</h2>
+  <p>Recommended: gRPC (HTTP/2, protobuf) through <code>tonic</code>, TLS always (decision 4). It gives generated clients for the Python SDK and others, server streaming for event subscriptions, and deadlines in the protocol. Values travel as Driply's own encoding (<code>Value::encode</code>) in a bytes field, so there is one value format, already fuzzed. Messages get golden fixtures and size limits, as DRIP-012 requires for any protocol.</p>
+  <div class="frame">
+    <table>
+      <thead><tr><th>Call</th><th>Role</th><th>Maps to</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td class="id">Execute</td><td>writer</td><td>one <code>WriteTxn</code>; the operations in <em>Commands</em> above</td><td>Returns per-operation results, the commit position, and the stored result on a retried command ID.</td></tr>
+        <tr><td class="id">Get / Scan</td><td>reader</td><td><code>ReadTxn</code> get, bounded scan</td><td>Scan pages are capped (<code>MAX_SCAN_LIMIT</code> is 10,000 today) with an opaque continuation; each page is its own snapshot unless a snapshot handle is requested (open question in S0).</td></tr>
+        <tr><td class="id">Query / Explain</td><td>reader</td><td><code>driply_ql::run</code>, <code>explain</code></td><td>Parameters only, never string-built. Server-side limits for scanned rows and deadline override client values downward, never upward.</td></tr>
+        <tr><td class="id">Recall / Context</td><td>reader</td><td><code>driply_memory::recall</code>, <code>context</code></td><td>Token budget as today; <code>now_ms</code> stamped by the server.</td></tr>
+        <tr><td class="id">ReadStream / Subscribe</td><td>reader</td><td>stream reads from a sequence</td><td>Subscribe is server streaming. Subscriptions are not built in core yet (P4 in the build plan); S1 can poll-and-push from the server.</td></tr>
+        <tr><td class="id">TaskGet / StateGet</td><td>reader</td><td>task and checkpoint reads</td><td>Lease and finish go through Execute so they are commands.</td></tr>
+        <tr><td class="id">Info</td><td>reader</td><td><code>Db::info</code></td><td>Collection and stream names are visible metadata (T21), shown only to the workspace's own principals.</td></tr>
+        <tr><td class="id">Backup / Rekey</td><td>workspace admin</td><td><code>Db::backup_with</code>, <code>Db::rekey</code></td><td>Backup writes server-side (temporary name, rename on success); no file is streamed to clients in S1.</td></tr>
+        <tr><td class="id">Workspaces, tokens, roles</td><td>server operator</td><td>system database</td><td>Create and retire workspaces, issue and revoke tokens. All audited.</td></tr>
+        <tr><td class="id">Health, metrics</td><td>none (separate port)</td><td>process state</td><td>Liveness and readiness; metrics in Prometheus text format. Bound to localhost by default.</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p><strong>Errors.</strong> The seven stable core codes (<code>conflict</code>, <code>invalid_input</code>, <code>unauthorized</code>, <code>quota_exhausted</code>, <code>corruption</code>, <code>io</code>, <code>cancelled</code>) pass through unchanged. The server adds only transport-level outcomes: <code>unavailable</code> (try again), <code>moved</code> (with the new owner, S3) and <code>not_leader</code> (S2). Messages sent to clients carry no file paths (threat T19).</p>
+  <p><strong>Every request carries a deadline</strong>, capped by the server. Known gap: the deadline is checked between scan pages, not inside one engine call (T10), so an expensive page can overrun it.</p>
+</section>
+
+<section id="security">
+  <h2>Authentication, TLS and authorization</h2>
+  <p>The threat model today covers only the embedded library and says the server "introduces a new boundary, a network one, and needs this document rewritten around it". That rewrite is part of S1's definition of done. The central assumption changes from "the host process is fully trusted" to "the server process and its machine are trusted; clients and the network are not".</p>
+  <div class="two">
+    <div class="card">
+      <h3 class="sub">TLS</h3>
+      <ul>
+        <li>rustls, TLS 1.3 minimum (decision 5 covers whether 1.2 is needed for clients).</li>
+        <li>No plaintext listener except on loopback for development; the server refuses to start a non-loopback listener without a certificate.</li>
+        <li>Between nodes (S2+): mutual TLS with a cluster CA; a node's identity comes from its certificate, so a forged peer cannot join or send Raft messages.</li>
+        <li>Honest cost: rustls needs a crypto provider (ring or aws-lc-rs) and both contain C or assembly, so the server build is not C-free the way the redb-only core is (ADR 0002). Acceptable for a server crate; noted so it is a decision, not a surprise.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3 class="sub">Authentication</h3>
+      <ul>
+        <li>Server-issued API tokens (recommended, decision 5): random, shown once, stored only as a keyed hash in the system database, with expiry and revocation.</li>
+        <li>Each token is bound to one workspace and one role. The workspace comes from the token, not the request body.</li>
+        <li>Failed authentications are rate-limited and audited without the token value.</li>
+        <li>OIDC or JWT from an external identity provider: later, if a pilot needs it.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3 class="sub">Authorization</h3>
+      <ul>
+        <li>Default deny (DRIP-016). Roles per workspace: <strong>reader</strong>, <strong>writer</strong>, <strong>admin</strong>; plus a server-wide <strong>operator</strong>.</li>
+        <li>Optional <strong>agent</strong> scope (DRIP-016 scoped agent identities): a token limited to named agent IDs, allowed only to lease and finish tasks and write its own checkpoints (decision 6).</li>
+        <li>The existing query collection allow-list becomes a per-token restriction.</li>
+        <li>Checked on every call, including stream subscriptions on each push.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3 class="sub">Keys and files</h3>
+      <ul>
+        <li>Each workspace file keeps its own data key (ADR 0003). The server unwraps them with a server key from a key file with owner-only permissions (decision 7).</li>
+        <li>Owner-only permissions on every file the server creates, per your 13 December decision.</li>
+        <li>Run as a dedicated service account. The server is the only writer, which narrows T23 (rollback by someone who can write the file) to people with that account or root.</li>
+      </ul>
+    </div>
+  </div>
+  <div class="frame">
+    <table>
+      <thead><tr><th>Threat</th><th>Today (embedded)</th><th>With the server</th></tr></thead>
+      <tbody>
+        <tr><td class="id">T7</td><td>Lost acknowledgement safe for idempotent operations</td><td>Command IDs make every command safe to retry within the retention bound.</td></tr>
+        <tr><td class="id">T8, T10</td><td>Writer admission, scan limits, deadlines</td><td>Now reachable by remote clients: add connection limits, request size caps, per-token concurrency limits, and server-side caps on client-supplied limits.</td></tr>
+        <tr><td class="id">T11</td><td>Parser fuzzed, no injection path</td><td>Parser reachable remotely; the wire decoder is fuzzed the same way.</td></tr>
+        <tr><td class="id">T15</td><td>Values encrypted; no file permissions</td><td>Owner-only files, dedicated account; values encrypted as before.</td></tr>
+        <tr><td class="id">T19</td><td>Not assessed</td><td>Must be done before S1: error text, logs and metrics reviewed so no values, tokens or paths reach clients or logs.</td></tr>
+        <tr><td class="id">T21</td><td>Names, IDs, sizes visible in the file (accepted for v1)</td><td>Also keep names out of metric labels and logs by default; use numeric workspace IDs.</td></tr>
+        <tr><td class="id">Assumption 5</td><td>Workspace ID is not a boundary</td><td>It becomes one: taken from the authenticated token.</td></tr>
+        <tr><td class="id">New</td><td>(no network)</td><td>Unauthenticated access, cross-tenant access, token theft and replay, downgrade to plaintext, forged cluster peers, connection floods, audit tampering, snapshot interception. Each gets a row and a test in the rewritten threat model.</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p><strong>Audit log</strong> (DRIP-008): authentication results, every authorization denial, token and role changes, workspace creation and retirement, backups, rekeys, and the action intent recorded by task leases. Payloads redacted. Stored as an append-only stream in the system database, hash-chained so that deletion or edits inside the chain are detectable (decision 10). Not a defence against someone with the server's account; export to an external sink covers that later.</p>
+</section>
+
+<section id="ops">
+  <h2>Operations</h2>
+  <div class="two">
+    <div class="card">
+      <h3 class="sub">Configuration</h3>
+      <ul>
+        <li>One TOML file plus command-line overrides; secrets referenced by path, never inline.</li>
+        <li>Layout: <code>data/system.drip</code>, <code>data/ws/&lt;id&gt;.drip</code>, a keys directory; all owner-only.</li>
+        <li>Per-workspace limits (quota, scan rows, writers, cache size) with server defaults.</li>
+        <li><code>verify_on_open</code> on for the system database; for workspaces, the CLI's rule (on under 256 MiB) as a default, configurable.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3 class="sub">Backups and restore</h3>
+      <ul>
+        <li>Online, per workspace, from a snapshot (<code>Db::backup_with</code>): never blocks writers, written to a temporary name and renamed, encrypted.</li>
+        <li>Scheduled by configuration; system database included.</li>
+        <li>Restore is offline in S1: place the file, update routing, start. A restore drill is part of the test suite, as DRIP-008 asks ("restore backups routinely").</li>
+        <li>RPO in S1 equals the backup interval. Stated, not hidden.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3 class="sub">Upgrades</h3>
+      <ul>
+        <li>S1: stop, replace, start. File format changes use ADR 0004 migrations, opt-in per workspace with a backup first.</li>
+        <li>S2+: commands live in the Raft log, so they become a versioned format with golden fixtures. Rolling upgrades need a cluster version: new nodes keep writing old command versions until every node runs the new binary.</li>
+        <li>No downgrade after a format migration (ADR 0004); the backup is the way back.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3 class="sub">Metrics and logs</h3>
+      <ul>
+        <li>Requests by call and result code, latency percentiles, commit latency, queue depth and admission refusals, open workspaces, scan-limit and deadline hits, authentication failures.</li>
+        <li>S2+: term, leader, commit and apply index, follower lag, snapshot sends, backlog against its bound (DRIP-007 asks for a bounded replication backlog).</li>
+        <li>Structured logs with no values or tokens; numeric workspace IDs.</li>
+        <li>Graceful shutdown: stop accepting, drain queues, close databases.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section id="tests">
+  <h2>Test strategy</h2>
+  <p class="note">Same rules as the embedded engine: every check is shown to catch at least one deliberately injected bug before it counts as evidence, and every result names the test that produced it.</p>
+  <div class="frame">
+    <table>
+      <thead><tr><th>Layer</th><th>What runs</th><th>Oracle</th><th>Injected bugs it must catch</th></tr></thead>
+      <tbody>
+        <tr><td>Commands</td><td>Random command sequences, every backend, plain and encrypted (extends <code>driply-core/tests/model.rs</code>)</td><td>In-memory model of workspaces, tasks, streams and the retry table</td><td>A precondition ignored; half a batch applied; command ID stored in a separate transaction; lease time taken from the clock instead of the stamp</td></tr>
+        <tr><td>Wire protocol</td><td>Golden message fixtures; coverage-guided fuzzing of the decoder (cargo-fuzz, as for the parser); oversized and truncated frames</td><td>Decoder never panics, never allocates beyond limits; fixtures byte-exact</td><td>A length checked after allocation; an unknown field silently accepted</td></tr>
+        <tr><td>Authorization</td><td>Generated matrix: every call &times; every role &times; own or foreign workspace &times; missing, expired, revoked token</td><td>A table of expected allow or deny</td><td>One call missing its check; workspace read from the request body instead of the token; revocation cached too long</td></tr>
+        <tr><td>Single-node crash</td><td>Kill the server process while clients write (like the existing CLI kill tests); simulated power loss on the system and workspace files with the existing torn-write disk</td><td>Every acknowledged command present; client histories linearizable against the model (a small Wing&ndash;Gong style checker)</td><td>Acknowledge before commit; retry table not durable</td></tr>
+        <tr><td>Retries</td><td>Drop responses at random, clients retry with the same command ID</td><td>Each command takes effect once</td><td>Retry table keyed without the workspace</td></tr>
+        <tr><td>Replication, simulated (S2)</td><td>Whole cluster in one process with seeded network, clock and disk: partitions, loss, duplication, reordering, crashes, power loss on any node, clock jumps</td><td>Linearizable histories; at most one leader commits per index; replicas byte-equal after quiescence (backup digests); no acknowledged write lost while a quorum's disks are honest; backlog within bound</td><td>Acknowledge before quorum; follower answers a linearizable read; snapshot without applied index; apply not idempotent on restart; epoch check skipped</td></tr>
+        <tr><td>Replication, real processes</td><td>Three real binaries on one machine with a fault proxy between them (drop, delay, partition) and kill -9</td><td>Same history checker</td><td>Same list, on the real transport</td></tr>
+        <tr><td>Ownership transfer (S3)</td><td>Move workspaces under load, with partitions during each step</td><td>No command accepted by two owners; no write lost; clients redirected</td><td>Fence written after the routing switch; old owner accepts at a stale epoch</td></tr>
+        <tr><td>Jepsen-style (S4)</td><td>Linux machines or VMs with network partitions, process pauses, clock skew; either Jepsen itself or a Rust harness with Elle-style list-append checks</td><td>History checkers</td><td>A sample of the bugs above, re-injected</td></tr>
+        <tr><td>Drills</td><td>Backup and restore, leader loss, node replacement, rolling upgrade with mixed versions</td><td>Restored data equals the source; old log entries replay on the new binary</td><td>Backup of a moving target; unversioned command change</td></tr>
+        <tr><td>Performance</td><td><code>driply-bench</code> in client mode against the server</td><td>None: measured and published with durability mode and hardware, never promised</td><td>(not applicable)</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p><strong>Deterministic simulation is the main bet.</strong> Core already takes time as an argument and the storage layer already has a simulated disk. The server must be written so the network, timers and disk can be swapped for simulated ones from the start; adding that later is expensive. Options for the simulator (<code>turmoil</code>, <code>madsim</code>, or our own scheduler) are chosen in S0 along with the Raft library, because the library has to run inside it.</p>
+  <p class="note">Limit: Jepsen-style runs need Linux machines. All testing so far has been on one Windows workstation (decision 8).</p>
+</section>
+
+<section id="milestones">
+  <h2>Milestones</h2>
+  <p class="note">DRIP-010 places the server, a replication prototype and versioning research in P5, months 7 to 12, for a team of 4 to 6. I have not estimated durations; re-estimate after S0.</p>
+  <ol class="steps">
+    <li><h3>S0 · Design and spikes</h3><span class="tag">DRIP-007, 008, 012 · no product code</span>
+      <p>Command model written down (operations, preconditions, results, retry table, time stamping). Wire schema draft. Threat model rewritten for the network boundary. Raft spike: OpenRaft and raft-rs on one toy state machine through one simulated-network harness, with injected bugs. Simulator and async runtime chosen. TLS crypto provider chosen.</p>
+      <p class="done-means"><b>Done means:</b> spike report with each library's results against the criteria; ADR 0005 accepted or amended; your answers to the decisions below recorded.</p></li>
+    <li><h3>S1 · Single-node authenticated server</h3><span class="tag">DRIP-007 P2, 008, 016 · first server release</span>
+      <p><code>driply-server</code> crate and binary: workspace routing, per-workspace writer queues, the API table above, command IDs, TLS, tokens and roles, audit stream, system database, backups, metrics, configuration, graceful shutdown. Rust client first; Python client if the pilot needs it.</p>
+      <p class="done-means"><b>Done means:</b> every command, protocol, authorization, crash and retry test in the table passes with its injected bugs caught; protocol fuzzing run with no crash; restore drill passes; T19 reviewed; rewritten threat model has a row and a test for every new threat; release blockers from DRIP-008 absent (no tenant isolation failure, no acknowledged write lost under process kill or simulated power loss).</p></li>
+    <li><h3>S2 · Replicated shard prototype</h3><span class="tag">DRIP-007 P3 · prototype, not a release</span>
+      <p>One shard, three nodes, the chosen Raft library, commands as log entries, snapshots from backups, linearizable and stale reads, membership change, mutual TLS between nodes.</p>
+      <p class="done-means"><b>Done means:</b> DRIP-007 acceptance in simulation and on real processes: partition and leader-loss tests, no split-brain commits, snapshot catch-up, bounded backlog, every injected replication bug caught. Write latency and throughput measured and published with hardware stated.</p></li>
+    <li><h3>S3 · Routing across shards and fenced ownership transfer</h3><span class="tag">DRIP-007 P3–P4</span>
+      <p>Replicated routing group, ownership epochs, workspace moves (snapshot, catch-up, fence, switch), client redirects, bounded scatter/gather for operator queries across workspaces, with deadlines.</p>
+      <p class="done-means"><b>Done means:</b> moves under load and partitions never accept a command at two owners and never lose a write; routing metadata consistent after any failure in the simulation.</p></li>
+    <li><h3>S4 · Operational readiness</h3><span class="tag">DRIP-007 acceptance, DRIP-010 readiness review</span>
+      <p>Rolling upgrades with a cluster version, failover and restore drills on Linux, Jepsen-style runs, runbooks, published benchmark scripts and raw results, SBOM and signed release artifacts (DRIP-008).</p>
+      <p class="done-means"><b>Done means:</b> drills pass and RPO/RTO are measured for a named deployment shape (not promised in general); the separate operational readiness review DRIP-010 requires has taken place.</p></li>
+  </ol>
+  <p><strong>Not scheduled:</strong> offline mesh and device sync (DRIP-013), SQL and MCP adapters on the server (DRIP-012; read-only MCP tools could follow S1 cheaply), horizontal scale beyond workspace partitioning.</p>
+</section>
+
+<section id="decisions">
+  <h2>Decisions for you</h2>
+  <p class="note">Each changes what gets built. Recommendations are mine and are marked as such.</p>
+  <div class="decisions">
+    <div class="decision"><h3>1. Is the first server release single-node?</h3>
+      <ul class="opts"><li>a. Single-node S1, replication as a later milestone</li><li>b. Replicated from the first release</li></ul>
+      <p class="rec"><b>Recommendation:</b> a. It gets an authenticated service to pilots sooner and the command model keeps replication open. Cost: machine loss means restore from backup.</p></div>
+    <div class="decision"><h3>2. Who picks the Raft library?</h3>
+      <ul class="opts"><li>a. The S0 spike decides, written into ADR 0005, you sign off before S2</li><li>b. Commit to OpenRaft now, as DRIP-007 suggests</li></ul>
+      <p class="rec"><b>Recommendation:</b> a. Whether either library runs under deterministic simulation is unknown and decides how testable replication is.</p></div>
+    <div class="decision"><h3>3. Command batches or interactive transactions over the network?</h3>
+      <ul class="opts"><li>a. Commands with preconditions only</li><li>b. Interactive transactions too</li></ul>
+      <p class="rec"><b>Recommendation:</b> a. Covers the DRIP-003 protocol, safe to retry and replicate. b holds the one writer across round trips and blocks replication.</p></div>
+    <div class="decision"><h3>4. Which wire protocol?</h3>
+      <ul class="opts"><li>a. gRPC over HTTP/2 (tonic)</li><li>b. HTTP/1.1 with JSON</li><li>c. Our own binary framing over TLS</li></ul>
+      <p class="rec"><b>Recommendation:</b> a, with an HTTP/JSON gateway only if a pilot or MCP needs it. b is simplest for scripts but has no streaming and loses integer precision in JSON; c means writing every client by hand.</p></div>
+    <div class="decision"><h3>5. How do clients authenticate?</h3>
+      <ul class="opts"><li>a. Server-issued API tokens per workspace and role</li><li>b. Client TLS certificates</li><li>c. An external identity provider (OIDC/JWT)</li></ul>
+      <p class="rec"><b>Recommendation:</b> a, TLS 1.3 only, mutual TLS between nodes. c later if a customer needs single sign-on.</p></div>
+    <div class="decision"><h3>6. How fine-grained is authorization in S1?</h3>
+      <ul class="opts"><li>a. Workspace roles (reader, writer, admin) plus an agent-scoped token for task leases and own checkpoints</li><li>b. Workspace roles only</li><li>c. Per-collection permissions now</li></ul>
+      <p class="rec"><b>Recommendation:</b> a if the PromptX pilot runs agents with separate credentials; otherwise b, adding the agent scope when it does. c waits for DRIP-016.</p></div>
+    <div class="decision"><h3>7. Where does the server's encryption key come from?</h3>
+      <ul class="opts"><li>a. A key file with owner-only permissions</li><li>b. A passphrase typed at start</li><li>c. An external key service (cloud KMS, HSM)</li></ul>
+      <p class="rec"><b>Recommendation:</b> a for S1, behind an interface so c can be added. b blocks unattended restarts.</p></div>
+    <div class="decision"><h3>8. Which OS is the supported server platform?</h3>
+      <ul class="opts"><li>a. Linux x86_64, Windows for development only</li><li>b. Linux and Windows both supported</li><li>c. Windows only</li></ul>
+      <p class="rec"><b>Recommendation:</b> a. Needs a Linux machine or CI runner, which ties in with the repository you said you would create for CI. Nothing has been measured on Linux yet.</p></div>
+    <div class="decision"><h3>9. Private network or internet-facing?</h3>
+      <ul class="opts"><li>a. Private network only for the first release</li><li>b. Internet-facing from the start</li></ul>
+      <p class="rec"><b>Recommendation:</b> a, with an independent security review of authentication and TLS before any internet exposure, like the open review of the encryption design (T27).</p></div>
+    <div class="decision"><h3>10. How tamper-evident is the audit log?</h3>
+      <ul class="opts"><li>a. Append-only stream in the system database</li><li>b. The same, hash-chained</li><li>c. Shipped to an external log store</li></ul>
+      <p class="rec"><b>Recommendation:</b> b in S1, c later. Hash-chaining is cheap and testable; it does not stop someone with the server's account from rewriting the whole chain.</p></div>
+    <div class="decision"><h3>11. Is offline mesh part of the server roadmap?</h3>
+      <ul class="opts"><li>a. Defer to the DRIP-013 sync track</li><li>b. Prototype alongside S2</li></ul>
+      <p class="rec"><b>Recommendation:</b> a. It needs device identity, tombstones and conflict policies that do not exist yet.</p></div>
+    <div class="decision"><h3>12. How many workspaces share one Raft group?</h3>
+      <ul class="opts"><li>a. One workspace per group</li><li>b. Several workspaces per group (bounded)</li></ul>
+      <p class="rec"><b>Recommendation:</b> prototype a in S2, plan for b: many small groups multiply heartbeats and logs. Decide with S2's measurements.</p></div>
+  </div>
+</section>
+
+<section id="risks">
+  <h2>Risks and unknowns</h2>
+  <ul class="plain">
+    <li><strong>Raft library maturity.</strong> Both candidates are pre-1.0. A breaking upgrade or a bug in how we implement their storage traits is the most likely source of a replication safety bug. Mitigation: pin, spike, simulate.</li>
+    <li><strong>Simulation retrofits are expensive.</strong> If S1 is written against real sockets and clocks everywhere, S2's deterministic tests cost a rewrite. The I/O boundary has to be designed in S0.</li>
+    <li><strong>Write latency.</strong> One durable commit is about 3 ms p50 on the development machine (ADR 0001). Replication adds a quorum log write and a network round trip, and the state machine write may stay durable too. Unmeasured; batching in the leader helps but changes latency.</li>
+    <li><strong>Many workspaces per process.</strong> Each open redb handle has its own cache and reopening is slow on Windows. Memory per workspace and the right number of open handles are unknown.</li>
+    <li><strong>The storage trait copies data</strong> (build plan risk). It adds cost on every server read too; not a correctness risk.</li>
+    <li><strong>Deadlines are coarse</strong> (T10): a single scan page can overrun the client's deadline.</li>
+    <li><strong>Error and log leakage</strong> (T19) has never been reviewed and becomes remote-visible.</li>
+    <li><strong>No Linux and no multi-machine environment.</strong> Every number in this project comes from one Windows workstation. Jepsen-style testing and a server support claim both need Linux.</li>
+    <li><strong>Encryption design unreviewed</strong> (T27). A server multiplies the data it protects; the review is still open.</li>
+    <li><strong>Scope.</strong> The build plan already lists search, SDKs, mobile and import ahead of the server. S0 can start in parallel; S1 competes with them for the same people.</li>
+  </ul>
+</section>
+
+<footer>
+  Sources: <code>docs/spec/DRIP-001…018.md</code> (mainly 007, 003, 008, 010, 012, 013, 016), <code>docs/threat-model.md</code>, ADRs 0001 to 0004, <code>docs/plan.html</code>, and the public API of <code>driply-core</code> (<code>lib.rs</code>, <code>state.rs</code>, <code>events.rs</code>) at commit 9c1e854. Architecture record: <code>docs/adr/0005-server-architecture.md</code>.
+</footer>
+
+</main>
+</body>
+</html>
