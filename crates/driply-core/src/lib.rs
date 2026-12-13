@@ -10,11 +10,13 @@
 #![forbid(unsafe_code)]
 
 mod events;
+mod migrate;
 mod state;
 
 pub use driply_storage::{BackendKind, Durability, Encryption, KdfParams, KeySource, Secret};
 pub use driply_types::{Error, Result, Value};
 pub use events::{Appended, Event, StreamRead};
+pub use migrate::{MigrationPlan, MigrationPolicy, MigrationStep};
 pub use state::{Checkpoint, StateRead, Task, TaskStatus};
 
 use driply_storage::{detect, open_backend, Backend, BackendOptions, Detected, KvRead, KvWrite};
@@ -213,15 +215,65 @@ impl Db {
         Ok(())
     }
 
-    /// Open on any storage adapter. Validates or initializes the catalog.
+    /// Open (or create) a database, migrating an older format when `migrate` allows it.
+    /// EXPERIMENTAL (ADR 0004). If a migration is needed and `backup_to` is set, a
+    /// logical copy (same encryption) is written there first; a failed backup stops
+    /// the migration before anything changes. A newer file is always refused untouched.
+    pub fn open_migrating(
+        path: impl AsRef<Path>,
+        options: Options,
+        plan: &MigrationPlan,
+        migrate: MigrationPolicy,
+        backup_to: Option<&Path>,
+    ) -> Result<Db> {
+        let path = path.as_ref();
+        let kind = match detect(path)? {
+            Detected::Missing => options.backend,
+            Detected::Backend(kind) => kind,
+            Detected::Unknown => {
+                return Err(Error::corrupt(format!(
+                    "{} is not a database any compiled-in backend recognises",
+                    path.display()
+                )))
+            }
+        };
+        let backend = open_backend(kind, path, Self::backend_options(&options, options.create))?;
+        let backend = match backup_to {
+            // `check` refuses (newer, too old, wrong workspace) before any copy is made.
+            Some(dest) if migrate::check(&*backend, plan, migrate, options.workspace)?.is_some() => {
+                let tmp =
+                    Db { names: NameCache::default(), backend, workspace: 0, quota: None, options: options.clone() };
+                tmp.backup(dest)?;
+                tmp.backend
+            }
+            _ => backend,
+        };
+        Db::with_backend_migrating(backend, &options, plan, migrate)
+    }
+
+    /// Open on any storage adapter. Validates or initializes the catalog. Refuses any
+    /// version other than `FORMAT_VERSION`.
     pub fn with_backend(backend: Box<dyn Backend>, options: &Options) -> Result<Db> {
+        Db::with_backend_migrating(backend, options, &MigrationPlan::current(), MigrationPolicy::Refuse)
+    }
+
+    /// Like [`Db::with_backend`] with a caller-supplied plan and policy. EXPERIMENTAL
+    /// (ADR 0004); exists so tests can use a fake plan.
+    pub fn with_backend_migrating(
+        backend: Box<dyn Backend>,
+        options: &Options,
+        plan: &MigrationPlan,
+        migrate: MigrationPolicy,
+    ) -> Result<Db> {
+        migrate::run(&*backend, plan, migrate, options.workspace)?;
+        let target = plan.target();
         let workspace;
         {
             let mut kv = backend.write()?;
             match read_u64(&*kv, &meta_key("format_version"))? {
                 None => {
                     workspace = options.workspace.unwrap_or(1);
-                    write_u64(&mut *kv, &meta_key("format_version"), FORMAT_VERSION)?;
+                    write_u64(&mut *kv, &meta_key("format_version"), target)?;
                     write_u64(&mut *kv, &meta_key("feature_flags"), 0)?;
                     write_u64(&mut *kv, &meta_key("migration_state"), 0)?;
                     write_u64(&mut *kv, &meta_key("workspace"), workspace)?;
@@ -230,9 +282,9 @@ impl Db {
                     kv.commit()?;
                 }
                 Some(found) => {
-                    if found != FORMAT_VERSION {
+                    if found != target {
                         return Err(Error::invalid(format!(
-                            "database format version {found} is not supported (this build reads {FORMAT_VERSION})"
+                            "database format version {found} is not supported (this build reads {target})"
                         )));
                     }
                     let flags = read_u64(&*kv, &meta_key("feature_flags"))?.unwrap_or(0);
