@@ -75,7 +75,9 @@ impl Temp {
     fn bytes(&self) -> Vec<u8> {
         let mut out = std::fs::read(&self.0).unwrap();
         for s in self.1.sidecar_files(&self.0) {
-            if s.exists() {
+            // The LMDB lock file is not database content: it holds reader slots and, on macOS,
+            // semaphore names, and it changed on every open in the macOS CI job.
+            if s.exists() && self.1 != BackendKind::Lmdb {
                 out.extend(std::fs::read(s).unwrap());
             }
         }
