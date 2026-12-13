@@ -485,3 +485,208 @@ fn random_operations_match_the_model_with_encryption_on_every_backend() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Storage quota (DRIP-008)
+// ---------------------------------------------------------------------------
+//
+// The quota is accounted by hand: every tracked write and delete passes its own byte
+// counts to `account`. A wrong count would drift silently, so this test never trusts
+// the accounting. Its oracle is the raw key space itself: the logical size is the sum
+// of key and value lengths of every record, event, event-ID, checkpoint and task key.
+//
+// Two databases run in lockstep. The *shadow* has no quota, and measures what each
+// operation costs by running it inside a transaction it then rolls back. From that
+// measurement the quota database's answer is predicted: refused exactly when some
+// write adds bytes and would take the total past the quota. The quota database must
+// agree, refusals must change nothing, and its logical size must equal the oracle.
+
+use driply_core::WriteTxn;
+
+const QUOTA: u64 = 1_200;
+
+#[derive(Clone, Debug)]
+enum Op {
+    Put(&'static str, &'static str, Value),
+    Delete(&'static str, &'static str),
+    Append(&'static str, &'static str, Value),
+    Checkpoint(&'static str, u64, Value),
+    TaskCreate(&'static str, Value),
+    Trim(&'static str, u64),
+}
+
+fn apply(t: &mut WriteTxn<'_>, op: &Op) -> Result<(), Error> {
+    match op {
+        Op::Put(c, id, v) => t.put(c, id, v).map(|_| ()),
+        Op::Delete(c, id) => t.delete(c, id).map(|_| ()),
+        Op::Append(s, e, v) => t.append(s, e, v).map(|_| ()),
+        Op::Checkpoint(a, expected, v) => t.checkpoint(a, *expected, v).map(|_| ()),
+        Op::TaskCreate(id, v) => t.task_create(id, v).map(|_| ()),
+        Op::Trim(s, through) => t.trim(s, *through, true).map(|_| ()),
+    }
+}
+
+/// Every tracked key with its stored value, read straight from the key space.
+fn tracked<R: driply_core::Read + ?Sized>(r: &R) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    use driply_types::tag;
+    let mut out = BTreeMap::new();
+    let (mut start, end) = (vec![0u8], vec![0xFFu8]);
+    loop {
+        let page = r.kv().scan(&start, &end, 1000, false).unwrap();
+        for (k, v) in &page {
+            if matches!(k[0], tag::RECORD | tag::EVENT | tag::EVENT_ID | tag::CHECKPOINT | tag::TASK) {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        match page.last() {
+            Some((k, _)) if page.len() == 1000 => {
+                start = k.clone();
+                start.push(0);
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+fn size_of(pairs: &BTreeMap<Vec<u8>, Vec<u8>>) -> u64 {
+    pairs.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum()
+}
+
+fn random_op(rng: &mut Rng) -> Op {
+    let (c, id) = (rng.pick(&COLLECTIONS), rng.pick(&IDS));
+    match rng.below(10) {
+        0..=3 => Op::Put(c, id, value(rng)),
+        4..=5 => Op::Delete(c, id),
+        6..=7 => Op::Append(rng.pick(&STREAMS), rng.pick(&EVENT_IDS), value(rng)),
+        8 => match rng.below(3) {
+            0 => Op::Checkpoint(rng.pick(&AGENTS), rng.below(3) as u64, value(rng)),
+            1 => Op::TaskCreate(rng.pick(&TASKS), value(rng)),
+            _ => Op::Trim(rng.pick(&STREAMS), rng.below(6) as u64),
+        },
+        _ => Op::Trim(rng.pick(&STREAMS), 1 + rng.below(5) as u64),
+    }
+}
+
+fn run_quota(kind: BackendKind, encrypted: bool, seed: u64, steps: usize) {
+    let tag = format!("q{seed}{}", if encrypted { "e" } else { "p" });
+    let (tq, ts) = (Temp::new(kind, &format!("{tag}a")), Temp::new(kind, &format!("{tag}b")));
+    let base = Options {
+        backend: kind,
+        durability: Durability::NoSync,
+        max_size_bytes: 256 * 1024 * 1024,
+        encryption: encrypted.then(|| Encryption::raw_key([6; 32])),
+        ..Options::default()
+    };
+    let with_quota = Options { quota_bytes: Some(QUOTA), ..base.clone() };
+    let mut limited = Db::open(&tq.0, with_quota.clone()).unwrap();
+    let shadow = Db::open(&ts.0, base).unwrap();
+    let mut rng = Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407) | 1);
+    // refused, accepted, accepted while it GREW the total, accepted a shrink at the limit, failed for another reason
+    let mut seen = [0usize; 5];
+
+    for step in 0..steps {
+        let ctx = format!("{} encrypted={encrypted} seed={seed} step={step}", kind.as_str());
+        if rng.below(40) == 0 {
+            drop(limited);
+            limited = Db::open(&tq.0, Options { create: false, ..with_quota.clone() }).unwrap();
+        }
+        let ops: Vec<Op> = (0..1 + rng.below(3)).map(|_| random_op(&mut rng)).collect();
+
+        // Measure on the shadow, then roll back: size after each operation, and the
+        // first operation to fail for a reason other than quota.
+        let mut sizes: Vec<u64> = Vec::new();
+        let mut first_error: Option<(usize, &'static str)> = None;
+        let before_shadow = tracked(&shadow.read().unwrap());
+        let base_size = size_of(&before_shadow);
+        let _ = shadow.update(|t| -> Result<(), Error> {
+            for (i, op) in ops.iter().enumerate() {
+                if let Err(e) = apply(t, op) {
+                    first_error = Some((i, e.code()));
+                    break;
+                }
+                sizes.push(size_of(&tracked(&*t)));
+            }
+            Err(Error::invalid("measurement only: roll back"))
+        });
+        assert_eq!(tracked(&shadow.read().unwrap()), before_shadow, "{ctx}: the measuring transaction leaked");
+
+        let used = size_of(&tracked(&limited.read().unwrap()));
+        assert_eq!(used, base_size, "{ctx}: the two databases drifted apart");
+        assert_eq!(limited.info().unwrap().logical_bytes, used, "{ctx}: logical size differs from the real size");
+
+        // Predict. Quota refusal comes at the first operation that adds bytes and ends
+        // past the quota; an earlier operation's own failure comes first, in order.
+        let mut predicted: Option<&'static str> = None;
+        let mut previous = base_size;
+        let mut grew = false;
+        for (i, size) in sizes.iter().enumerate() {
+            if *size > previous && *size > QUOTA {
+                predicted = Some("quota_exhausted");
+                break;
+            }
+            grew |= *size > previous;
+            previous = *size;
+            let _ = i;
+        }
+        if predicted.is_none() {
+            predicted = first_error.map(|(_, code)| code);
+        }
+
+        let got = limited.update(|t| {
+            for op in &ops {
+                apply(t, op)?;
+            }
+            Ok(())
+        });
+        match (&got, predicted) {
+            (Ok(()), None) => {
+                seen[1] += 1;
+                seen[2] += usize::from(grew);
+                seen[3] += usize::from(!grew && base_size + 200 > QUOTA);
+                shadow
+                    .update(|t| {
+                        for op in &ops {
+                            apply(t, op)?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            (Err(e), Some(code)) => {
+                assert_eq!(e.code(), code, "{ctx}: wrong error for {ops:?}");
+                if code == "quota_exhausted" {
+                    seen[0] += 1;
+                } else {
+                    seen[4] += 1;
+                }
+            }
+            (got, predicted) => panic!("{ctx}: database said {got:?}, prediction was {predicted:?}, for {ops:?}"),
+        }
+
+        let (after_limited, after_shadow) = (tracked(&limited.read().unwrap()), tracked(&shadow.read().unwrap()));
+        assert_eq!(after_limited, after_shadow, "{ctx}: contents differ after {ops:?} (got {got:?})");
+        let size = size_of(&after_limited);
+        assert!(size <= QUOTA, "{ctx}: the quota database holds {size} bytes, over its quota of {QUOTA}");
+        assert_eq!(limited.info().unwrap().logical_bytes, size, "{ctx}: logical size drifted from the real size");
+    }
+    assert!(seen[..3].iter().all(|&n| n > 0) && seen[4] > 0, "quota run did not exercise every case: {seen:?}");
+}
+
+#[test]
+fn quota_accounting_matches_the_real_size_on_every_backend() {
+    for kind in BackendKind::available() {
+        for seed in [1, 2, 3, 0xBEEF] {
+            run_quota(kind, false, seed, 200);
+        }
+    }
+}
+
+#[test]
+fn quota_accounting_is_identical_with_encryption_on_every_backend() {
+    for kind in BackendKind::available() {
+        for seed in [1, 2] {
+            run_quota(kind, true, seed, 200);
+        }
+    }
+}
