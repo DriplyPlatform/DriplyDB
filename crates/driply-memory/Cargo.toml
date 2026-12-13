@@ -1,0 +1,9 @@
+[package]
+name = "driply-memory"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+driply-types.workspace = true
+driply-core.workspace = true

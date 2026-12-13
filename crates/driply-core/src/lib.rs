@@ -1,0 +1,715 @@
+//! driply-core: catalog, transactions, records, event streams and agent state.
+//!
+//! Concurrency model (DRIP-003): any number of snapshot readers, one writer per
+//! workspace database. Everything a caller does inside one [`WriteTxn`] commits
+//! atomically, so "persist outcome, checkpoint and event together" is simply
+//! several calls on the same transaction.
+//!
+//! No network, model or search dependency lives here.
+
+#![forbid(unsafe_code)]
+
+mod events;
+mod state;
+
+pub use driply_storage::{BackendKind, Durability, Encryption, KdfParams, KeySource, Secret};
+pub use driply_types::{Error, Result, Value};
+pub use events::{Appended, Event, StreamRead};
+pub use state::{Checkpoint, StateRead, Task, TaskStatus};
+
+use driply_storage::{detect, open_backend, Backend, BackendOptions, Detected, KvRead, KvWrite};
+use driply_types::{decode_envelope, encode_envelope, prefix_end, tag, validate_id, validate_name, KeyBuf};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::RwLock;
+
+/// On-disk logical format written by this build. Other versions are rejected.
+pub const FORMAT_VERSION: u64 = 1;
+/// Feature-flag bits this build understands. None are defined yet.
+pub const KNOWN_FEATURE_FLAGS: u64 = 0;
+/// Hard cap on rows returned by a single scan call.
+pub const MAX_SCAN_LIMIT: usize = 10_000;
+
+/// Milliseconds since the Unix epoch. Core never reads the clock itself: every
+/// time-dependent operation takes `now_ms` so behaviour is reproducible.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Create the database if missing.
+    pub create: bool,
+    /// Workspace this handle is allowed to open. `None` accepts whatever the file
+    /// holds (new files get workspace 1). A mismatch is `Unauthorized`.
+    pub workspace: Option<u64>,
+    /// Logical storage quota in bytes (keys + stored values of records, events and
+    /// agent state). Writes that would exceed it fail with `QuotaExhausted`.
+    pub quota_bytes: Option<u64>,
+    /// Storage engine for a new database. An existing file is always opened with
+    /// the engine that wrote it, whatever this says.
+    pub backend: BackendKind,
+    pub cache_bytes: usize,
+    pub max_pending_writers: usize,
+    pub durability: Durability,
+    /// Largest the file may grow; only LMDB uses it (its memory-map size).
+    pub max_size_bytes: u64,
+    /// Encrypt values at rest (ADR 0003). A new database is created encrypted when
+    /// this is set; an existing encrypted database needs it to open; an existing
+    /// plaintext database is refused rather than silently treated as encrypted.
+    pub encryption: Option<Encryption>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        let b = BackendOptions::default();
+        Options {
+            create: true,
+            workspace: None,
+            quota_bytes: None,
+            backend: BackendKind::Redb,
+            cache_bytes: b.cache_bytes,
+            max_pending_writers: b.max_pending_writers,
+            durability: b.durability,
+            max_size_bytes: b.max_size_bytes,
+            encryption: None,
+        }
+    }
+}
+
+/// A stored record: caller-chosen ID, monotonically increasing version, document value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Record {
+    pub id: String,
+    pub version: u64,
+    pub value: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Info {
+    pub format_version: u64,
+    pub backend: String,
+    pub workspace: u64,
+    pub catalog_version: u64,
+    pub logical_bytes: u64,
+    pub disk_bytes: u64,
+    /// Whether stored values are encrypted at rest.
+    pub encrypted: bool,
+    pub collections: Vec<String>,
+    pub streams: Vec<String>,
+}
+
+/// Remembers which catalog ID a collection or stream name has. Only names found in a
+/// committed snapshot are stored, and a name's ID never changes or goes away (the
+/// catalog only grows), so an entry cannot become wrong. A name that is not found is
+/// never stored, because it may be created a moment later.
+///
+/// Why it exists: every record read first looks the name up, and with encryption on
+/// that lookup is a decryption (ADR 0003). The cache removes it from repeat reads.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct NameCache(RwLock<HashMap<Vec<u8>, u32>>);
+
+impl NameCache {
+    /// Enough for any realistic catalog; past it, lookups simply go to storage.
+    const MAX_ENTRIES: usize = 4096;
+
+    fn get(&self, key: &[u8]) -> Option<u32> {
+        self.0.read().ok()?.get(key).copied()
+    }
+
+    fn remember(&self, key: Vec<u8>, id: u32) {
+        if let Ok(mut map) = self.0.write() {
+            if map.len() < Self::MAX_ENTRIES {
+                map.insert(key, id);
+            }
+        }
+    }
+}
+
+pub struct Db {
+    names: NameCache,
+    backend: Box<dyn Backend>,
+    workspace: u64,
+    quota: Option<u64>,
+    options: Options,
+}
+
+/// Key of a catalog metadata entry. Public so tooling and tests can inspect it.
+pub fn meta_key(name: &str) -> Vec<u8> {
+    let mut k = vec![tag::META];
+    k.extend_from_slice(name.as_bytes());
+    k
+}
+
+fn read_u64(kv: &dyn KvRead, key: &[u8]) -> Result<Option<u64>> {
+    match kv.get(key)? {
+        None => Ok(None),
+        Some(b) => {
+            let arr: [u8; 8] = b.as_slice().try_into().map_err(|_| Error::corrupt("counter is not 8 bytes"))?;
+            Ok(Some(u64::from_be_bytes(arr)))
+        }
+    }
+}
+
+fn write_u64(kv: &mut dyn KvWrite, key: &[u8], n: u64) -> Result<()> {
+    kv.put(key, &n.to_be_bytes())
+}
+
+impl Db {
+    /// Open (or create) a workspace database.
+    ///
+    /// An existing file is opened with the backend that wrote it, detected from
+    /// its header; a missing or empty file is created with `options.backend`. A
+    /// file no backend recognises is refused with `Corruption` and left untouched.
+    pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Db> {
+        let path = path.as_ref();
+        let kind = match detect(path)? {
+            Detected::Missing => options.backend,
+            Detected::Backend(kind) => kind,
+            Detected::Unknown => {
+                return Err(Error::corrupt(format!(
+                    "{} is not a database any compiled-in backend recognises",
+                    path.display()
+                )))
+            }
+        };
+        let backend = open_backend(kind, path, Self::backend_options(&options, options.create))?;
+        Db::with_backend(backend, &options)
+    }
+
+    fn backend_options(options: &Options, create: bool) -> BackendOptions {
+        BackendOptions {
+            create,
+            cache_bytes: options.cache_bytes,
+            max_pending_writers: options.max_pending_writers,
+            durability: options.durability,
+            max_size_bytes: options.max_size_bytes,
+            encryption: options.encryption.clone(),
+        }
+    }
+
+    /// The storage engine holding this database.
+    pub fn backend_kind(&self) -> BackendKind {
+        self.backend.kind()
+    }
+
+    /// Change the key or passphrase of an encrypted database. Only the small key
+    /// header is rewritten, so this is instant whatever the size.
+    ///
+    /// This is NOT revocation. The data key that actually seals the values stays the
+    /// same, so anyone who kept the old key together with an old copy of the file's
+    /// header (any earlier backup of the file will do) can still unwrap that data key
+    /// and read the current data. To cut off a key that may have leaked, make a copy
+    /// with [`Db::backup_with`], which creates a new data key, and retire the old file.
+    pub fn rekey(&mut self, new: Encryption) -> Result<()> {
+        self.backend.rekey(&new)?;
+        self.options.encryption = Some(new);
+        Ok(())
+    }
+
+    /// Open on any storage adapter. Validates or initializes the catalog.
+    pub fn with_backend(backend: Box<dyn Backend>, options: &Options) -> Result<Db> {
+        let workspace;
+        {
+            let mut kv = backend.write()?;
+            match read_u64(&*kv, &meta_key("format_version"))? {
+                None => {
+                    workspace = options.workspace.unwrap_or(1);
+                    write_u64(&mut *kv, &meta_key("format_version"), FORMAT_VERSION)?;
+                    write_u64(&mut *kv, &meta_key("feature_flags"), 0)?;
+                    write_u64(&mut *kv, &meta_key("migration_state"), 0)?;
+                    write_u64(&mut *kv, &meta_key("workspace"), workspace)?;
+                    write_u64(&mut *kv, &meta_key("catalog_version"), 1)?;
+                    kv.put(&meta_key("backend"), backend.id().as_bytes())?;
+                    kv.commit()?;
+                }
+                Some(found) => {
+                    if found != FORMAT_VERSION {
+                        return Err(Error::invalid(format!(
+                            "database format version {found} is not supported (this build reads {FORMAT_VERSION})"
+                        )));
+                    }
+                    let flags = read_u64(&*kv, &meta_key("feature_flags"))?.unwrap_or(0);
+                    if flags & !KNOWN_FEATURE_FLAGS != 0 {
+                        return Err(Error::invalid(format!(
+                            "database uses unknown feature flags {:#x}",
+                            flags & !KNOWN_FEATURE_FLAGS
+                        )));
+                    }
+                    if read_u64(&*kv, &meta_key("migration_state"))?.unwrap_or(0) != 0 {
+                        return Err(Error::invalid(
+                            "database has an unfinished migration; this build cannot resume it",
+                        ));
+                    }
+                    let recorded = kv.get(&meta_key("backend"))?.unwrap_or_default();
+                    if recorded != backend.id().as_bytes() {
+                        return Err(Error::corrupt(format!(
+                            "catalog says backend {:?} but the file is {}",
+                            String::from_utf8_lossy(&recorded),
+                            backend.id()
+                        )));
+                    }
+                    workspace = read_u64(&*kv, &meta_key("workspace"))?
+                        .ok_or_else(|| Error::corrupt("catalog has no workspace id"))?;
+                    if let Some(want) = options.workspace {
+                        if want != workspace {
+                            return Err(Error::Unauthorized(format!(
+                                "database belongs to workspace {workspace}, not {want}"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Db { names: NameCache::default(), backend, workspace, quota: options.quota_bytes, options: options.clone() })
+    }
+
+    pub fn workspace(&self) -> u64 {
+        self.workspace
+    }
+
+    /// Snapshot read transaction. Keep it short: a long-lived snapshot pins old pages.
+    pub fn read(&self) -> Result<ReadTxn<'_>> {
+        Ok(ReadTxn { kv: self.backend.read()?, ws: self.workspace, names: Some(&self.names) })
+    }
+
+    /// The single write transaction. Blocks while another writer is active.
+    pub fn write(&self) -> Result<WriteTxn<'_>> {
+        Ok(WriteTxn { kv: self.backend.write()?, ws: self.workspace, quota: self.quota, used: None, delta: 0 })
+    }
+
+    /// Run `f` on a snapshot.
+    pub fn view<T>(&self, f: impl FnOnce(&ReadTxn<'_>) -> Result<T>) -> Result<T> {
+        f(&self.read()?)
+    }
+
+    /// Run `f` in a write transaction; commit if it returns `Ok`, discard otherwise.
+    pub fn update<T>(&self, f: impl FnOnce(&mut WriteTxn<'_>) -> Result<T>) -> Result<T> {
+        let mut txn = self.write()?;
+        let out = f(&mut txn)?;
+        txn.commit()?;
+        Ok(out)
+    }
+
+    pub fn get(&self, collection: &str, id: &str) -> Result<Option<Record>> {
+        self.read()?.get(collection, id)
+    }
+    pub fn put(&self, collection: &str, id: &str, value: &Value) -> Result<u64> {
+        self.update(|t| t.put(collection, id, value))
+    }
+    pub fn delete(&self, collection: &str, id: &str) -> Result<bool> {
+        self.update(|t| t.delete(collection, id))
+    }
+    pub fn checkpoint(&self, agent: &str, expected_version: u64, payload: &Value) -> Result<u64> {
+        self.update(|t| t.checkpoint(agent, expected_version, payload))
+    }
+    pub fn append(&self, stream: &str, event_id: &str, payload: &Value) -> Result<Appended> {
+        self.update(|t| t.append(stream, event_id, payload))
+    }
+
+    pub fn info(&self) -> Result<Info> {
+        let r = self.read()?;
+        let backend =
+            r.kv.get(&meta_key("backend"))?.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        Ok(Info {
+            format_version: read_u64(&*r.kv, &meta_key("format_version"))?.unwrap_or(0),
+            backend,
+            workspace: self.workspace,
+            catalog_version: r.catalog_version()?,
+            logical_bytes: read_u64(&*r.kv, &meta_key("used_bytes"))?.unwrap_or(0),
+            disk_bytes: self.backend.disk_bytes()?,
+            encrypted: self.backend.is_encrypted(),
+            collections: r.collections()?,
+            streams: r.streams()?,
+        })
+    }
+
+    /// Copy one consistent snapshot into a new database file at `dest`.
+    /// Writers may keep committing meanwhile; the copy reflects a single point in time.
+    /// Returns the number of key-value pairs copied.
+    pub fn backup(&self, dest: impl AsRef<Path>) -> Result<u64> {
+        self.backup_with(dest, self.options.encryption.clone())
+    }
+
+    /// Like [`Db::backup`], but the copy is protected by `encryption` whatever this
+    /// database uses. This is how a plaintext database becomes an encrypted one
+    /// (pass `Some`), and how a copy is made under a different key. Passing `None`
+    /// from an encrypted database writes a PLAINTEXT copy: only do that on purpose.
+    pub fn backup_with(&self, dest: impl AsRef<Path>, encryption: Option<Encryption>) -> Result<u64> {
+        let dest = dest.as_ref();
+        if dest.exists() {
+            return Err(Error::invalid(format!("backup target already exists: {}", dest.display())));
+        }
+        let snapshot = self.backend.read()?;
+        let target_options = Options { encryption, ..self.options.clone() };
+        let target = open_backend(self.backend.kind(), dest, Self::backend_options(&target_options, true))?;
+        let mut out = target.write()?;
+        let (mut start, end, mut copied) = (vec![0u8], vec![0xFFu8], 0u64);
+        loop {
+            let page = snapshot.scan(&start, &end, 1000, false)?;
+            for (k, v) in &page {
+                out.put(k, v)?;
+            }
+            copied += page.len() as u64;
+            match page.last() {
+                Some((k, _)) if page.len() == 1000 => {
+                    start = k.clone();
+                    start.push(0);
+                }
+                _ => break,
+            }
+        }
+        out.commit()?;
+        Ok(copied)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transactions
+// ---------------------------------------------------------------------------
+
+pub struct ReadTxn<'a> {
+    kv: Box<dyn KvRead + 'a>,
+    ws: u64,
+    names: Option<&'a NameCache>,
+}
+
+pub struct WriteTxn<'a> {
+    kv: Box<dyn KvWrite + 'a>,
+    ws: u64,
+    quota: Option<u64>,
+    used: Option<u64>,
+    delta: i64,
+}
+
+fn name_key(tag: u8, ws: u64, name: &str) -> Vec<u8> {
+    KeyBuf::new(tag, ws).tail(name.as_bytes()).build()
+}
+
+fn record_key(ws: u64, collection: u32, id: &str) -> Vec<u8> {
+    KeyBuf::new(tag::RECORD, ws).u32(collection).tail(id.as_bytes()).build()
+}
+
+fn decode_record(id: String, stored: &[u8]) -> Result<Record> {
+    let (version, payload) = decode_envelope(stored)?;
+    Ok(Record { id, version, value: Value::decode(payload)? })
+}
+
+fn tail_string(key: &[u8], prefix_len: usize) -> Result<String> {
+    String::from_utf8(key[prefix_len..].to_vec()).map_err(|_| Error::corrupt("key tail is not UTF-8"))
+}
+
+/// Read operations, available on both [`ReadTxn`] and [`WriteTxn`]
+/// (a write transaction reads its own uncommitted writes).
+pub trait Read {
+    #[doc(hidden)]
+    fn kv(&self) -> &dyn KvRead;
+    fn workspace(&self) -> u64;
+
+    /// Read transactions share the database's name cache. A write transaction has
+    /// none: it may create names, and it must see its own uncommitted ones.
+    #[doc(hidden)]
+    fn name_cache(&self) -> Option<&NameCache> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn lookup_name(&self, tag: u8, name: &str) -> Result<Option<u32>> {
+        let key = name_key(tag, self.workspace(), name);
+        let cache = self.name_cache();
+        if let Some(id) = cache.and_then(|c| c.get(&key)) {
+            return Ok(Some(id));
+        }
+        match self.kv().get(&key)? {
+            None => Ok(None),
+            Some(b) => {
+                let arr: [u8; 4] = b.as_slice().try_into().map_err(|_| Error::corrupt("bad catalog id"))?;
+                let id = u32::from_be_bytes(arr);
+                if let Some(c) = cache {
+                    c.remember(key, id);
+                }
+                Ok(Some(id))
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    fn list_names(&self, tag: u8) -> Result<Vec<String>> {
+        let prefix = KeyBuf::new(tag, self.workspace()).build();
+        self.kv()
+            .scan(&prefix, &prefix_end(&prefix), MAX_SCAN_LIMIT, false)?
+            .into_iter()
+            .map(|(k, _)| tail_string(&k, prefix.len()))
+            .collect()
+    }
+
+    /// Bumped whenever a collection or stream is created. Cached plans key on it.
+    fn catalog_version(&self) -> Result<u64> {
+        Ok(read_u64(self.kv(), &meta_key("catalog_version"))?.unwrap_or(0))
+    }
+
+    fn collections(&self) -> Result<Vec<String>> {
+        self.list_names(tag::COLLECTION_NAME)
+    }
+
+    fn streams(&self) -> Result<Vec<String>> {
+        self.list_names(tag::STREAM_NAME)
+    }
+
+    fn collection_exists(&self, collection: &str) -> Result<bool> {
+        Ok(self.lookup_name(tag::COLLECTION_NAME, collection)?.is_some())
+    }
+
+    fn get(&self, collection: &str, id: &str) -> Result<Option<Record>> {
+        validate_name("collection", collection)?;
+        validate_id("record id", id)?;
+        let Some(cid) = self.lookup_name(tag::COLLECTION_NAME, collection)? else {
+            return Ok(None);
+        };
+        match self.kv().get(&record_key(self.workspace(), cid, id))? {
+            None => Ok(None),
+            Some(stored) => Ok(Some(decode_record(id.to_string(), &stored)?)),
+        }
+    }
+
+    /// Records ordered by ID bytes, strictly after `after` when given.
+    /// `limit` is clamped to [`MAX_SCAN_LIMIT`]; page with `after = last.id`.
+    fn scan(&self, collection: &str, after: Option<&str>, limit: usize) -> Result<Vec<Record>> {
+        validate_name("collection", collection)?;
+        let Some(cid) = self.lookup_name(tag::COLLECTION_NAME, collection)? else {
+            return Ok(Vec::new());
+        };
+        let prefix = KeyBuf::new(tag::RECORD, self.workspace()).u32(cid).build();
+        let start = match after {
+            None => prefix.clone(),
+            Some(id) => {
+                let mut k = record_key(self.workspace(), cid, id);
+                k.push(0);
+                k
+            }
+        };
+        self.kv()
+            .scan(&start, &prefix_end(&prefix), limit.min(MAX_SCAN_LIMIT), false)?
+            .into_iter()
+            .map(|(k, v)| decode_record(tail_string(&k, prefix.len())?, &v))
+            .collect()
+    }
+}
+
+impl Read for ReadTxn<'_> {
+    fn kv(&self) -> &dyn KvRead {
+        &*self.kv
+    }
+    fn name_cache(&self) -> Option<&NameCache> {
+        self.names
+    }
+    fn workspace(&self) -> u64 {
+        self.ws
+    }
+}
+
+impl Read for WriteTxn<'_> {
+    fn kv(&self) -> &dyn KvRead {
+        &*self.kv
+    }
+    fn workspace(&self) -> u64 {
+        self.ws
+    }
+}
+
+impl WriteTxn<'_> {
+    /// Charge `added` bytes and credit `removed` bytes against the quota.
+    /// Called before the write it describes, so a refused write changes nothing.
+    fn account(&mut self, added: usize, removed: usize) -> Result<()> {
+        let used = match self.used {
+            Some(u) => u,
+            None => {
+                let u = read_u64(&*self.kv, &meta_key("used_bytes"))?.unwrap_or(0);
+                self.used = Some(u);
+                u
+            }
+        };
+        let delta = self.delta + added as i64 - removed as i64;
+        if added > removed {
+            if let Some(quota) = self.quota {
+                let total = used as i64 + delta;
+                if total > quota as i64 {
+                    return Err(Error::QuotaExhausted(format!(
+                        "storage quota of {quota} bytes would be exceeded ({total} bytes)"
+                    )));
+                }
+            }
+        }
+        self.delta = delta;
+        Ok(())
+    }
+
+    /// Put a tracked key. `old_len` is the stored length being replaced, if any.
+    fn put_tracked(&mut self, key: &[u8], value: &[u8], old_len: Option<usize>) -> Result<()> {
+        let removed = old_len.map_or(0, |n| n + key.len());
+        self.account(key.len() + value.len(), removed)?;
+        self.kv.put(key, value)
+    }
+
+    fn delete_tracked(&mut self, key: &[u8], old_len: usize) -> Result<()> {
+        self.account(0, key.len() + old_len)?;
+        self.kv.delete(key)?;
+        Ok(())
+    }
+
+    fn bump(&mut self, counter: &str) -> Result<u64> {
+        let key = meta_key(counter);
+        let next = read_u64(&*self.kv, &key)?.unwrap_or(0) + 1;
+        write_u64(&mut *self.kv, &key, next)?;
+        Ok(next)
+    }
+
+    fn ensure_name(&mut self, tag: u8, kind: &str, name: &str) -> Result<u32> {
+        validate_name(kind, name)?;
+        if let Some(id) = self.lookup_name(tag, name)? {
+            return Ok(id);
+        }
+        let id = u32::try_from(self.bump("next_id")?)
+            .map_err(|_| Error::QuotaExhausted("catalog id space exhausted".into()))?;
+        self.kv.put(&name_key(tag, self.ws, name), &id.to_be_bytes())?;
+        self.bump("catalog_version")?;
+        Ok(id)
+    }
+
+    fn put_inner(&mut self, collection: &str, id: &str, value: &Value, expected: Option<u64>) -> Result<u64> {
+        validate_id("record id", id)?;
+        let cid = self.ensure_name(tag::COLLECTION_NAME, "collection", collection)?;
+        let key = record_key(self.ws, cid, id);
+        let old = self.kv.get(&key)?;
+        let current = match &old {
+            Some(stored) => decode_envelope(stored)?.0,
+            None => 0,
+        };
+        if let Some(expected) = expected {
+            if expected != current {
+                return Err(Error::conflict(format!("{collection}/{id} is at version {current}, expected {expected}")));
+            }
+        }
+        let version = current + 1;
+        let stored = encode_envelope(version, &value.encode()?);
+        self.put_tracked(&key, &stored, old.map(|o| o.len()))?;
+        Ok(version)
+    }
+
+    /// Insert or replace. Returns the new record version (1 for a new record).
+    pub fn put(&mut self, collection: &str, id: &str, value: &Value) -> Result<u64> {
+        self.put_inner(collection, id, value, None)
+    }
+
+    /// Compare-and-set: succeeds only if the record is at `expected_version`
+    /// (0 means "must not exist"). Otherwise `Error::Conflict`.
+    pub fn put_if(&mut self, collection: &str, id: &str, expected_version: u64, value: &Value) -> Result<u64> {
+        self.put_inner(collection, id, value, Some(expected_version))
+    }
+
+    /// Returns whether the record existed.
+    pub fn delete(&mut self, collection: &str, id: &str) -> Result<bool> {
+        validate_name("collection", collection)?;
+        validate_id("record id", id)?;
+        let Some(cid) = self.lookup_name(tag::COLLECTION_NAME, collection)? else {
+            return Ok(false);
+        };
+        let key = record_key(self.ws, cid, id);
+        match self.kv.get(&key)? {
+            None => Ok(false),
+            Some(old) => {
+                self.delete_tracked(&key, old.len())?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Atomically and (by default) durably publish every change made in this transaction.
+    pub fn commit(mut self) -> Result<()> {
+        if self.delta != 0 {
+            let used = (self.used.unwrap_or(0) as i64 + self.delta).max(0) as u64;
+            write_u64(&mut *self.kv, &meta_key("used_bytes"), used)?;
+        }
+        self.kv.commit()
+    }
+}
+
+#[cfg(test)]
+mod name_cache_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// A snapshot that counts how many reads reach storage.
+    struct Counting<'a>(&'a Cell<usize>, HashMap<Vec<u8>, Vec<u8>>);
+    impl KvRead for Counting<'_> {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+            self.0.set(self.0.get() + 1);
+            Ok(self.1.get(key).cloned())
+        }
+        fn scan(&self, _: &[u8], _: &[u8], _: usize, _: bool) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn a_found_name_is_read_from_storage_once_and_a_missing_one_every_time() {
+        let reads = Cell::new(0);
+        let cache = NameCache::default();
+        let mut data = HashMap::new();
+        data.insert(name_key(tag::COLLECTION_NAME, 7, "people"), 5u32.to_be_bytes().to_vec());
+        let txn = ReadTxn { kv: Box::new(Counting(&reads, data)), ws: 7, names: Some(&cache) };
+
+        for _ in 0..3 {
+            assert_eq!(txn.lookup_name(tag::COLLECTION_NAME, "people").unwrap(), Some(5));
+        }
+        assert_eq!(reads.get(), 1, "three lookups of one name must hit storage once");
+
+        // Not found is never remembered, since the name may be created next.
+        for _ in 0..3 {
+            assert_eq!(txn.lookup_name(tag::COLLECTION_NAME, "ghosts").unwrap(), None);
+        }
+        assert_eq!(reads.get(), 4);
+        // Same name under the other kind (stream) is a different entry.
+        assert_eq!(txn.lookup_name(tag::STREAM_NAME, "people").unwrap(), None);
+    }
+
+    #[test]
+    fn without_a_cache_every_lookup_reads_storage() {
+        let reads = Cell::new(0);
+        let mut data = HashMap::new();
+        data.insert(name_key(tag::COLLECTION_NAME, 7, "people"), 5u32.to_be_bytes().to_vec());
+        let txn = ReadTxn { kv: Box::new(Counting(&reads, data)), ws: 7, names: None };
+        for _ in 0..3 {
+            txn.lookup_name(tag::COLLECTION_NAME, "people").unwrap();
+        }
+        assert_eq!(reads.get(), 3);
+    }
+
+    #[test]
+    fn the_cache_stops_growing_at_its_limit_but_keeps_working() {
+        let cache = NameCache::default();
+        for i in 0..(NameCache::MAX_ENTRIES as u32 + 10) {
+            cache.remember(i.to_be_bytes().to_vec(), i);
+        }
+        assert_eq!(cache.0.read().unwrap().len(), NameCache::MAX_ENTRIES);
+        assert_eq!(cache.get(&0u32.to_be_bytes()), Some(0));
+        assert_eq!(cache.get(&(NameCache::MAX_ENTRIES as u32 + 5).to_be_bytes()), None);
+    }
+
+    #[test]
+    fn names_created_after_a_miss_are_found_and_old_snapshots_stay_old() {
+        let dir = std::env::temp_dir().join(format!("driply-namecache-{}.drip", std::process::id()));
+        let _ = std::fs::remove_file(&dir);
+        let db = Db::open(&dir, Options::default()).unwrap();
+        let before = db.read().unwrap();
+        assert!(before.get("late", "a").unwrap().is_none());
+        db.put("late", "a", &Value::Int(1)).unwrap();
+        assert!(db.get("late", "a").unwrap().is_some(), "a name created after a miss must be found");
+        assert!(db.get("late", "a").unwrap().is_some(), "and again from the cache");
+        assert!(before.get("late", "a").unwrap().is_none(), "the earlier snapshot must not see it");
+        drop(before);
+        drop(db);
+        let _ = std::fs::remove_file(&dir);
+    }
+}

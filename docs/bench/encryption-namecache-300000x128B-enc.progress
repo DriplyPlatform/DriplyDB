@@ -1,0 +1,1 @@
+  rep 1/3 redb   done (108 s elapsed)   rep 1/3 sqlite done (272 s elapsed)   rep 1/3 lmdb   done (317 s elapsed)   rep 2/3 redb   done (375 s elapsed)   rep 2/3 sqlite done (528 s elapsed)   rep 2/3 lmdb   done (578 s elapsed)   rep 3/3 redb   done (659 s elapsed)   rep 3/3 sqlite done (754 s elapsed)   rep 3/3 lmdb   done (797 s elapsed)

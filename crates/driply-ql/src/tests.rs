@@ -1,0 +1,424 @@
+use super::*;
+use driply_core::{Db, Options};
+
+struct Temp(std::path::PathBuf);
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn db(name: &str) -> (Db, Temp) {
+    let p = std::env::temp_dir().join(format!("driply-ql-{}-{name}.drip", std::process::id()));
+    let _ = std::fs::remove_file(&p);
+    (Db::open(&p, Options::default()).unwrap(), Temp(p))
+}
+
+fn lit(v: impl Into<Value>) -> Param {
+    Param::Literal(v.into())
+}
+
+fn ids(out: &Output) -> Vec<&str> {
+    out.rows.iter().map(|r| r.id.as_str()).collect()
+}
+
+fn people(db: &Db) {
+    let rows: [(&str, Value); 6] = [
+        ("p1", Value::map([("name", "ann".into()), ("age", 30.into()), ("active", true.into())])),
+        ("p2", Value::map([("name", "bob".into()), ("age", 25.into()), ("active", false.into())])),
+        ("p3", Value::map([("name", "cy".into()), ("age", 30.into()), ("active", true.into())])),
+        ("p4", Value::map([("name", "di".into()), ("age", Value::Null), ("active", true.into())])),
+        ("p5", Value::map([("name", "ed".into()), ("active", false.into())])),
+        ("p6", Value::map([("name", "flo".into()), ("age", 41.into()), ("note", "x".into())])),
+    ];
+    db.update(|tx| {
+        for (id, v) in &rows {
+            tx.put("people", id, v)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn q(db: &Db, text: &str) -> Result<Output> {
+    run(&db.read().unwrap(), text, &Params::new(), &ExecOptions::default())
+}
+
+#[test]
+fn golden_ast() {
+    let query = parse(
+        r#"from people | filter age >= 21 | filter name != $who | select name, age | sort age desc | limit 10 | count"#,
+    )
+    .unwrap();
+    assert_eq!(
+        query,
+        Query {
+            collection: "people".into(),
+            stages: vec![
+                Stage::Filter(Expr { field: "age".into(), op: Cmp::Ge, rhs: lit(21) }),
+                Stage::Filter(Expr { field: "name".into(), op: Cmp::Ne, rhs: Param::Named("who".into()) }),
+                Stage::Select(vec!["name".into(), "age".into()]),
+                Stage::Sort { field: "age".into(), descending: true },
+                Stage::Limit(10),
+                Stage::Count,
+            ],
+        }
+    );
+    assert_eq!(parse("from t").unwrap(), Query { collection: "t".into(), stages: vec![] });
+    assert_eq!(
+        parse(r#"from t|filter s=="a \"q\" \\ \n"|filter n<-5|filter b==true|filter z==null|sort n asc"#)
+            .unwrap()
+            .stages,
+        vec![
+            Stage::Filter(Expr { field: "s".into(), op: Cmp::Eq, rhs: lit("a \"q\" \\ \n") }),
+            Stage::Filter(Expr { field: "n".into(), op: Cmp::Lt, rhs: lit(-5) }),
+            Stage::Filter(Expr { field: "b".into(), op: Cmp::Eq, rhs: lit(true) }),
+            Stage::Filter(Expr { field: "z".into(), op: Cmp::Eq, rhs: Param::Literal(Value::Null) }),
+            Stage::Sort { field: "n".into(), descending: false },
+        ]
+    );
+    assert_eq!(
+        parse(r#"from t | search "x" | as_of $t"#).unwrap().stages,
+        vec![Stage::Search(lit("x")), Stage::AsOf(Param::Named("t".into()))]
+    );
+}
+
+#[test]
+fn syntax_errors_are_invalid_input() {
+    for bad in [
+        "",
+        "bad",
+        "from",
+        "from 9lives",
+        "from t |",
+        "from t | nope",
+        "from t filter a == 1",
+        "from t | filter a = 1",
+        "from t | filter a == ",
+        "from t | filter a == 1.5",
+        "from t | filter a == 99999999999999999999",
+        "from t | filter == 1",
+        "from t | limit -1",
+        "from t | limit x",
+        "from t | select",
+        "from t | select a,",
+        "from t | filter s == \"unterminated",
+        "from t | filter s == \"bad \\q escape\"",
+        "from t | filter a == $",
+        "from t | filter a == 1 extra",
+        "from t; drop table t",
+        "from t | filter a == 'single'",
+    ] {
+        assert!(matches!(parse(bad), Err(Error::InvalidInput(_))), "accepted: {bad:?}");
+    }
+}
+
+#[test]
+fn parser_never_panics_on_arbitrary_input() {
+    let alphabet: Vec<char> =
+        "from filter select sort limit count t a | , == != > < >= <= $ \" \\ 1 -9 é\n\t!=".chars().collect();
+    let mut x: u64 = 0x2545F4914F6CDD1D;
+    for _ in 0..50_000 {
+        let mut s = String::new();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        for i in 0..(x % 24) {
+            let j = (x >> (i % 50)) as usize % alphabet.len();
+            s.push(alphabet[j]);
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        }
+        let _ = parse(&s);
+    }
+    assert!(parse(&"x".repeat(parser::MAX_QUERY_BYTES + 1)).is_err());
+    assert!(parse(&format!("from t{}", " | count".repeat(100))).is_err());
+}
+
+#[test]
+fn filters_distinguish_missing_from_null() {
+    let (db, _t) = db("null");
+    people(&db);
+    // p4 has age null, p5 has no age at all.
+    assert_eq!(ids(&q(&db, "from people | filter age == null").unwrap()), vec!["p4"]);
+    assert_eq!(ids(&q(&db, "from people | filter age != null").unwrap()), vec!["p1", "p2", "p3", "p6"]);
+    assert_eq!(ids(&q(&db, "from people | filter age == 30").unwrap()), vec!["p1", "p3"]);
+    // != matches null but never a missing field.
+    assert_eq!(ids(&q(&db, "from people | filter age != 30").unwrap()), vec!["p2", "p4", "p6"]);
+    assert_eq!(ids(&q(&db, "from people | filter age > 25").unwrap()), vec!["p1", "p3", "p6"]);
+    assert_eq!(ids(&q(&db, "from people | filter age <= 25").unwrap()), vec!["p2"]);
+    assert_eq!(ids(&q(&db, "from people | filter active == true | filter age >= 30").unwrap()), vec!["p1", "p3"]);
+    assert_eq!(ids(&q(&db, r#"from people | filter name < "c""#).unwrap()), vec!["p1", "p2"]);
+    assert_eq!(ids(&q(&db, "from people | filter nosuch == 1").unwrap()), Vec::<&str>::new());
+    assert_eq!(ids(&q(&db, "from nosuch").unwrap()), Vec::<&str>::new());
+}
+
+#[test]
+fn incompatible_comparisons_are_rejected() {
+    let (db, _t) = db("types");
+    people(&db);
+    for bad in [
+        r#"from people | filter age == "30""#,
+        "from people | filter name == 5",
+        "from people | filter active == 1",
+        "from people | filter age > null",
+        "from people | filter active > true",
+        "from people | filter id == 5",
+        r#"from people | filter _version == "1""#,
+    ] {
+        assert!(matches!(q(&db, bad), Err(Error::InvalidInput(_))), "accepted: {bad}");
+    }
+    // Floats are never silently compared with integers.
+    db.put("m", "f", &Value::map([("x", Value::Float(1.0))])).unwrap();
+    assert!(matches!(q(&db, "from m | filter x == 1"), Err(Error::InvalidInput(_))));
+}
+
+#[test]
+fn sort_select_limit_and_count() {
+    let (db, _t) = db("pipeline");
+    people(&db);
+    // Missing sorts before null, which sorts before integers; ties break on id.
+    assert_eq!(ids(&q(&db, "from people | sort age").unwrap()), vec!["p5", "p4", "p2", "p1", "p3", "p6"]);
+    assert_eq!(ids(&q(&db, "from people | sort age desc").unwrap()), vec!["p6", "p1", "p3", "p2", "p4", "p5"]);
+    assert_eq!(ids(&q(&db, "from people | sort age desc | limit 2").unwrap()), vec!["p6", "p1"]);
+    assert_eq!(ids(&q(&db, "from people | sort name desc | limit 1").unwrap()), vec!["p6"]);
+    // Stage order matters: limit before sort takes the first two by id.
+    assert_eq!(ids(&q(&db, "from people | limit 2 | sort age").unwrap()), vec!["p2", "p1"]);
+
+    let out = q(&db, "from people | filter id == \"p6\" | select name, nosuch").unwrap();
+    assert_eq!(out.rows[0].fields, BTreeMap::from([("name".to_string(), Value::from("flo"))]));
+    assert_eq!((out.rows[0].version, out.scanned), (1, 1));
+    // A field removed by select is missing for later stages.
+    assert_eq!(q(&db, "from people | select name | filter age == 30").unwrap().rows.len(), 0);
+
+    assert_eq!(q(&db, "from people | count").unwrap().count, Some(6));
+    assert_eq!(q(&db, "from people | filter active == true | count").unwrap().count, Some(3));
+    assert_eq!(q(&db, "from people | sort age | limit 4 | count").unwrap().count, Some(4));
+    assert_eq!(q(&db, "from people | limit 0").unwrap().rows.len(), 0);
+    assert!(matches!(q(&db, "from people | count | limit 1"), Err(Error::InvalidInput(_))));
+    assert!(matches!(q(&db, r#"from people | search "x""#), Err(Error::InvalidInput(_))));
+    assert!(matches!(q(&db, "from people | as_of 5"), Err(Error::InvalidInput(_))));
+}
+
+#[test]
+fn parameters_are_bound_as_values() {
+    let (db, _t) = db("params");
+    people(&db);
+    db.put("people", "evil", &Value::map([("name", r#"x" | count"#.into())])).unwrap();
+    let r = db.read().unwrap();
+    let opts = ExecOptions::default();
+    let query = parse("from people | filter name == $name").unwrap();
+    let with = |v: Value| execute(&r, &query, &Params::from([("name".to_string(), v)]), &opts);
+    assert_eq!(ids(&with("bob".into()).unwrap()), vec!["p2"]);
+    // Query syntax inside a parameter is just text.
+    assert_eq!(ids(&with(r#"x" | count"#.into()).unwrap()), vec!["evil"]);
+    assert!(matches!(execute(&r, &query, &Params::new(), &opts), Err(Error::InvalidInput(_))));
+    assert!(matches!(with(Value::Float(1.0)), Err(Error::InvalidInput(_))));
+    assert!(matches!(with(Value::Int(3)), Err(Error::InvalidInput(_))));
+}
+
+#[test]
+fn scans_are_bounded_and_limits_push_down() {
+    let (db, _t) = db("bounds");
+    db.update(|tx| {
+        for i in 0..2500i64 {
+            tx.put("big", &format!("k{i:05}"), &Value::map([("n", Value::Int(i)), ("even", Value::Bool(i % 2 == 0))]))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let r = db.read().unwrap();
+    let small = ExecOptions { max_scan_rows: 100, ..Default::default() };
+    let none = Params::new();
+    assert!(matches!(run(&r, "from big | count", &none, &small), Err(Error::QuotaExhausted(_))));
+    assert!(matches!(run(&r, "from big | sort n | limit 5", &none, &small), Err(Error::QuotaExhausted(_))));
+    // A limit directly after the filters stops the scan early.
+    let out = run(&r, "from big | filter even == true | limit 5", &none, &small).unwrap();
+    assert_eq!((out.rows.len(), out.scanned), (5, 9));
+    // Point lookups never scan.
+    let out = run(&r, r#"from big | filter id == "k02400" | filter n > 0"#, &none, &small).unwrap();
+    assert_eq!((ids(&out), out.scanned), (vec!["k02400"], 1));
+    assert_eq!(run(&r, r#"from big | filter id == "nope""#, &none, &small).unwrap().rows.len(), 0);
+    // Exactly at the bound is allowed.
+    let exact = ExecOptions { max_scan_rows: 2500, ..Default::default() };
+    assert_eq!(run(&r, "from big | filter n >= 2000 | count", &none, &exact).unwrap().count, Some(500));
+    assert_eq!(run(&r, "from big | sort n desc | limit 1", &none, &exact).unwrap().rows[0].id, "k02499");
+
+    let past = ExecOptions { deadline: Some(Instant::now()), ..Default::default() };
+    assert!(matches!(run(&r, "from big | count", &none, &past), Err(Error::Cancelled(_))));
+    let locked = ExecOptions { allowed_collections: Some(vec!["other".into()]), ..Default::default() };
+    assert!(matches!(run(&r, "from big | count", &none, &locked), Err(Error::Unauthorized(_))));
+}
+
+#[test]
+fn explain_reports_the_real_plan() {
+    let (db, _t) = db("explain");
+    people(&db);
+    let r = db.read().unwrap();
+    let opts = ExecOptions::default();
+    let text = |s: &str| explain(&r, &parse(s).unwrap(), &Params::new(), &opts).unwrap();
+    let point = text(r#"from people | filter id == "p1" | select name"#);
+    assert!(point.contains("point lookup id == \"p1\""), "{point}");
+    assert!(point.contains("at most 1 record reads"), "{point}");
+    let scan = text("from people | filter age > 20 | limit 3 | sort age desc");
+    assert!(scan.contains("ordered scan by id, bounded at 100000"), "{scan}");
+    assert!(scan.contains("while reading: filter age > 20"), "{scan}");
+    assert!(scan.contains("stop reading after 3"), "{scan}");
+    assert!(scan.contains("then: sort age desc"), "{scan}");
+    assert!(text("from nosuch | count").contains("at most 0 record reads"));
+}
+
+/// Differential test: random pipelines against an independent model written on
+/// plain Rust structs.
+#[test]
+fn random_pipelines_match_a_reference_model() {
+    #[derive(Clone)]
+    struct Item {
+        id: String,
+        n: Option<Option<i64>>, // None = missing, Some(None) = null
+        tag: &'static str,
+    }
+    let mut x: u64 = 7;
+    let mut rnd = move |m: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % m
+    };
+    let tags = ["red", "green", "blue"];
+    let items: Vec<Item> = (0..300)
+        .map(|i| Item {
+            id: format!("i{i:04}"),
+            n: match rnd(10) {
+                0 => None,
+                1 => Some(None),
+                _ => Some(Some(rnd(20) as i64 - 5)),
+            },
+            tag: tags[rnd(3) as usize],
+        })
+        .collect();
+    let (db, _t) = db("differential");
+    db.update(|tx| {
+        for it in &items {
+            let mut m = BTreeMap::from([("tag".to_string(), Value::from(it.tag))]);
+            match it.n {
+                None => {}
+                Some(None) => drop(m.insert("n".into(), Value::Null)),
+                Some(Some(n)) => drop(m.insert("n".into(), Value::Int(n))),
+            }
+            tx.put("items", &it.id, &Value::Map(m))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let r = db.read().unwrap();
+    let ops = [("==", Cmp::Eq), ("!=", Cmp::Ne), (">", Cmp::Gt), (">=", Cmp::Ge), ("<", Cmp::Lt), ("<=", Cmp::Le)];
+
+    for _ in 0..400 {
+        let mut text = String::from("from items");
+        let mut expect = items.clone();
+        if rnd(3) > 0 {
+            let (sym, op) = ops[rnd(6) as usize];
+            let k = rnd(20) as i64 - 5;
+            text += &format!(" | filter n {sym} {k}");
+            expect.retain(|it| match it.n {
+                None => false,
+                Some(None) => op == Cmp::Ne,
+                Some(Some(n)) => match op {
+                    Cmp::Eq => n == k,
+                    Cmp::Ne => n != k,
+                    Cmp::Gt => n > k,
+                    Cmp::Ge => n >= k,
+                    Cmp::Lt => n < k,
+                    Cmp::Le => n <= k,
+                },
+            });
+        }
+        if rnd(2) == 0 {
+            let tag = tags[rnd(3) as usize];
+            text += &format!(" | filter tag == \"{tag}\"");
+            expect.retain(|it| it.tag == tag);
+        }
+        if rnd(3) > 0 {
+            let desc = rnd(2) == 0;
+            text += if desc { " | sort n desc" } else { " | sort n" };
+            let key = |it: &Item| match it.n {
+                None => (0, 0),
+                Some(None) => (1, 0),
+                Some(Some(n)) => (2, n),
+            };
+            expect.sort_by(|a, b| {
+                let o = key(a).cmp(&key(b));
+                (if desc { o.reverse() } else { o }).then(a.id.cmp(&b.id))
+            });
+        }
+        if rnd(2) == 0 {
+            let n = rnd(40) as usize;
+            text += &format!(" | limit {n}");
+            expect.truncate(n);
+        }
+        let counting = rnd(4) == 0;
+        if counting {
+            text += " | count";
+        }
+        let out = run(&r, &text, &Params::new(), &ExecOptions::default()).unwrap();
+        if counting {
+            assert_eq!(out.count, Some(expect.len() as u64), "{text}");
+        } else {
+            let want: Vec<&str> = expect.iter().map(|it| it.id.as_str()).collect();
+            assert_eq!(ids(&out), want, "{text}");
+        }
+    }
+}
+
+/// Deterministic hostile-input check of the parser: it must return an error or a
+/// query for any text, never panic or hang. Not coverage-guided fuzzing.
+#[test]
+fn parser_never_panics_on_mutated_or_random_text() {
+    let seeds = [
+        "from people | filter age >= $min | filter active == true | sort age desc | limit 10 | select name, age",
+        r#"from notes | filter id == "n1" | count"#,
+        "from t | filter x != null | sort x | limit 3",
+        "from people",
+    ];
+    for seed in seeds {
+        assert!(parser::parse(seed).is_ok(), "seed must be valid DriplyQL or the test proves nothing: {seed}");
+    }
+    let alphabet: Vec<char> = "abc|$\"\\'()=<>!~-,. 0129\n\t\u{e9}\u{2603}".chars().collect();
+    let mut state = 0x5EED_0002u64;
+    let mut next = move || {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        state.wrapping_mul(0x2545F4914F6CDD1D)
+    };
+    let (mut ok, mut err) = (0, 0);
+    for round in 0..100_000u32 {
+        let mut chars: Vec<char> = if round % 5 == 0 {
+            (0..(next() % 40)).map(|_| alphabet[(next() % alphabet.len() as u64) as usize]).collect()
+        } else {
+            seeds[(next() % seeds.len() as u64) as usize].chars().collect()
+        };
+        if round % 5 != 0 {
+            for _ in 0..1 + next() % 4 {
+                let n = chars.len().max(1) as u64;
+                let i = (next() % n) as usize;
+                match next() % 3 {
+                    0 if !chars.is_empty() => chars[i] = alphabet[(next() % alphabet.len() as u64) as usize],
+                    1 if !chars.is_empty() => {
+                        chars.remove(i);
+                    }
+                    _ => chars.insert(i.min(chars.len()), alphabet[(next() % alphabet.len() as u64) as usize]),
+                }
+            }
+        }
+        let text: String = chars.into_iter().collect();
+        match parser::parse(&text) {
+            Ok(_) => ok += 1,
+            Err(e) => {
+                err += 1;
+                assert_eq!(e.code(), "invalid_input", "parse errors must be invalid_input: {text:?}");
+            }
+        }
+    }
+    assert!(ok > 500 && err > 500, "mutations should reach both outcomes: {ok} ok, {err} err");
+}

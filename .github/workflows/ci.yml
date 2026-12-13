@@ -1,0 +1,84 @@
+# Continuous integration. NOT YET RUN (no git repository or remote exists yet): this file was written without access to a CI
+# service, so the first run may need small fixes. Everything it executes is a plain
+# cargo command that has been run locally on Windows (MSVC).
+name: ci
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"   # weekly, for new advisories
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, all backends)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build everything, SQLite and LMDB included
+        run: cargo build --workspace --all-features --all-targets
+      - name: Test everything (storage contract, core, golden fixtures, fault injection, CLI kill tests)
+        run: cargo test --workspace --all-features
+
+  # Proves the default release backend still builds with no C code. This checks the
+  # build only: the crates' tests enable SQLite and LMDB through dev-dependencies, so
+  # a redb-only test run is not possible without restructuring them.
+  redb-only-build:
+    name: redb-only build (no C compiler features)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the CLI with only the default backend
+        run: cargo build --release -p driply-cli --no-default-features
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  # Golden fixtures are frozen: a change to an existing one means the on-disk format
+  # changed without a migration. Fail the build on that, whatever the tests say.
+  fixtures-frozen:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Existing golden fixtures must not be modified or deleted
+        run: |
+          changed=$(git diff --name-status --diff-filter=MDR "origin/${{ github.base_ref }}...HEAD" -- crates/driply-core/tests/fixtures || true)
+          if [ -n "$changed" ]; then
+            echo "Golden fixtures changed:"; echo "$changed"
+            echo "Add a new GENERATION instead of editing an existing fixture."
+            exit 1
+          fi
+
+  # Known-vulnerability check of Cargo.lock against the RustSec database. Runs on a
+  # schedule too, since new advisories appear without any change in this repository.
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit --deny warnings

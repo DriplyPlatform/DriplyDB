@@ -1,0 +1,16 @@
+[package]
+name = "driply-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+driply-types.workspace = true
+driply-storage.workspace = true
+
+[features]
+sqlite = ["driply-storage/sqlite"]
+lmdb = ["driply-storage/lmdb"]
+
+[dev-dependencies]
+driply-storage = { workspace = true, features = ["sqlite", "lmdb"] }

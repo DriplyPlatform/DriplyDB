@@ -1,0 +1,7 @@
+[package]
+name = "driply-types"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]

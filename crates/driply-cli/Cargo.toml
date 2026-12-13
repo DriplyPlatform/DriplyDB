@@ -1,0 +1,25 @@
+[package]
+name = "driply-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "driply"
+path = "src/main.rs"
+
+[features]
+default = ["sqlite", "lmdb"]
+sqlite = ["driply-core/sqlite"]
+lmdb = ["driply-core/lmdb"]
+
+[dependencies]
+driply-types.workspace = true
+driply-core.workspace = true
+driply-memory.workspace = true
+driply-ql.workspace = true
+serde_json.workspace = true
+getrandom = "0.4.4"
+
+[dev-dependencies]
+driply-core.workspace = true

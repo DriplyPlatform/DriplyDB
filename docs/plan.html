@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DriplyDB build plan</title>
+<meta name="claude:search" content="Review plan for building DriplyDB, an embedded agent-native database, against its Engineering baseline v1.2. Shows what the alpha already covers, the six delivery phases, status of each of the 18 DRIP specifications, measured numbers against targets, the proposed order of remaining work, open decisions and risks. A long single-page project plan with status pills and tables.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: one reading column, summary first, then phases, then the spec-by-spec ledger; tables scroll inside their own frames. */
+:root {
+  --bg: #f4f6f7;
+  --surface: #ffffff;
+  --ink: #14232b;
+  --muted: #5a6b74;
+  --line: #d5dde1;
+  --accent: #0b6b7a;
+  --accent-soft: #e0f0f2;
+  --done: #1f7a4d;
+  --done-soft: #e1f2e8;
+  --part: #9a6200;
+  --part-soft: #fbefd6;
+  --none: #66757d;
+  --none-soft: #e8ecee;
+  --miss: #a8382c;
+  --font-display: "Bricolage Grotesque", "Segoe UI", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0f191e; --surface: #17242b; --ink: #e4ecef; --muted: #9aabb3; --line: #2b3d46;
+    --accent: #5cc3d1; --accent-soft: #143840;
+    --done: #6fcf9a; --done-soft: #17382a; --part: #e8b657; --part-soft: #3d3014;
+    --none: #9aabb3; --none-soft: #25343c; --miss: #ef8d80;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0f191e; --surface: #17242b; --ink: #e4ecef; --muted: #9aabb3; --line: #2b3d46;
+  --accent: #5cc3d1; --accent-soft: #143840;
+  --done: #6fcf9a; --done-soft: #17382a; --part: #e8b657; --part-soft: #3d3014;
+  --none: #9aabb3; --none-soft: #25343c; --miss: #ef8d80;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 400 16px/1.55 var(--font-body);
+}
+main { max-width: 1040px; margin: 0 auto; padding: 40px 20px 80px; display: flex; flex-direction: column; gap: 56px; }
+header { display: flex; flex-direction: column; gap: 12px; }
+h1, h2, h3 { font-family: var(--font-display); text-wrap: balance; margin: 0; line-height: 1.15; }
+h1 { font-size: clamp(2rem, 5vw, 2.9rem); font-weight: 700; letter-spacing: -0.02em; }
+h2 { font-size: 1.55rem; font-weight: 700; letter-spacing: -0.01em; }
+h3 { font-size: 1.05rem; font-weight: 500; }
+p { margin: 0; max-width: 68ch; }
+.lede { font-size: 1.1rem; color: var(--muted); }
+.meta { font: 500 0.8rem var(--font-mono); color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px 18px; }
+section { display: flex; flex-direction: column; gap: 18px; }
+.note { color: var(--muted); font-size: 0.93rem; }
+code { font: 0.88em var(--font-mono); background: var(--none-soft); padding: 1px 5px; border-radius: 4px; }
+a { color: var(--accent); }
+a:focus-visible, nav a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+nav { display: flex; flex-wrap: wrap; gap: 8px; }
+nav a {
+  font-size: 0.85rem; text-decoration: none; color: var(--ink);
+  border: 1px solid var(--line); background: var(--surface); padding: 5px 11px; border-radius: 999px;
+}
+nav a:hover { border-color: var(--accent); color: var(--accent); }
+
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.tile { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 4px; }
+.tile b { font: 700 2rem/1 var(--font-display); font-variant-numeric: tabular-nums; }
+.tile span { font-size: 0.86rem; color: var(--muted); }
+
+.pill {
+  display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+  font: 500 0.74rem var(--font-mono); padding: 3px 9px; border-radius: 999px;
+}
+.pill::before { content: ""; width: 9px; height: 9px; border-radius: 50%; border: 2px solid currentColor; flex: none; }
+.pill.done { color: var(--done); background: var(--done-soft); }
+.pill.done::before { background: currentColor; }
+.pill.part { color: var(--part); background: var(--part-soft); }
+.pill.part::before { background: linear-gradient(90deg, currentColor 50%, transparent 50%); }
+.pill.none { color: var(--none); background: var(--none-soft); }
+
+.phases { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; }
+.phase { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px; display: flex; flex-direction: column; gap: 10px; border-top: 4px solid var(--none); }
+.phase.done { border-top-color: var(--done); }
+.phase.part { border-top-color: var(--part); }
+.phase-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.phase-id { font: 700 1.3rem var(--font-display); }
+.phase-when { font: 0.78rem var(--font-mono); color: var(--muted); }
+.phase ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: 0.92rem; }
+.phase li { display: grid; grid-template-columns: 18px 1fr; gap: 6px; }
+.phase li::before { font: 500 0.85rem var(--font-mono); }
+.phase li.y::before { content: "✓"; color: var(--done); }
+.phase li.h::before { content: "◐"; color: var(--part); }
+.phase li.n::before { content: "○"; color: var(--none); }
+
+.frame { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+th, td { text-align: left; vertical-align: top; padding: 11px 14px; border-bottom: 1px solid var(--line); }
+tr:last-child td { border-bottom: 0; }
+th { font: 500 0.74rem var(--font-mono); text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); background: var(--bg); white-space: nowrap; }
+td.id { font: 500 0.82rem var(--font-mono); white-space: nowrap; color: var(--accent); }
+td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.miss { color: var(--miss); font-weight: 600; }
+td.unk { color: var(--muted); }
+.ledger td:nth-child(3), .ledger td:nth-child(4) { min-width: 250px; }
+
+ol.steps { margin: 0; padding: 0; list-style: none; counter-reset: s; display: flex; flex-direction: column; gap: 12px; }
+ol.steps > li {
+  counter-increment: s; background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+  padding: 16px 18px 16px 64px; position: relative; display: flex; flex-direction: column; gap: 6px;
+}
+ol.steps > li::before {
+  content: counter(s); position: absolute; left: 18px; top: 14px;
+  font: 700 1.5rem var(--font-display); color: var(--accent); font-variant-numeric: tabular-nums;
+}
+ol.steps p { font-size: 0.93rem; }
+.tag { font: 0.74rem var(--font-mono); color: var(--muted); }
+
+.decisions { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; }
+.decision { background: var(--surface); border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 6px; font-size: 0.92rem; }
+.decision .rec { background: var(--accent-soft); border-radius: 6px; padding: 8px 10px; }
+.decision .rec b { color: var(--accent); }
+
+ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 8px; max-width: 72ch; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px; }
+footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--line); padding-top: 18px; }
+@media (max-width: 480px) { main { padding: 28px 16px 60px; gap: 44px; } ol.steps > li { padding-left: 52px; } }
+</style>
+</head>
+<body>
+<main>
+
+<header>
+  <div class="meta"><span>Engineering baseline v1.2</span><span>Workspace 0.2.0-alpha</span><span>12 December 2026</span></div>
+  <h1>DriplyDB build plan</h1>
+  <p class="lede">What the baseline asks for, what the alpha in <code>C:\Claude\Driply</code> already covers, and the order I propose for everything that is left. Nothing here is committed until you approve it.</p>
+  <nav aria-label="Sections">
+    <a href="#status">Where we are</a>
+    <a href="#phases">Phases</a>
+    <a href="#ledger">Spec by spec</a>
+    <a href="#targets">Targets vs measured</a>
+    <a href="#next">Proposed order</a>
+    <a href="#decisions">Decisions for you</a>
+    <a href="#risks">Risks</a>
+  </nav>
+</header>
+
+<section id="status">
+  <h2>Where we are</h2>
+  <div class="tiles">
+    <div class="tile"><b>7</b><span>crates built, release build clean</span></div>
+    <div class="tile"><b>182</b><span>automated tests, all passing (every backend)</span></div>
+    <div class="tile"><b>5 of 18</b><span>specs with working code (DRIP-001 to 005)</span></div>
+    <div class="tile"><b>0 of 6</b><span>phases with every exit gate met</span></div>
+  </div>
+  <p>The alpha scope from DRIP-010 (local KV, memory, state, events, basic queries, benchmark harness) exists and works end to end on three storage engines: <strong>redb</strong> (default), <strong>SQLite</strong> and <strong>LMDB</strong>. Visual Studio Build Tools are installed, so the C-based engines compile.</p>
+  <p>No phase is fully closed. The three-backend comparison is done and the decision record is drafted (<code>docs/adr/0001-storage-backend.md</code>); you accepted redb as the default. Everything from search onward is untouched.</p>
+  <div class="legend">
+    <span class="pill done">built and tested</span>
+    <span class="pill part">partly built</span>
+    <span class="pill none">not started</span>
+  </div>
+</section>
+
+<section id="phases">
+  <h2>Phases</h2>
+  <p class="note">Phases, timings and exit gates are quoted from DRIP-010. The timings assume a team of 4 to 6 engineers and are the spec's planning assumptions, not my estimates.</p>
+  <div class="phases">
+    <div class="phase part">
+      <div class="phase-head"><span class="phase-id">P0</span><span class="pill part">partly built</span></div>
+      <span class="phase-when">Weeks 1–2 · foundations</span>
+      <ul>
+        <li class="y">Cargo workspace, stable error types, transaction contract</li>
+        <li class="y">Benchmark harness: three backends, memory and write-amplification, one process per run</li>
+        <li class="y">SQLite and LMDB adapters under identical durability, same tests on all three</li>
+        <li class="h">Backend ADR drafted, waiting for your decision</li>
+        <li class="y">Written threat model (first draft, <code>docs/threat-model.md</code>)</li>
+        <li class="h">CI workflow written, never run; no Android/iOS cross-compilation yet</li>
+      </ul>
+    </div>
+    <div class="phase part">
+      <div class="phase-head"><span class="phase-id">P1</span><span class="pill part">partly built</span></div>
+      <span class="phase-when">Weeks 3–6 · durable embedded KV</span>
+      <ul>
+        <li class="y">Durable KV with snapshot readers and one writer</li>
+        <li class="y">Catalog with format version, flags, migration state</li>
+        <li class="y">Snapshot-consistent backup</li>
+        <li class="y">Recovery after process kill (tested)</li>
+        <li class="n">Power-loss validation</li>
+        <li class="h">Golden fixtures done for format v1 (all three backends); migration framework not built</li>
+        <li class="n">Mobile FFI smoke test and offline CRUD</li>
+      </ul>
+    </div>
+    <div class="phase part">
+      <div class="phase-head"><span class="phase-id">P2</span><span class="pill part">partly built</span></div>
+      <span class="phase-when">Weeks 7–10 · agent state</span>
+      <ul>
+        <li class="y">State compare-and-set, one winner under contention</li>
+        <li class="y">Leased tasks with fencing tokens</li>
+        <li class="y">Event log with dedup and consumer offsets</li>
+        <li class="y">Memory API: remember, recall, context</li>
+        <li class="y">Rust API (the crates themselves)</li>
+        <li class="n">Consumer retry and dead-letter policy</li>
+        <li class="n">Flutter SDK</li>
+      </ul>
+    </div>
+    <div class="phase part">
+      <div class="phase-head"><span class="phase-id">P3</span><span class="pill part">partly built</span></div>
+      <span class="phase-when">Weeks 11–16 · search and query</span>
+      <ul>
+        <li class="y">DriplyQL subset: filter, select, sort, limit, count</li>
+        <li class="y">Parameters, bounded scans, explain</li>
+        <li class="n">Full-text search (Tantivy)</li>
+        <li class="n">Vector search (USearch)</li>
+        <li class="n">Index worker with outbox and watermark</li>
+        <li class="n">Grephi adapter</li>
+      </ul>
+    </div>
+    <div class="phase part">
+      <div class="phase-head"><span class="phase-id">P4</span><span class="pill part">partly built</span></div>
+      <span class="phase-when">Weeks 17–24 · context and SDKs</span>
+      <ul>
+        <li class="y">Token-budgeted context with provenance</li>
+        <li class="n">Subscriptions</li>
+        <li class="n">Python SDK</li>
+        <li class="n">Public benchmark beta with published scripts and raw results</li>
+        <li class="n">Mobile packaging, encryption review, device benchmarks</li>
+      </ul>
+    </div>
+    <div class="phase">
+      <div class="phase-head"><span class="phase-id">P5</span><span class="pill none">not started</span></div>
+      <span class="phase-when">Months 7–12 · scale-out</span>
+      <ul>
+        <li class="n">Authenticated server with workspace routing</li>
+        <li class="n">Replication prototype</li>
+        <li class="n">Versioning and branching research</li>
+        <li class="n">Optional mesh sync prototype</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section id="ledger">
+  <h2>Spec by spec</h2>
+  <div class="frame">
+    <table class="ledger">
+      <thead><tr><th>Spec</th><th>Status</th><th>Built</th><th>Still to do</th></tr></thead>
+      <tbody>
+        <tr><td class="id">DRIP-001<br>Architecture</td><td><span class="pill part">partly built</span></td>
+          <td>Workspace with types, storage, core, memory, ql, bench and CLI crates. Dependencies point toward core. Synchronous API. Seven stable error codes. Deadlines on queries.</td>
+          <td><code>driply-search</code>, <code>driply-server</code>, <code>driply-ffi</code> crates. Compile-time feature matrix tested in CI.</td></tr>
+        <tr><td class="id">DRIP-002<br>Storage and format</td><td><span class="pill part">partly built</span></td>
+          <td>redb, SQLite and LMDB adapters behind one backend trait, with file-header detection. Key encoding and versioned value envelope as specified. Catalog rejects unknown versions and flags. Snapshot backup. Logical quota that preserves committed state. Corrupt files return errors. Byte-exact format tests and committed golden database files per backend. Process-kill recovery passes on all three.</td>
+          <td>Restartable migration. Content-addressed blob store. Filesystem support matrix. Real disk-full test. Power-loss test.</td></tr>
+        <tr><td class="id">DRIP-003<br>Transactions</td><td><span class="pill part">partly built</span></td>
+          <td>Snapshot readers, single writer, bounded admission. Compare-and-set. Full agent state protocol with leases, fencing and reconcile. Streams with commit-order sequences, dedup, durable offsets, guarded retention. Kill-recovery test. Fault injection at commit, mid-transaction and lost-acknowledgement on all three backends.</td>
+          <td>Retry and dead-letter policy. Surfacing of long-running readers. Power-loss test.</td></tr>
+        <tr><td class="id">DRIP-004<br>DriplyQL</td><td><span class="pill part">partly built</span></td>
+          <td>Grammar as specified. Missing versus null defined. Incompatible comparisons rejected. Stable sort with ID tie-break. Parameter binding. Point-lookup and limit pushdown. Explain. Golden AST tests and a randomized check against a reference model.</td>
+          <td>Secondary indexes and index selection. Prepared-plan cache. <code>search</code> and <code>as_of</code> stages. SQL adapter. Coverage-guided fuzzing. Differential tests against SQLite.</td></tr>
+        <tr><td class="id">DRIP-005<br>Memory and context</td><td><span class="pill part">partly built</span></td>
+          <td>Memory record with every specified field. Scoped keyword recall with expiry and deterministic ranking. Context pipeline with dedup, token budget, truncation flags and provenance.</td>
+          <td>Vector and recent-candidate retrieval. Real tokenizer option. Consolidation that keeps evidence links. Index-lag reporting (there is no index yet).</td></tr>
+        <tr><td class="id">DRIP-006<br>Search and Grephi</td><td><span class="pill none">not started</span></td>
+          <td>Nothing.</td>
+          <td>Document and chunk schema. Tantivy and USearch adapters. Outbox-driven index worker. ACL re-check before disclosure. Rank fusion. 100k then 1M document milestones.</td></tr>
+        <tr><td class="id">DRIP-007<br>Distribution</td><td><span class="pill none">not started</span></td>
+          <td>Nothing.</td>
+          <td>Server with workspace routing. Replicated shards (evaluate OpenRaft). Fenced ownership transfer. Offline mesh.</td></tr>
+        <tr><td class="id">DRIP-008<br>Security and reliability</td><td><span class="pill part">partly built</span></td>
+          <td>Dependency audit: 0 known vulnerabilities in 116 crates (cargo audit, 13 Dec 2026; one unmaintained-crate warning, LMDB only, justified in <code>.cargo/audit.toml</code>). Encryption at rest for every backend (XChaCha20-Poly1305, wrapped data key, passphrase or key file, rekey, encrypted backup; ADR 0003), with tests that search every file for planted secrets. Limits on queries, scans and writers. Mutation tests on parser and value decoding (200k and 100k inputs). Process-kill test, plain and encrypted. First-draft threat model. <code>unsafe</code> is compiler-forbidden in every crate except the LMDB adapter (one block) and the benchmark (one block), each with a safety comment.</td>
+          <td>Independent review of the encryption design, key recovery, hiding IDs and names. TLS and authentication (needs the server). Audit log. Property tests against a reference model. SBOM, signed releases.</td></tr>
+        <tr><td class="id">DRIP-009<br>DriplyBench</td><td><span class="pill part">partly built</span></td>
+          <td>Seeded harness comparing three backends, one process per run. Median and range across repetitions. p50/p95/p99. Disk footprint, write amplification, working set, peak and private memory. Environment and durability recorded. JSON output. 1M × 128 B and 200k × 4 KiB runs done.</td>
+          <td>10M record runs (disk space). Cold-cache runs. Search and regression gates. Controlled hardware. Linux and mobile runs.</td></tr>
+        <tr><td class="id">DRIP-010<br>Delivery</td><td><span class="pill part">partly built</span></td>
+          <td>Alpha scope from the v1.2 sequencing.</td>
+          <td>ADRs for every open decision. Owners. License audit. Pilots with PromptX, Spike and Grephi.</td></tr>
+        <tr><td class="id">DRIP-011<br>Mobile and edge</td><td><span class="pill none">not started</span></td>
+          <td>Nothing. The core is pure Rust with no C dependency, which should help cross-compilation, but that is untested.</td>
+          <td>Android and iOS ARM64 builds. FFI layer. Flutter SDK. Lifecycle, memory-pressure and battery tests on real devices.</td></tr>
+        <tr><td class="id">DRIP-012<br>Compatibility</td><td><span class="pill none">not started</span></td><td>Nothing.</td><td>SQL subset. Read-only MCP tools. Later Redis and PostgreSQL wire protocols.</td></tr>
+        <tr><td class="id">DRIP-013<br>Sync</td><td><span class="pill none">not started</span></td><td>Nothing.</td><td>Per-workspace change log, device identity, tombstones, conflict policies.</td></tr>
+        <tr><td class="id">DRIP-014<br>Compression</td><td><span class="pill none">not started</span></td><td>Nothing.</td><td>Scoped content hashing, delta chains, optional vector quantization.</td></tr>
+        <tr><td class="id">DRIP-015<br>Adaptive optimization</td><td><span class="pill none">not started</span></td><td>Nothing.</td><td>Local statistics, index and cache recommendations with rollback.</td></tr>
+        <tr><td class="id">DRIP-016<br>Vault</td><td><span class="pill none">not started</span></td><td>Nothing.</td><td>Scoped agent identities, key rotation, OS keystore, audited access.</td></tr>
+        <tr><td class="id">DRIP-017<br>Studio</td><td><span class="pill none">not started</span></td><td>Nothing. The CLI covers inspection for now.</td><td>Collection browser, query editor, memory provenance and event viewers.</td></tr>
+        <tr><td class="id">DRIP-018<br>Migration</td><td><span class="pill none">not started</span></td><td>Nothing.</td><td>JSON, CSV and SQLite import first. Staged imports with checkpoints and verification.</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="targets">
+  <h2>Targets vs measured</h2>
+  <p class="note">Targets are from DRIP-009. Measurements are from <code>docs/bench/</code>: Windows x86_64, 12 logical CPUs, release build, durable commits, 1,000,000 records with 128-byte values, 5 repetitions, one uncontrolled workstation. Shown as redb / SQLite / LMDB.</p>
+  <div class="frame">
+    <table>
+      <thead><tr><th>Metric</th><th>Target</th><th>Measured (median)</th><th>Reading</th></tr></thead>
+      <tbody>
+        <tr><td>Core binary size</td><td class="num">&lt; 1 MB</td><td class="num miss">1.2 / 2.9 / 1.5 MB</td><td>Whole CLI with only that backend, stripped. It also holds the parser, memory and JSON code, so core alone is smaller but not isolated. Not met.</td></tr>
+        <tr><td>Memory added by opening</td><td class="num">&lt; 5 MB</td><td class="num">0.7 / 1.2 / 0.3 MiB</td><td>Met by all three. Memory in use during the workload is far higher: private bytes at the end were 55 / 765 / 142 MiB (SQLite figure inflated by an untuned reader cache).</td></tr>
+        <tr><td>Warm open</td><td class="num">&lt; 5 ms</td><td class="num">30.5 / 1.8 / 1.9 ms</td><td>SQLite and LMDB meet it. redb misses by 6 times in every run. Traced to the operating system (about 20 ms to open any file just after it was written, which redb does on every open and close), not to redb's data size or our adapter. Not yet checked on Linux.</td></tr>
+        <tr><td>Cached point lookup</td><td class="num">&lt; 1 µs</td><td class="num miss">7.5 / 9.2 / 1.65 µs</td><td>None meets it. Inside an open snapshot; includes the catalog lookup and decoding. With a 512 MiB cache redb reaches 2.3 µs, 1.4 times LMDB.</td></tr>
+        <tr><td>Batched writes</td><td class="num">1M records/s</td><td class="num miss">9.9k / 8.1k / 22.3k per s</td><td>None is close. Batches of 1000 with a durable commit each.</td></tr>
+        <tr><td>Single durable commit</td><td class="num">no target</td><td class="num">3.1 / 2.7 / 3.1 ms p50</td><td>About 300 to 370 commits a second one record at a time; the disk sync dominates.</td></tr>
+        <tr><td>Point reads, 8 threads</td><td class="num">no target</td><td class="num">89k / 111k / 144k ops/s (redb 1.08M with a 512 MiB cache)</td><td>Investigated: not Driply. redb is flat because its 32 MiB cache is smaller than the data; re-run at 1M records with a 512 MiB cache, 8 threads reach 1.08M ops/s (12 times more), at 371 MiB private memory instead of 55. LMDB is limited by how the adapter opens it (28 times faster with thread-local readers, at the price of one snapshot per thread).</td></tr>
+        <tr><td>Disk size / data size</td><td class="num">no target</td><td class="num">1.66 / 1.27 / 1.71</td><td>With 4 KiB values: 2.76 / 1.15 / 2.01.</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>The spec says to revisit targets after a baseline and never to weaken durability to meet them. Of the five targets, one is met by all backends (added memory), warm open is met by two, and the other three are missed by all. The results come from one machine and the SQLite adapter is untuned, so treat them as a comparison, not a baseline.</p>
+</section>
+
+<section id="next">
+  <h2>Proposed order for the rest</h2>
+  <p class="note">Ordered so that each step unblocks the next and the riskiest unknowns are measured first. Steps 1 and 2 close out what the spec calls P0 and P1 before any new surface area is added.</p>
+  <ol class="steps">
+    <li><h3>Settle the backend <span class="pill done">decided: redb</span></h3><span class="tag">DRIP-002, DRIP-009 · closes P0</span>
+      <p>Done: adapters for SQLite and LMDB, the same tests on all three, the benchmark matrix and a drafted decision record. Decided: redb is the default. Left: follow-ups (SQLite tuning, a cache-size default for redb; the redb reopen time and the read scaling are explained, see the ADR), and runs on Linux and a phone.</p></li>
+    <li><h3>Harden the core</h3><span class="tag">DRIP-002, 003, 008 · closes P1</span>
+      <p><strong>Done so far:</strong> golden fixtures for format v1, fault injection at commit boundaries, a first-draft threat model, mutation tests on the decoders and parser, a CI workflow file (written, never run), and compiler-enforced limits on <code>unsafe</code>. <strong>Left:</strong> run CI for the first time, a migration framework, coverage-guided fuzzing, a power-loss test on hardware, <code>cargo audit</code>, and tuning open time and point lookups against the targets.</p></li>
+    <li><h3>Secondary indexes and stream delivery</h3><span class="tag">DRIP-003, 004 · closes P2 core</span>
+      <p>Declared indexes with index selection in the planner, so filters stop being scans. Consumer retry, dead-letter policy and subscriptions. Prepared-plan cache.</p></li>
+    <li><h3>Search</h3><span class="tag">DRIP-005, 006 · P3</span>
+      <p>Optional <code>driply-search</code> crate with Tantivy and USearch. Outbox-driven index worker with watermark and lag reporting. Wire the <code>search</code> stage into DriplyQL and vector candidates into recall. Grephi adapter. 100k then 1M document milestones.</p></li>
+    <li><h3>SDKs and mobile</h3><span class="tag">DRIP-011 · P1–P4 mobile track</span>
+      <p><code>driply-ffi</code> with a versioned C ABI. Android and iOS ARM64 builds in CI. Python SDK, then Flutter. Device tests need physical hardware and an iOS signing setup.</p></li>
+    <li><h3>Security baseline, import, read-only Studio</h3><span class="tag">DRIP-008, 016, 017, 018</span>
+      <p>Encryption at rest is built (needs an independent review). JSON, CSV and SQLite import. A read-only Studio on top of the SDK. This is the set the v1.2 sequencing places right after the core gates.</p></li>
+    <li><h3>Server</h3><span class="tag">DRIP-007, 012 · P5</span>
+      <p>Authenticated network service with workspace routing, TLS and an audit log. Read-only MCP tools and the SQL subset fit here.</p></li>
+    <li><h3>Replication, sync, compression, adaptive tuning</h3><span class="tag">DRIP-007, 013, 014, 015 · P5 and later</span>
+      <p>Replicated shards, cross-device sync, compression and automatic tuning. The spec treats all of these as post-core and optional; each needs its own design review before work starts.</p></li>
+  </ol>
+</section>
+
+<section id="decisions">
+  <h2>Decisions for you</h2>
+  <p class="note">These are the open decisions listed in DRIP-010, plus two that came up while building. Each one changes what gets built next.</p>
+  <div class="decisions">
+    <div class="decision"><h3>Backend</h3><p>All three work and pass identical tests. redb is the safest and most portable but the slowest to open and 2 to 4 times slower to read than LMDB. See <code>docs/adr/0001-storage-backend.md</code>.</p><p class="rec"><b>Decided 12 Dec:</b> redb by default, SQLite kept as the test oracle, LMDB as the performance comparison.</p></div>
+    <div class="decision"><h3>C toolchain on this machine</h3><p>SQLite, LMDB and USearch all need a C or C++ compiler.</p><p class="rec"><b>Decided 12 Dec:</b> Visual Studio Build Tools 2022 installed (MSVC 14.44). The workspace now builds on MSVC and the supplied SQLite prototype compiles.</p></div>
+    <div class="decision"><h3>License</h3><p>Apache-2.0 is a proposal with a pending review. The repository has no license file.</p><p class="rec"><b>Recommendation:</b> confirm before the code is shared outside your team.</p></div>
+    <div class="decision"><h3>Supported platforms</h3><p>Only Windows x86_64 has been built and tested. Mobile is required from P0 in the spec.</p><p class="rec"><b>Recommendation:</b> name the first three targets so CI can be set up for them.</p></div>
+    <div class="decision"><h3>Isolation semantics</h3><p>Today: snapshot reads and fully serialized writes, one process per file.</p><p class="rec"><b>Recommendation:</b> record this as the alpha contract in an ADR; revisit when the server arrives.</p></div>
+    <div class="decision"><h3>Encryption at rest</h3><p><b>Decided 12 December 2026: encrypt in v1.</b> Built as a layer over every backend. Values are encrypted; record IDs, names and sizes are not. A point read costs about one decryption (2 to 3 µs) more; LMDB, the fastest engine, loses the most in relative terms.</p><p class="rec"><b>Still open:</b> is the visible metadata acceptable, and who reviews the design. See ADR 0003.</p></div>
+    <div class="decision"><h3>Benchmark hardware</h3><p>Published numbers need a controlled runner and real devices for mobile.</p><p class="rec"><b>Recommendation:</b> pick one fixed desktop machine now; defer devices to step 5.</p></div>
+    <div class="decision"><h3>Version control</h3><p>The project folder is not a git repository yet.</p><p class="rec"><b>Recommendation:</b> initialize one and make a first commit of the alpha.</p></div>
+  </div>
+</section>
+
+<section id="risks">
+  <h2>Risks</h2>
+  <ul class="plain">
+    <li><strong>The performance targets may not be reachable with durable commits.</strong> Measured on all three engines: three of the five targets are missed by every one, and the best batched-write rate is 2% of the target. The spec already frames them as research objectives; a Driply-owned cache above the engine is the likely route for lookups.</li>
+    <li><strong>The storage trait copies data.</strong> Reads return owned buffers, while the spec asks for borrowed reads tied to the transaction. Meeting the sub-microsecond lookup target will probably need the trait reworked.</li>
+    <li><strong>Scope.</strong> Eighteen specs against a 4 to 6 person, twelve-month plan. The spec says to freeze scope; steps 6 to 8 are the ones to cut or defer if capacity is short.</li>
+    <li><strong>Power loss is unverified.</strong> Durability so far rests on redb's guarantees plus a process-kill test. Real validation needs hardware that can be power-cycled.</li>
+    <li><strong>Mobile cannot be validated from this machine.</strong> iOS builds need macOS and signing; both platforms need physical devices.</li>
+    <li><strong>Native dependencies.</strong> Tantivy and USearch add size and, for USearch, a C++ build. The spec asks to validate their footprint and licenses before adopting them.</li>
+  </ul>
+</section>
+
+<footer>
+  Sources: <code>docs/spec/DRIP-001…018.md</code>, the workspace in <code>C:\Claude\Driply</code>, and <code>bench-results.json</code> from the 12 December 2026 run.
+</footer>
+
+</main>
+</body>
+</html>

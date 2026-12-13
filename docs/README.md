@@ -1,0 +1,31 @@
+# Project records
+
+| Where | What |
+|---|---|
+| `spec/` | Engineering baseline v1.2, DRIP-001 to DRIP-018 (as supplied). |
+| `review/` | Briefs for independent reviews. |
+| `adr/` | Architecture decision records. Each states its status, the evidence and the follow-ups. |
+| `bench/` | Raw benchmark output: `.json` (every run, all backends) and `.txt` (summary table). `.progress` files are the harness's run log. |
+| `threat-model.md` | What is protected, trust assumptions, and each threat with its status and the test that checks it. First draft, with open questions for the owner. |
+| `plan.html` | The build plan: phases, spec-by-spec status, targets versus measured, proposed order, decisions, risks. Open it in a browser. |
+
+## Decisions so far
+
+| ADR | Decision | Status |
+|---|---|---|
+| [0001](adr/0001-storage-backend.md) | redb is the default storage backend; SQLite is the DriplyQL test oracle; LMDB is the performance comparison | Accepted 12 Dec 2026 |
+| [0002](adr/0002-build-toolchain.md) | MSVC toolchain with Build Tools; SQLite and LMDB are optional features | Accepted 12 Dec 2026 |
+| [0003](adr/0003-encryption-at-rest.md) | Values are encrypted at rest in v1, as a layer over every backend (XChaCha20-Poly1305, wrapped data key) | Requirement accepted 12 Dec 2026; design awaiting review |
+
+## Reproducing the benchmark files
+
+```
+cargo build --release -p driply-bench
+target/release/driply-bench --records 1000000 --value-bytes 128 --reps 5 --out docs/bench/1m-128b.json
+target/release/driply-bench --records 200000 --value-bytes 4096 --reps 3 --commits 100 --out docs/bench/200k-4kib.json
+target/release/driply-bench --backends redb --records 1000000 --value-bytes 128 --reps 5 --cache-mib 512 --out docs/bench/1m-128b-redb-cache512.json
+```
+
+Environment of the committed runs: Windows 11 x86_64, 12 logical CPUs, release
+build, durable commits, one uncontrolled workstation. The environment is also
+recorded inside each JSON file.

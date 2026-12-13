@@ -1,0 +1,6 @@
+/target
+*.drip
+bench-results.json
+
+# Golden fixtures are real database files and must be committed (and never edited).
+!crates/driply-core/tests/fixtures/*.drip

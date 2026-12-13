@@ -1,0 +1,20 @@
+[package]
+name = "driply-storage"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+# Research adapters for the backend comparison (DRIP-002, DRIP-009). redb is always built.
+sqlite = ["dep:rusqlite"]
+lmdb = ["dep:heed"]
+
+[dependencies]
+driply-types.workspace = true
+redb.workspace = true
+rusqlite = { version = "0.44.0", features = ["bundled"], optional = true }
+heed = { version = "0.23.1", optional = true }
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+argon2 = "0.6.0"
+zeroize = "1.9.2"
+getrandom = "0.4.4"

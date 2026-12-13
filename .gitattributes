@@ -1,0 +1,3 @@
+# The golden database fixtures are binary. Line-ending conversion would corrupt them.
+*.drip binary
+crates/driply-core/tests/fixtures/** binary
