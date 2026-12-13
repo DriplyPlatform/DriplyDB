@@ -31,3 +31,17 @@ crash, hang or memory-limit hit (2 GiB limit):
 
 This is a short run. Coverage was still being found for the first two targets near the end,
 so it shows no bug within those minutes, not that none exists. The corpora are not committed.
+
+13 Dec 2026, a second run, 1 hour per target, all three at once, continuing from the corpora
+above (the machine was also running builds and tests, so executions per second are lower):
+no crash, hang or memory-limit hit.
+
+| Target | Executions | Coverage points | Corpus |
+|---|---|---|---|
+| `ql_parse` | 18.4 M | 537 (was 491) | 609 inputs |
+| `value_decode` | 16.2 M | 377 (was 368) | 402 inputs |
+| `crypto_open` | 16.7 M | 458 (unchanged) | 41 inputs |
+
+`crypto_open` found nothing new after the first minutes, so its reachable code looks
+exhausted for this fuzzer. `ql_parse` was still finding new coverage late in the hour
+(last new input at about 17.1 M executions of 18.4 M). No finding is not a proof of none.
