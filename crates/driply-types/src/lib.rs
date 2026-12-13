@@ -281,7 +281,9 @@ impl<'a> Reader<'a> {
                 if n > self.buf.len() - self.pos {
                     return Err(Error::corrupt("list length exceeds input"));
                 }
-                let mut items = Vec::with_capacity(n);
+                // Do not reserve for `n` up front: nested lists would each reserve for the whole
+                // remaining input, multiplying memory by the nesting depth. Grow as items decode.
+                let mut items = Vec::with_capacity(n.min(256));
                 for _ in 0..n {
                     items.push(self.value(depth + 1)?);
                 }

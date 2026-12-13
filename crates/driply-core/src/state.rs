@@ -148,9 +148,12 @@ impl WriteTxn<'_> {
                 "checkpoint for {agent:?} is at version {current}, expected {expected_version}"
             )));
         }
-        let stored = encode_envelope(current + 1, &payload.encode()?);
+        let next = current
+            .checked_add(1)
+            .ok_or_else(|| Error::corrupt(format!("checkpoint for {agent:?} has no version left")))?;
+        let stored = encode_envelope(next, &payload.encode()?);
         self.put_tracked(&key, &stored, old.map(|o| o.len()))?;
-        Ok(current + 1)
+        Ok(next)
     }
 
     fn load_task(&self, id: &str) -> Result<(Task, usize)> {
@@ -163,7 +166,7 @@ impl WriteTxn<'_> {
     }
 
     fn store_task(&mut self, task: &mut Task, old_len: Option<usize>) -> Result<()> {
-        task.version += 1;
+        task.version = task.version.checked_add(1).ok_or_else(|| Error::corrupt("task has no version left"))?;
         let stored = encode_task(task)?;
         self.put_tracked(&task_key(self.ws, &task.id), &stored, old_len)
     }

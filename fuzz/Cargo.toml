@@ -1,0 +1,36 @@
+[package]
+name = "driply-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not a member of the main workspace: it needs nightly and libFuzzer, and the normal
+# build and `cargo test --workspace` must not depend on either.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+driply-types = { path = "../crates/driply-types" }
+driply-storage = { path = "../crates/driply-storage" }
+driply-ql = { path = "../crates/driply-ql" }
+
+[[bin]]
+name = "ql_parse"
+path = "fuzz_targets/ql_parse.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "value_decode"
+path = "fuzz_targets/value_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "crypto_open"
+path = "fuzz_targets/crypto_open.rs"
+test = false
+doc = false

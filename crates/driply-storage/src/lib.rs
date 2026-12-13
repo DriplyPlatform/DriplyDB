@@ -19,6 +19,9 @@ mod redb_backend;
 #[cfg(feature = "sqlite")]
 mod sqlite_backend;
 
+/// The value opener and header parser, exposed so fuzz targets and tests can feed them raw bytes.
+#[doc(hidden)]
+pub use crypto::{DataKey, HEADER_KEY};
 pub use crypto::{Encryption, KdfParams, KeySource, Secret};
 /// Layer encryption over an engine that was opened some other way (power-loss tests).
 #[doc(hidden)]

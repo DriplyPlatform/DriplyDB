@@ -80,6 +80,17 @@ impl Default for KdfParams {
 }
 
 impl KdfParams {
+    /// Whether this build will run key derivation with these parameters. The values in a
+    /// file are attacker-controlled, so opening is refused rather than spending gigabytes
+    /// and minutes on them: at most 1 GiB, 16 passes and 16 lanes, and at most 4 GiB-passes
+    /// of work in total (the default is 64 MiB x 3).
+    fn is_affordable(&self) -> bool {
+        self.memory_kib <= 1024 * 1024
+            && self.iterations <= 16
+            && self.parallelism <= 16
+            && u64::from(self.memory_kib) * u64::from(self.iterations) <= 4 * 1024 * 1024
+    }
+
     /// Deliberately weak and fast. For tests only.
     pub fn insecure_for_tests() -> Self {
         KdfParams { memory_kib: 64, iterations: 1, parallelism: 1 }
@@ -147,6 +158,9 @@ fn derive_kek(source: &KeySource, kdf: u8, salt: &[u8], params: KdfParams) -> Re
         (KeySource::Passphrase(p), KDF_ARGON2ID) => {
             if p.expose().is_empty() {
                 return Err(Error::invalid("the passphrase is empty"));
+            }
+            if !params.is_affordable() {
+                return Err(Error::invalid("the key-derivation parameters exceed 1 GiB, 16 passes or 4 GiB-passes"));
             }
             let params = argon2::Params::new(params.memory_kib, params.iterations, params.parallelism, Some(KEY_LEN))
                 .map_err(|e| Error::invalid(format!("invalid key-derivation parameters: {e}")))?;
@@ -224,9 +238,7 @@ impl DataKey {
         let wrapped = &header[AAD_HEADER_LEN + NONCE_LEN..];
         // A file could ask for absurd cost parameters to make opening it hang or
         // exhaust memory. Refuse anything far beyond what this build would create.
-        if kdf == KDF_ARGON2ID
-            && (params.memory_kib > 4 * 1024 * 1024 || params.iterations > 64 || params.parallelism > 64)
-        {
+        if kdf == KDF_ARGON2ID && !params.is_affordable() {
             return Err(Error::corrupt("the encryption header asks for unreasonable key-derivation costs"));
         }
         let kek = derive_kek(source, kdf, salt, params)?;
