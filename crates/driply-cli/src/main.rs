@@ -14,7 +14,7 @@ use serde_json::{json, Value as Json};
 use std::io::Write;
 
 const USAGE: &str = "\
-usage: driply [--backend redb|sqlite|lmdb] [--cache-mib N] [--verify | --no-verify] [--key-file FILE | --passphrase-env VAR] <DB> <command> [args]
+usage: driply [--backend redb|sqlite|lmdb] [--cache-mib N] [--verify | --no-verify] [--no-owner-only] [--key-file FILE | --passphrase-env VAR] <DB> <command> [args]
        driply keygen <key-file>
 
 --backend chooses the engine for a NEW database (default redb). An existing
@@ -34,6 +34,11 @@ encrypted, and is required to open an encrypted one. A key file holds 32 raw byt
 or 64 hex characters (make one with `keygen`). The passphrase is read from the named
 environment variable, never from the command line, where other users could see it.
 Values are encrypted; record IDs, collection and stream names are not.
+
+Files Driply creates (a new database, its backups, key files) are readable and
+writable by you only: mode 0600 on Unix; on Windows only your account and SYSTEM.
+Existing files keep their permissions. --no-owner-only creates databases and
+backups with the folder's default permissions instead (key files stay owner-only).
 
 records
   put <collection> <id> <value>          insert or replace; prints the new version
@@ -352,21 +357,16 @@ fn passphrase_from_env(var: &str) -> Result<Encryption> {
     }
 }
 
-/// Write a new random key as 64 hex characters. Refuses to overwrite, and on Unix
-/// the file is readable by its owner only. On Windows it inherits the folder's
-/// permissions, so keep it somewhere only you can read.
+/// Write a new random key as 64 hex characters. Refuses to overwrite. The file is
+/// created readable and writable by its owner only (Unix 0600; Windows: the current
+/// user and SYSTEM, nothing inherited), whatever --no-owner-only says: a key file
+/// others can read defeats the encryption.
 fn keygen(path: &str) -> Result<Outcome> {
     let mut key = [0u8; 32];
     getrandom::fill(&mut key).map_err(|e| Error::Io(format!("operating system random source failed: {e}")))?;
     let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(|e| Error::Io(format!("cannot create {path}: {e}")))?;
+    let mut file = driply_core::owner_only::create_new(std::path::Path::new(path))
+        .map_err(|e| Error::Io(format!("cannot create {path}: {e}")))?;
     file.write_all(hex.as_bytes()).map_err(|e| Error::Io(format!("cannot write {path}: {e}")))?;
     Ok(Outcome::Json(json!({ "key_file": path, "bytes": 32 })))
 }
@@ -393,6 +393,11 @@ fn main() {
     loop {
         if let Some(&flag @ ("--verify" | "--no-verify")) = args.first() {
             verify = Some(flag == "--verify");
+            args.drain(..1);
+            continue;
+        }
+        if args.first() == Some(&"--no-owner-only") {
+            options.owner_only = false;
             args.drain(..1);
             continue;
         }
