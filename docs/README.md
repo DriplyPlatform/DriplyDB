@@ -8,7 +8,7 @@
 | `bench/` | Raw benchmark output: `.json` (every run, all backends) and `.txt` (summary table). `.progress` files are the harness's run log. |
 | `threat-model.md` | What is protected, trust assumptions, and each threat with its status and the test that checks it. First draft, with open questions for the owner. |
 | `plan.html` | The build plan: phases, spec-by-spec status, targets versus measured, proposed order, decisions, risks. Open it in a browser. |
-| `server-plan.html` | The server plan (DRIP-007): architecture, replication choice, protocol, security, tests, milestones S0 to S4, decisions for the owner. Open it in a browser. |
+| `server-plan.html` | The server plan (DRIP-007): architecture, transactions under Raft, security for internet exposure, tests on Linux and Windows, milestones S0 to S3, decisions made and new questions. Open it in a browser. |
 
 ## Decisions so far
 
@@ -18,7 +18,7 @@
 | [0002](adr/0002-build-toolchain.md) | MSVC toolchain with Build Tools; SQLite and LMDB are optional features | Accepted 12 Dec 2026 |
 | [0003](adr/0003-encryption-at-rest.md) | Values are encrypted at rest in v1, as a layer over every backend (XChaCha20-Poly1305, wrapped data key) | Requirement accepted 12 Dec 2026; design awaiting review |
 | [0004](adr/0004-format-migrations.md) | Format changes ship as ordered one-transaction steps; newer files refused, older ones migrate only on opt-in (experimental API) | Proposed 13 Dec 2026 |
-| [0005](adr/0005-server-architecture.md) | Server: one embedded database per workspace, deterministic commands, single node first, then Raft per shard (library chosen by a spike) with fenced ownership transfer | Proposed 13 Dec 2026 |
+| [0005](adr/0005-server-architecture.md) | Server: replicated from the first release on OpenRaft, several workspaces per group, interactive optimistic transactions, gRPC, tokens and TLS 1.3, internet-facing, Linux and Windows | Accepted 13 Dec 2026 |
 
 ## Reproducing the benchmark files
 
