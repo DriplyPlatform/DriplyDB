@@ -73,7 +73,7 @@ tested. The Unix code has not been run yet. See T31 in `docs/threat-model.md`.
 
 ### What the tests cover
 
-269 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
+284 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.
