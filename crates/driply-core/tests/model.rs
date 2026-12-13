@@ -3,14 +3,18 @@
 //! The model is a few `BTreeMap`s and `Vec`s: too simple to share a bug with the
 //! database. Every operation's result, and after every few operations the complete
 //! contents, must match it, on every backend, with and without encryption, including
-//! across reopening the file and after transactions that fail half way.
+//! across reopening the file and after transactions that fail half way. Besides records
+//! and streams it covers agent checkpoints and tasks: leases and their expiry, fencing
+//! tokens, finishing with stale tokens, uncertain outcomes and reconciling them.
 //!
 //! Sequences come from a fixed list of seeds, so a failure names the seed and the step
 //! and can be replayed exactly. This is random testing with a deterministic generator,
 //! not coverage-guided fuzzing. It uses `NoSync` commits for speed: durability is
 //! tested elsewhere (process-kill tests), not here.
 
-use driply_core::{BackendKind, Db, Durability, Encryption, Error, Options, Read, StreamRead, Value};
+use driply_core::{
+    BackendKind, Db, Durability, Encryption, Error, Options, Read, StateRead, StreamRead, Task, TaskStatus, Value,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,6 +24,9 @@ const COLLECTIONS: [&str; 2] = ["alpha", "beta"];
 const IDS: [&str; 10] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
 const STREAMS: [&str; 2] = ["log", "audit"];
 const EVENT_IDS: [&str; 8] = ["e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8"];
+const AGENTS: [&str; 3] = ["ag1", "ag2", "ag3"];
+const TASKS: [&str; 8] = ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"];
+const WORKERS: [&str; 2] = ["w1", "w2"];
 
 struct Rng(u64);
 impl Rng {
@@ -42,6 +49,113 @@ impl Rng {
 struct Model {
     records: BTreeMap<(String, String), (u64, Value)>,
     streams: HashMap<String, Vec<(String, Value)>>, // seq = index + 1
+    checkpoints: BTreeMap<String, (u64, Value)>,
+    tasks: BTreeMap<String, Task>,
+    /// Fencing tokens issued so far in the workspace. Never reused, never rolled back
+    /// unless the transaction that took one is discarded.
+    fencing: u64,
+}
+
+type Outcome<T> = Result<T, &'static str>; // the error is the error code
+
+impl Model {
+    fn checkpoint(&mut self, agent: &str, expected: u64, payload: &Value) -> Outcome<u64> {
+        let current = self.checkpoints.get(agent).map_or(0, |c| c.0);
+        if current != expected {
+            return Err("conflict");
+        }
+        self.checkpoints.insert(agent.to_string(), (current + 1, payload.clone()));
+        Ok(current + 1)
+    }
+
+    fn task_create(&mut self, id: &str, payload: &Value) -> Outcome<Task> {
+        if self.tasks.contains_key(id) {
+            return Err("conflict");
+        }
+        let t = Task {
+            id: id.to_string(),
+            version: 1,
+            status: TaskStatus::Pending,
+            fencing_token: 0,
+            owner: None,
+            lease_expires_ms: 0,
+            payload: payload.clone(),
+            intent: Value::Null,
+            outcome: Value::Null,
+        };
+        self.tasks.insert(id.to_string(), t.clone());
+        Ok(t)
+    }
+
+    fn task_lease(&mut self, id: &str, worker: &str, ttl: u64, now: u64, intent: &Value) -> Outcome<Task> {
+        let t = self.tasks.get_mut(id).ok_or("invalid_input")?;
+        let allowed = match t.status {
+            TaskStatus::Pending => true,
+            TaskStatus::Leased => now >= t.lease_expires_ms,
+            _ => false,
+        };
+        if !allowed {
+            return Err("conflict");
+        }
+        self.fencing += 1;
+        t.status = TaskStatus::Leased;
+        t.fencing_token = self.fencing;
+        t.owner = Some(worker.to_string());
+        t.lease_expires_ms = now.saturating_add(ttl);
+        t.intent = intent.clone();
+        t.version += 1;
+        Ok(t.clone())
+    }
+
+    fn task_finish(&mut self, id: &str, token: u64, status: TaskStatus, outcome: &Value) -> Outcome<Task> {
+        if !matches!(status, TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Uncertain) {
+            return Err("invalid_input");
+        }
+        let t = self.tasks.get_mut(id).ok_or("invalid_input")?;
+        if t.status != TaskStatus::Leased || t.fencing_token != token {
+            return Err("conflict");
+        }
+        t.status = status;
+        t.outcome = outcome.clone();
+        t.version += 1;
+        Ok(t.clone())
+    }
+
+    fn task_reconcile(&mut self, id: &str, status: TaskStatus, outcome: &Value) -> Outcome<Task> {
+        if !matches!(status, TaskStatus::Pending | TaskStatus::Completed | TaskStatus::Failed) {
+            return Err("invalid_input");
+        }
+        let t = self.tasks.get_mut(id).ok_or("invalid_input")?;
+        if t.status != TaskStatus::Uncertain {
+            return Err("conflict");
+        }
+        t.status = status;
+        t.outcome = outcome.clone();
+        if status == TaskStatus::Pending {
+            t.owner = None;
+            t.lease_expires_ms = 0;
+        }
+        t.version += 1;
+        Ok(t.clone())
+    }
+}
+
+/// A task in the given state when there is one (most of the time), otherwise any task.
+/// Uniform picking almost never lines up a finish with a task that is leased, or a
+/// reconcile with one that is uncertain, so those operations would only be refused.
+fn pick_task(rng: &mut Rng, m: &Model, status: TaskStatus) -> &'static str {
+    let matching: Vec<&'static str> =
+        TASKS.iter().copied().filter(|t| m.tasks.get(*t).is_some_and(|x| x.status == status)).collect();
+    if !matching.is_empty() && rng.below(10) < 8 {
+        matching[rng.below(matching.len())]
+    } else {
+        rng.pick(&TASKS)
+    }
+}
+
+/// The database's answer, reduced to the same shape as the model's.
+fn outcome<T>(r: Result<T, Error>) -> Outcome<T> {
+    r.map_err(|e| e.code())
 }
 
 impl Model {
@@ -128,6 +242,13 @@ fn check_all(db: &Db, m: &Model, ctx: &str) {
         let got: Vec<_> = r.scan(c, None, 10_000).unwrap().into_iter().map(|x| (x.id, x.version, x.value)).collect();
         assert_eq!(got, m.scan(c, None, 10_000), "{ctx}: full scan of {c}");
     }
+    for a in AGENTS {
+        let got = r.checkpoint_get(a).unwrap().map(|c| (c.version, c.payload));
+        assert_eq!(got, m.checkpoints.get(a).cloned(), "{ctx}: checkpoint of {a}");
+    }
+    for t in TASKS {
+        assert_eq!(r.task(t).unwrap(), m.tasks.get(t).cloned(), "{ctx}: task {t}");
+    }
     for s in STREAMS {
         assert_eq!(r.stream_head(s).unwrap(), m.head(s), "{ctx}: head of {s}");
         let got: Vec<_> = r.events(s, 0, 10_000).unwrap().into_iter().map(|e| (e.seq, e.event_id, e.payload)).collect();
@@ -147,12 +268,17 @@ fn run(kind: BackendKind, encrypted: bool, seed: u64, steps: usize) {
     let mut db = Db::open(&t.0, options.clone()).unwrap();
     let mut m = Model::default();
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let mut tally = [0usize; 10];
+    let mut tally = [0usize; 16];
+    // Successful lease, finish, reconcile and reassignment of an expired lease: a run where
+    // these never succeed would only be testing the refusals.
+    let mut succeeded = [0usize; 4];
+    let mut now: u64 = 1_000; // a virtual clock, so lease expiry is deterministic
 
     for step in 0..steps {
         let ctx = format!("{} encrypted={encrypted} seed={seed} step={step}", kind.as_str());
         let (c, id) = (rng.pick(&COLLECTIONS), rng.pick(&IDS));
-        let op = rng.below(100);
+        now += rng.below(300) as u64;
+        let op = rng.below(160);
         match op {
             0..=24 => {
                 tally[0] += 1;
@@ -244,6 +370,90 @@ fn run(kind: BackendKind, encrypted: bool, seed: u64, steps: usize) {
                 db = Db::open(&t.0, Options { create: false, ..options.clone() }).unwrap();
                 check_all(&db, &m, &format!("{ctx} after reopen"));
             }
+            100..=111 => {
+                tally[10] += 1;
+                let a = rng.pick(&AGENTS);
+                let right = m.checkpoints.get(a).map_or(0, |c| c.0);
+                let expected = if rng.below(3) > 0 { right } else { right + 1 + rng.below(2) as u64 };
+                let v = value(&mut rng);
+                let want = m.checkpoint(a, expected, &v);
+                assert_eq!(outcome(db.checkpoint(a, expected, &v)), want, "{ctx}: checkpoint {a} expecting {expected}");
+            }
+            112..=119 => {
+                tally[11] += 1;
+                let t = rng.pick(&TASKS);
+                let v = value(&mut rng);
+                let want = m.task_create(t, &v);
+                assert_eq!(outcome(db.update(|x| x.task_create(t, &v))), want, "{ctx}: task_create {t}");
+            }
+            120..=133 => {
+                tally[12] += 1;
+                let (t, w) = (rng.pick(&TASKS), rng.pick(&WORKERS));
+                let ttl = 50 + rng.below(400) as u64;
+                let intent = value(&mut rng);
+                let was_leased = m.tasks.get(t).is_some_and(|x| x.status == TaskStatus::Leased);
+                let want = m.task_lease(t, w, ttl, now, &intent);
+                if want.is_ok() {
+                    succeeded[0] += 1;
+                    succeeded[3] += usize::from(was_leased);
+                }
+                let got = outcome(db.update(|x| x.task_lease(t, w, ttl, now, &intent)));
+                assert_eq!(got, want, "{ctx}: task_lease {t} to {w} at {now} for {ttl}");
+            }
+            134..=145 => {
+                tally[13] += 1;
+                let t = pick_task(&mut rng, &m, TaskStatus::Leased);
+                let current = m.tasks.get(t).map_or(0, |x| x.fencing_token);
+                // Mostly the right token; sometimes a stale or invented one.
+                let token = match rng.below(5) {
+                    0 => current.saturating_sub(1),
+                    1 => current + 1 + rng.below(3) as u64,
+                    _ => current,
+                };
+                // Uncertain is weighted up: it is the only way to reach reconcile, and a
+                // finished task is final.
+                let status = [
+                    TaskStatus::Uncertain,
+                    TaskStatus::Uncertain,
+                    TaskStatus::Completed,
+                    TaskStatus::Failed,
+                    TaskStatus::Pending,
+                ][rng.below(5)];
+                let outcome_value = value(&mut rng);
+                let want = m.task_finish(t, token, status, &outcome_value);
+                succeeded[1] += usize::from(want.is_ok());
+                let got = outcome(db.update(|x| x.task_finish(t, token, status, &outcome_value)));
+                assert_eq!(got, want, "{ctx}: task_finish {t} token {token} as {status:?}");
+            }
+            146..=151 => {
+                tally[14] += 1;
+                let t = pick_task(&mut rng, &m, TaskStatus::Uncertain);
+                let status =
+                    [TaskStatus::Pending, TaskStatus::Completed, TaskStatus::Failed, TaskStatus::Leased][rng.below(4)];
+                let outcome_value = value(&mut rng);
+                let want = m.task_reconcile(t, status, &outcome_value);
+                succeeded[2] += usize::from(want.is_ok());
+                let got = outcome(db.update(|x| x.task_reconcile(t, status, &outcome_value)));
+                assert_eq!(got, want, "{ctx}: task_reconcile {t} to {status:?}");
+            }
+            152..=155 => {
+                tally[15] += 1;
+                // A lease that is taken and then rolled back must not use up a fencing
+                // token or change the task: the next real lease is checked against the
+                // model's counter, which did not move.
+                let (t, w) = (rng.pick(&TASKS), rng.pick(&WORKERS));
+                let intent = value(&mut rng);
+                let failed = db.update(|x| {
+                    x.task_lease(t, w, 100, now, &intent)?;
+                    Err::<(), _>(Error::invalid("deliberate failure"))
+                });
+                assert!(failed.is_err(), "{ctx}: the transaction was meant to fail");
+                assert_eq!(
+                    db.read().unwrap().task(t).unwrap(),
+                    m.tasks.get(t).cloned(),
+                    "{ctx}: rolled-back lease leaked"
+                );
+            }
             _ => {
                 tally[9] += 1;
                 check_all(&db, &m, &ctx);
@@ -253,6 +463,7 @@ fn run(kind: BackendKind, encrypted: bool, seed: u64, steps: usize) {
     check_all(&db, &m, &format!("{} encrypted={encrypted} seed={seed} final", kind.as_str()));
     // A run that never exercised an operation proves nothing about it.
     assert!(tally.iter().all(|&n| n > 0), "some operation never ran: {tally:?}");
+    assert!(succeeded.iter().all(|&n| n > 0), "lease/finish/reconcile/reassign never succeeded: {succeeded:?}");
 }
 
 const SEEDS: [u64; 6] = [1, 2, 3, 0xC0FFEE, 0xDEAD_BEEF, 20_261_213];
