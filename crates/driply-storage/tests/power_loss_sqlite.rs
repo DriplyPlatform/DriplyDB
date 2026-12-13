@@ -617,37 +617,24 @@ fn durable_commits_survive_power_loss_at_every_point() {
     report("sqlite, durable", &o, 50);
 }
 
-/// FINDING (docs/threat-model.md T29). With `Durability::NoSync` (SQLite `synchronous=OFF`),
-/// commits are lost on power loss, which is expected, and while commits are being made the
-/// file is never torn: every surviving file set up to the end of the last commit is a whole
-/// number of commits. But when the WAL is checkpointed into the main file (here, when the
-/// database is closed), SQLite writes the main file without syncing it and then deletes the
-/// WAL, so a power loss in that window can leave a MALFORMED database, not just an old one.
-/// redb's no-sync mode does not do this (see power_loss.rs). This test pins both halves.
+/// `Durability::NoSync` is SQLite `synchronous=NORMAL`: recent commits may be lost on power
+/// loss, but every surviving file set, including those from a power loss in the middle of
+/// the checkpoint that closing the database performs, is a whole number of commits.
+/// (With `synchronous=OFF` this test found 32 malformed databases in 705 file sets, because
+/// the checkpoint then writes the main file without syncing it: docs/threat-model.md T29.)
 #[test]
-fn unsynced_commits_are_never_torn_but_a_checkpoint_can_corrupt() {
-    let events = record_workload(Durability::NoSync);
-    let last_ack = events.iter().rposition(|e| matches!(e, Event::CommitAcknowledged)).unwrap();
-    let checkpoint_starts =
-        last_ack + 1 + events[last_ack + 1..].iter().position(|e| matches!(e, Event::Write(Kind::Db, ..))).unwrap();
+fn unsynced_commits_may_be_lost_but_never_corrupt() {
     let o = explore(Durability::NoSync, false, 3, 1);
-    let points: Vec<usize> =
-        o.violations.iter().filter_map(|v| v.split("after event ").nth(1)?.split(' ').next()?.parse().ok()).collect();
-    eprintln!(
-        "sqlite, no sync: {} failure points, {} file sets, {} inside a commit; {} violations, all at or after event {checkpoint_starts} (checkpoint)",
-        o.points,
-        o.images,
-        o.mid_commit,
-        points.len()
-    );
-    assert_eq!(points.len(), o.violations.len(), "every violation must name its failure point");
-    let early: Vec<_> = o.violations.iter().zip(&points).filter(|(_, p)| **p <= checkpoint_starts).collect();
-    assert!(early.is_empty(), "torn or lost data BEFORE the checkpoint: {:#?}", &early[..early.len().min(3)]);
-    assert!(o.mid_commit >= 5, "too few failure points inside a commit to mean anything");
-    assert!(
-        !points.is_empty(),
-        "no corruption found during the checkpoint: SQLite's behaviour may have changed, update T29"
-    );
+    report("sqlite, no sync", &o, 5);
+}
+
+/// The old setting, kept as a control: with `synchronous=OFF` the same exploration must
+/// find the corruption, which shows the test above is able to see it.
+#[test]
+fn synchronous_off_is_still_seen_to_corrupt() {
+    let o = explore(Durability::NoSync, true, 3, 1); // every sync ignored = what OFF does
+    eprintln!("synchronous=OFF control: {} violations in {} file sets", o.violations.len(), o.images);
+    assert!(!o.violations.is_empty(), "the corruption with synchronous=OFF went unnoticed: this test cannot see it");
 }
 
 /// The check must be able to fail: on a disk whose sync does nothing, acknowledged

@@ -1,5 +1,7 @@
 //! SQLite adapter (research): one `WITHOUT ROWID` table in WAL mode.
 //!
+//! * `Durability::NoSync` uses `synchronous=NORMAL`: commits may be lost on power loss, the file is not
+//!   corrupted (see the comment at the setting).
 //! * Durable commits use `synchronous=FULL`, so the WAL is fsynced on every
 //!   commit, matching redb's and LMDB's default durability.
 //! * One writer connection behind a mutex; `BEGIN IMMEDIATE` takes the write lock.
@@ -58,7 +60,11 @@ impl SqliteBackend {
         .map_err(map_err)?;
         let sync = match opts.durability {
             Durability::Durable => "FULL",
-            Durability::NoSync => "OFF",
+            // NORMAL, not OFF: in WAL mode it skips the sync on every commit (recent commits may be
+            // lost on power loss) but still syncs when the WAL is checkpointed into the main file.
+            // OFF skips that too, and a power loss during a checkpoint corrupted the file
+            // (docs/threat-model.md T29, tests/power_loss_sqlite.rs).
+            Durability::NoSync => "NORMAL",
         };
         let cache_kib = (opts.cache_bytes / 1024).max(64);
         conn.execute_batch(&format!(
