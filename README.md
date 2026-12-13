@@ -55,7 +55,7 @@ What you must know (full list in [ADR 0003](docs/adr/0003-encryption-at-rest.md)
 
 ### What the tests cover
 
-195 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
+199 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.
