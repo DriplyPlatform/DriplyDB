@@ -20,6 +20,9 @@ mod redb_backend;
 mod sqlite_backend;
 
 pub use crypto::{Encryption, KdfParams, KeySource, Secret};
+/// Layer encryption over an engine that was opened some other way (power-loss tests).
+#[doc(hidden)]
+pub use encrypted_backend::open as wrap_with_encryption;
 #[cfg(feature = "lmdb")]
 pub use lmdb_backend::LmdbBackend;
 pub use redb_backend::RedbBackend;

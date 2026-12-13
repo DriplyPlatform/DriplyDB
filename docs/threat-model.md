@@ -50,7 +50,7 @@ mitigated** are real gaps, not omissions.
 | T2 | A file with an unknown format or future schema version is misread | Mitigated | Catalog and envelope reject unknown versions and flags as `corruption` or `invalid_input` (`envelope_rejects_unknown_schema_and_short_input`, acceptance tests). |
 | T3 | A garbage or truncated file is opened as a database | Mitigated | A non-empty non-database file returns `corruption` and is left unchanged (`garbage` acceptance test per backend). A flipped header byte in a real fixture is rejected (`a_fixture_with_a_flipped_header_byte_is_rejected_not_misread`). |
 | T4 | Silent change of the on-disk format | Mitigated | Hand-written byte-exact format tests (`golden_format`) and committed database files per backend that every build must still open (`golden.rs`). CI refuses a pull request that modifies an existing fixture. |
-| T5 | Data loss on a crash after an acknowledged commit | Partly tested | Process kill: acknowledged commits survive on all three backends (CLI kill tests, 4 rounds each). **Not tested:** power loss, torn writes, a disk that lies about fsync. Needs hardware. |
+| T5 | Data loss on a crash after an acknowledged commit | Partly tested | Process kill: acknowledged commits survive on all three backends (CLI kill tests, 4 rounds each). **redb only, simulated power loss** (`driply-storage/tests/power_loss.rs`): power is cut before every file operation of a fixed workload, and the surviving file is the last synced state plus any subset of later writes, whole, dropped or torn at 512-byte sectors. After every such file, redb reopens to exactly some whole number of commits, never fewer than were acknowledged (durable mode) and never a mixture. Same with encryption on. The test is shown to fail on a disk whose sync does nothing. **Not tested:** SQLite and LMDB (their files cannot be intercepted this way), a real disk, a disk that lies about fsync in a way the model does not describe, a second power loss during recovery. |
 | T6 | A failed or half-finished transaction changes visible state | Mitigated | Fault injection at commit, mid-transaction and after durability on all three backends (`fault_injection.rs`): no partial writes, no leaked sequence numbers, quota or writer slots. The tests were checked against a deliberately broken wrapper. |
 | T7 | A caller cannot tell whether a commit landed (lost acknowledgement) | Mitigated by design | Appends are idempotent by event id, and compare-and-set returns `conflict` on retry (`lost_acknowledgement_is_safe_to_retry_with_idempotent_operations`). Plain `put` is not idempotent in version numbers; callers needing exactly-once use `put_if`. |
 | T8 | Unbounded writers exhaust memory or threads | Mitigated | Bounded admission: excess writers fail fast with `quota_exhausted` (default 64). Slots are released after failures. |
@@ -73,6 +73,7 @@ mitigated** are real gaps, not omissions.
 | T25 | Offline guessing of a passphrase | Partly mitigated | Argon2id, 64 MiB and 3 iterations by default, with a per-file random salt; parameters are recorded in the file and a header demanding absurd costs is refused. Strength depends on the passphrase. A raw key from the application has no such protection. |
 | T26 | Keys and plaintext left in memory, swap or crash dumps | Partly mitigated | Keys are zeroized on drop and never printed. Plaintext values, allocator copies and OS caches are not controlled. |
 | T27 | Cryptographic design or implementation error | **Not assessed** | No independent review. The cipher is checked against a published test vector. The composition (key wrapping, per-value sealing, key binding) is the author's own design. |
+| T28 | A damaged database file (bit rot, bad sector, bad copy) crashes the process | **Open finding** | Found by `damaged_redb_files_are_refused_not_panicked` (run by hand, `--ignored`). Random flips, truncation and zeroed ranges on a valid redb file: most are refused with an error, but some make redb 5.0.1 panic, and one case in header-region flips made it panic and then abort the whole process (Windows `STATUS_STACK_BUFFER_OVERRUN`), which `catch_unwind` cannot stop. Power loss as modelled in T5 never triggered it. A damaged file is therefore a denial of service for an embedding application, and reads from a file that was damaged after opening are not checked either. Options, none chosen: verify the file before use (redb `check_integrity`, or a checksum of our own), open in a child process, or report upstream with a reduced case. |
 
 ## What would change this picture
 
@@ -81,7 +82,7 @@ mitigated** are real gaps, not omissions.
   one, and needs this document rewritten around it.
 - Coverage-guided fuzzing of `Value::decode`, the envelope, the parser and
   whole-file open: closes the gap in T1 and T11.
-- A power-loss test rig: closes the gap in T5.
+- A power-loss test for SQLite and LMDB, and on real hardware: closes the rest of T5.
 - `cargo audit` and `cargo deny` in CI: starts on T18.
 
 ## Open questions for the owner

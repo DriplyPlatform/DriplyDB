@@ -43,6 +43,13 @@ impl RedbBackend {
         builder.set_cache_size(opts.cache_bytes);
         // `create` opens an existing database, or initializes a missing or empty file.
         let db = if opts.create { builder.create(&path) } else { builder.open(&path) }.map_err(map_err)?;
+        Self::from_database(db, path, opts)
+    }
+
+    /// Wrap an already opened redb database. This exists for the power-loss tests, which
+    /// open redb on a simulated disk (`tests/power_loss.rs`); applications use `open`.
+    #[doc(hidden)]
+    pub fn from_database(db: redb::Database, path: PathBuf, opts: BackendOptions) -> Result<Self> {
         // Readers need the table to exist; creating it is idempotent.
         let txn = db.begin_write().map_err(map_err)?;
         txn.open_table(KV).map_err(map_err)?;
