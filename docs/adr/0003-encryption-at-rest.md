@@ -159,7 +159,7 @@ Reading it:
 
 1. **An independent review of this design and the code in `driply-storage/src/crypto.rs`.** It was written and tested
    by the same party. It uses well-reviewed primitives, but composition errors are the usual way these systems fail.
-2. **A decision on the visible metadata** (above) by the owner, against the intended customers' requirements.
+2. ~~**A decision on the visible metadata**~~ **Decided 13 December 2026 by the owner: acceptable for v1.** Names, IDs, value sizes and counts stay visible; this is documented in T21 and must be stated to customers.
 3. **A decision on key custody.** Today the application supplies the key. There is no OS keystore integration, no
    recovery path for a lost key (a lost key is lost data), and no multi-user key slots.
 4. **Backups and exports.** `backup` keeps encryption by default; `--to-plaintext` produces an unencrypted copy on

@@ -89,8 +89,7 @@ mitigated** are real gaps, not omissions.
 
 ## Open questions for the owner
 
-1. ~~Must v1 encrypt at rest?~~ **Decided 12 December 2026: yes.** Still open: is the visible metadata (T21) acceptable
-   for the intended customers, and who reviews the design (T27)?
-2. Should Driply set restrictive file permissions on files it creates (owner only)?
-   It would help T15 on Unix and is a small change; it needs a decision on
-   whether it may surprise applications that share the file on purpose.
+1. ~~Must v1 encrypt at rest?~~ **Decided 12 December 2026: yes.** ~~Is the visible metadata (T21) acceptable?~~
+   **Decided 13 December 2026: acceptable for v1**, documented as a known limit. Still open: who reviews the design (T27)?
+2. ~~Should Driply set restrictive file permissions on files it creates (owner only)?~~
+   **Decided 13 December 2026: yes**, for databases, backups and key files (being built).
