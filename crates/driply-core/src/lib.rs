@@ -20,7 +20,7 @@ pub use state::{Checkpoint, StateRead, Task, TaskStatus};
 use driply_storage::{detect, open_backend, Backend, BackendOptions, Detected, KvRead, KvWrite};
 use driply_types::{decode_envelope, encode_envelope, prefix_end, tag, validate_id, validate_name, KeyBuf};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 /// On-disk logical format written by this build. Other versions are rejected.
@@ -346,9 +346,51 @@ impl Db {
         if dest.exists() {
             return Err(Error::invalid(format!("backup target already exists: {}", dest.display())));
         }
+        // Build the copy under a temporary name and move it into place only once it is
+        // complete and closed. Writing straight to `dest` would leave a database that
+        // opens fine but holds only part of the data after an error or a crash.
+        let mut tmp_name = dest.as_os_str().to_owned();
+        tmp_name.push(".partial");
+        let tmp = PathBuf::from(tmp_name);
+        let kind = self.backend.kind();
+        let discard = |p: &Path| {
+            let _ = std::fs::remove_file(p);
+            for side in kind.sidecar_files(p) {
+                let _ = std::fs::remove_file(side);
+            }
+        };
+        discard(&tmp); // left by an earlier interrupted attempt
+        let copied = match self.copy_into(&tmp, encryption) {
+            Ok(n) => n,
+            Err(e) => {
+                discard(&tmp);
+                return Err(e);
+            }
+        };
+        let finish = || -> Result<()> {
+            // The backend is closed by now. Make the bytes durable before the name appears.
+            std::fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
+            for side in kind.sidecar_files(&tmp) {
+                let _ = std::fs::remove_file(side); // lock files only; data lives in the main file
+            }
+            if dest.exists() {
+                return Err(Error::invalid(format!("backup target already exists: {}", dest.display())));
+            }
+            std::fs::rename(&tmp, dest)?;
+            Ok(())
+        };
+        if let Err(e) = finish() {
+            discard(&tmp);
+            return Err(e);
+        }
+        Ok(copied)
+    }
+
+    /// Copy one snapshot into a new database at `target_path`, closing it before returning.
+    fn copy_into(&self, target_path: &Path, encryption: Option<Encryption>) -> Result<u64> {
         let snapshot = self.backend.read()?;
         let target_options = Options { encryption, ..self.options.clone() };
-        let target = open_backend(self.backend.kind(), dest, Self::backend_options(&target_options, true))?;
+        let target = open_backend(self.backend.kind(), target_path, Self::backend_options(&target_options, true))?;
         let mut out = target.write()?;
         let (mut start, end, mut copied) = (vec![0u8], vec![0xFFu8], 0u64);
         loop {
