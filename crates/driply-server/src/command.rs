@@ -1,0 +1,124 @@
+//! The replicated command: what a Raft log entry carries for one workspace.
+//!
+//! One command becomes one `driply_core::WriteTxn` on every replica. Everything that
+//! could differ between replicas is inside the command: the target workspace, the time
+//! (stamped once by the leader) and the values. Values travel in Driply's own encoding
+//! (`Value::encode`), so there is one value format on disk, in the log and on the wire.
+//!
+//! SPIKE NOTE: the log entry is serialized with serde_json here. The real format is a
+//! versioned binary encoding with golden fixtures (docs/server-design.md, section 2).
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Version written into every command. Apply refuses versions it does not know.
+pub const COMMAND_VERSION: u8 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Command {
+    /// Format version of this command.
+    pub version: u8,
+    /// Target workspace. Every command targets exactly one.
+    pub workspace: u64,
+    /// Ownership epoch the router used. Apply refuses a mismatch with `moved`.
+    pub epoch: u64,
+    /// Chosen by the client. A retry with the same ID returns the first result and
+    /// changes nothing.
+    pub command_id: String,
+    /// Leader's clock when it proposed the command. Apply never lets time go backwards.
+    pub now_ms: u64,
+    /// Read set of an interactive transaction: checked against current state before
+    /// any operation runs. Empty for a one-shot batch.
+    pub reads: Vec<ReadCheck>,
+    /// Operations, run in order in one write transaction. All or nothing.
+    pub ops: Vec<Op>,
+}
+
+impl Command {
+    /// A one-shot batch with no read set, at epoch 1.
+    pub fn batch(workspace: u64, command_id: impl Into<String>, now_ms: u64, ops: Vec<Op>) -> Command {
+        Command {
+            version: COMMAND_VERSION,
+            workspace,
+            epoch: 1,
+            command_id: command_id.into(),
+            now_ms,
+            reads: Vec::new(),
+            ops,
+        }
+    }
+}
+
+impl fmt::Display for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // No values and no record IDs: this string reaches logs (threat model T19).
+        write!(f, "Command(ws={}, reads={}, ops={})", self.workspace, self.reads.len(), self.ops.len())
+    }
+}
+
+/// One entry of a transaction's read set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ReadCheck {
+    /// The record was at `version` when the transaction read it (0 = it did not exist).
+    Point { collection: String, id: String, version: u64 },
+    /// A scan of `collection` strictly after `after`, up to `limit` rows, returned
+    /// exactly these `(id, version)` pairs. `digest` is over that list.
+    Range { collection: String, after: Option<String>, limit: u32, digest: u64 },
+}
+
+/// A logical operation. Values are `Value::encode` bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Op {
+    Put { collection: String, id: String, value: Vec<u8> },
+    PutIf { collection: String, id: String, expected_version: u64, value: Vec<u8> },
+    Delete { collection: String, id: String },
+    Append { stream: String, event_id: String, payload: Vec<u8> },
+    Checkpoint { agent: String, expected_version: u64, payload: Vec<u8> },
+    TaskCreate { id: String, payload: Vec<u8> },
+    TaskLease { id: String, worker: String, ttl_ms: u64, intent: Vec<u8> },
+}
+
+/// What apply returns to the client that proposed the command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CommandResult {
+    /// A Raft entry that carries no command (leader change, membership change).
+    NoCommand,
+    /// Every operation ran; one result per operation, in order.
+    Applied { results: Vec<OpResult> },
+    /// Nothing was written. `code` is one of core's stable error codes, or `moved`.
+    Rejected { code: String, message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum OpResult {
+    /// New record or checkpoint version.
+    Version(u64),
+    Deleted(bool),
+    Appended {
+        seq: u64,
+        duplicate: bool,
+    },
+    Task {
+        version: u64,
+        fencing_token: u64,
+        lease_expires_ms: u64,
+    },
+}
+
+/// FNV-1a over a scan's `(id, version)` list. The leader computes it while the
+/// transaction reads; every replica recomputes it at apply.
+pub fn range_digest<'a>(rows: impl Iterator<Item = (&'a str, u64)>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for (id, version) in rows {
+        eat(&(id.len() as u64).to_be_bytes());
+        eat(id.as_bytes());
+        eat(&version.to_be_bytes());
+    }
+    h
+}

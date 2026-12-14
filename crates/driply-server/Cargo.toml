@@ -1,0 +1,20 @@
+[package]
+name = "driply-server"
+description = "S0 spike: an OpenRaft group whose state machine is a set of driply-core workspace databases. Not a server yet."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+# OpenRaft 0.10 needs Rust 1.88 (edition 2024 inside the dependency; this crate stays on 2021).
+rust-version = "1.88"
+
+[dependencies]
+driply-core.workspace = true
+redb.workspace = true
+serde_json.workspace = true
+serde = { version = "1", features = ["derive"] }
+# Pinned exactly: 0.10 changed the storage and network traits, and the project asks
+# applications to read the upgrade guide before every bump (docs/server-design.md, section 12).
+# Default features are off to leave out the `clap` dependency.
+openraft = { version = "=0.10.2", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
+tokio = { version = "1.39", features = ["rt-multi-thread", "macros", "sync", "time"] }
+futures-util = "0.3"
