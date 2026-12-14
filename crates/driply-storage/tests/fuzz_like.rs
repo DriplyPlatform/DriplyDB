@@ -148,7 +148,7 @@ fn fuzz<I: Debug>(
             break;
         }
         let i = progress.load(Ordering::SeqCst);
-        let ran_for = t0.elapsed().as_millis() as u64 - started.load(Ordering::SeqCst);
+        let ran_for = (t0.elapsed().as_millis() as u64).saturating_sub(started.load(Ordering::SeqCst));
         if finished.load(Ordering::SeqCst) <= i && ran_for > PER_INPUT_LIMIT.as_millis() as u64 {
             let mut shown = format!("{:?}", make(&mut Rng::new(seed.wrapping_add(i as u64)), i));
             shown.truncate(300);
