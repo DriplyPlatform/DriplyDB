@@ -219,7 +219,7 @@ fn temp(kind: BackendKind, tag: &str) -> Temp {
 
 fn run(kind: BackendKind, seed: u64, steps: usize) {
     let t = temp(kind, &format!("s{seed}"));
-    let options = Options { backend: kind, durability: Durability::NoSync, ..Options::default() };
+    let options = Options { backend: kind, durability: fast(kind), ..Options::default() };
     let mut db = Db::open(&t.0, options.clone()).unwrap();
     let mut model = Model::default();
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
@@ -334,8 +334,7 @@ fn memory_matches_the_model_on_every_backend() {
 fn invalid_memories_are_refused_and_change_nothing() {
     for kind in BackendKind::available() {
         let t = temp(kind, "invalid");
-        let db =
-            Db::open(&t.0, Options { backend: kind, durability: Durability::NoSync, ..Options::default() }).unwrap();
+        let db = Db::open(&t.0, Options { backend: kind, durability: fast(kind), ..Options::default() }).unwrap();
         let good = MemoryRecord::new("ok", "agent1", "s1", Kind::Semantic, "fine", 1);
         db.update(|tx| remember(tx, &good)).unwrap();
         for bad_confidence in [1.0000001, -0.0000001, f64::NAN, f64::INFINITY, -1.0] {
@@ -365,8 +364,7 @@ fn recall_reports_when_it_could_not_read_everything() {
     let kind = BackendKind::available()[0];
     for (count, truncated) in [(MAX_CANDIDATES, false), (MAX_CANDIDATES + 1, true)] {
         let t = temp(kind, &format!("trunc{count}"));
-        let db =
-            Db::open(&t.0, Options { backend: kind, durability: Durability::NoSync, ..Options::default() }).unwrap();
+        let db = Db::open(&t.0, Options { backend: kind, durability: fast(kind), ..Options::default() }).unwrap();
         db.update(|tx| {
             for i in 0..count {
                 remember(tx, &MemoryRecord::new(&format!("m{i:06}"), "agent1", "s1", Kind::Working, "word", i as u64))?;
@@ -394,7 +392,7 @@ fn recall_reports_when_it_could_not_read_everything() {
 fn average_length_floor_is_pinned() {
     let kind = BackendKind::available()[0];
     let t = temp(kind, "floor");
-    let db = Db::open(&t.0, Options { backend: kind, durability: Durability::NoSync, ..Options::default() }).unwrap();
+    let db = Db::open(&t.0, Options { backend: kind, durability: fast(kind), ..Options::default() }).unwrap();
     db.update(|tx| {
         remember(tx, &MemoryRecord::new("a", "agent1", "s1", Kind::Working, "acme", 1))?;
         remember(tx, &MemoryRecord::new("b", "agent1", "s1", Kind::Working, "", 1))?;
@@ -409,4 +407,13 @@ fn average_length_floor_is_pinned() {
     let textbook = idf * 2.2 / (1.0 + 1.2 * (0.25 + 0.75 * 1.0 / (1.0 / 3.0)));
     assert_eq!(score, with_floor, "the floored formula");
     assert_ne!(score, textbook, "this corpus must tell the two formulas apart");
+}
+
+/// Fast commits for tests. LMDB refuses `NoSync` (threat model T32), so it runs durable.
+fn fast(kind: BackendKind) -> Durability {
+    if kind.as_str() == "lmdb" {
+        Durability::Durable
+    } else {
+        Durability::NoSync
+    }
 }

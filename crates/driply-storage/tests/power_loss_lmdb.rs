@@ -30,7 +30,7 @@
 //! is atomic, which is the same assumption the redb and SQLite models make). Not covered
 //! by either: the write order on Linux and macOS (`pwrite` and `fdatasync` are not
 //! intercepted); a disk that lies about sync, except as a control. `Durability::NoSync` is
-//! explored on Windows by hand and is a finding (docs/threat-model.md T32).
+//! refused by the backend since the finding in docs/threat-model.md T32.
 
 #![cfg(feature = "lmdb")]
 
@@ -504,22 +504,21 @@ mod observed {
         summary("lmdb, write-through ignored", &o);
         assert!(!o.violations.is_empty(), "a disk that ignores write-through went unnoticed");
     }
+}
 
-    /// FINDING (docs/threat-model.md T32): with `Durability::NoSync` LMDB writes data and
-    /// meta pages through the ordinary handle and nothing is ever flushed, so after a power
-    /// loss the meta page can survive without its data. Files with wrong contents and
-    /// files LMDB rejects result, and one such file made LMDB fail an internal assertion
-    /// (`mdb_page_dirty`, `rc == 0`) on the next write, which aborts the whole process. The
-    /// check here is read-only for that reason. Run by hand:
-    /// `cargo test -p driply-storage --features lmdb --test power_loss_lmdb -- --ignored --nocapture lmdb_nosync`
-    #[test]
-    #[ignore = "FINDING T32: LMDB NoSync can leave a corrupt file after power loss; run by hand"]
-    fn lmdb_nosync_after_power_loss() {
-        let o = explore(Durability::NoSync, Lies::default(), 3, false);
-        summary("lmdb no sync, observed order (read-only check)", &o);
-        for v in o.violations.iter().take(8) {
-            eprintln!("  {v}");
-        }
-        assert!(o.violations.is_empty(), "{} file sets are not a whole number of commits", o.violations.len());
+/// FINDING (docs/threat-model.md T32): with `MDB_NOSYNC` LMDB writes data and meta pages
+/// through the ordinary handle and nothing is ever flushed, so after a power loss the
+/// meta page can survive without its data: 57 of 275 file sets were wrong or rejected,
+/// and one made LMDB abort the process on the next write. Owner decision, 14 Dec 2026:
+/// the mode is refused. (The exploration that found this is in git history: 4588bc9.)
+#[test]
+fn lmdb_refuses_no_sync() {
+    let dir = Dir::new("nosync-refused");
+    let opts = BackendOptions { durability: Durability::NoSync, ..options() };
+    match LmdbBackend::open(dir.db(), opts) {
+        Err(driply_types::Error::InvalidInput(m)) => assert!(m.contains("no-sync"), "{m}"),
+        Err(e) => panic!("wrong error: {e:?}"),
+        Ok(_) => panic!("LMDB opened in no-sync mode"),
     }
+    assert!(!dir.db().exists(), "a refused open created a file");
 }

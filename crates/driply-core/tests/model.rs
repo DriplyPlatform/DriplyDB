@@ -260,7 +260,7 @@ fn run(kind: BackendKind, encrypted: bool, seed: u64, steps: usize) {
     let t = Temp::new(kind, &format!("s{seed}{}", if encrypted { "e" } else { "p" }));
     let options = Options {
         backend: kind,
-        durability: Durability::NoSync,
+        durability: fast(kind),
         max_size_bytes: 256 * 1024 * 1024,
         encryption: encrypted.then(|| Encryption::raw_key([5; 32])),
         ..Options::default()
@@ -573,7 +573,7 @@ fn run_quota(kind: BackendKind, encrypted: bool, seed: u64, steps: usize) {
     let (tq, ts) = (Temp::new(kind, &format!("{tag}a")), Temp::new(kind, &format!("{tag}b")));
     let base = Options {
         backend: kind,
-        durability: Durability::NoSync,
+        durability: fast(kind),
         max_size_bytes: 256 * 1024 * 1024,
         encryption: encrypted.then(|| Encryption::raw_key([6; 32])),
         ..Options::default()
@@ -736,7 +736,7 @@ fn run_backup_history(kind: BackendKind, encrypted: bool, seed: u64, steps: usiz
     let src = Temp::new(kind, &format!("{tag}s"));
     let options = Options {
         backend: kind,
-        durability: Durability::NoSync,
+        durability: fast(kind),
         max_size_bytes: 256 * 1024 * 1024,
         encryption: encrypted.then(|| Encryption::raw_key([8; 32])),
         ..Options::default()
@@ -882,7 +882,7 @@ fn backups_taken_while_writing(kind: BackendKind, encrypted: bool) {
     let src = Temp::new(kind, if encrypted { "wre" } else { "wrp" });
     let options = Options {
         backend: kind,
-        durability: Durability::NoSync,
+        durability: fast(kind),
         max_size_bytes: 256 * 1024 * 1024,
         encryption: encrypted.then(|| Encryption::raw_key([10; 32])),
         ..Options::default()
@@ -957,7 +957,7 @@ fn backups_are_whole_across_page_boundaries() {
             let src = Temp::new(kind, if encrypted { "pgE" } else { "pgP" });
             let options = Options {
                 backend: kind,
-                durability: Durability::NoSync,
+                durability: fast(kind),
                 max_size_bytes: 256 * 1024 * 1024,
                 encryption: encrypted.then(|| Encryption::raw_key([11; 32])),
                 ..Options::default()
@@ -997,5 +997,14 @@ fn backups_are_whole_across_page_boundaries() {
                 );
             }
         }
+    }
+}
+
+/// Fast commits for tests. LMDB refuses `NoSync` (threat model T32), so it runs durable.
+fn fast(kind: BackendKind) -> Durability {
+    if kind.as_str() == "lmdb" {
+        Durability::Durable
+    } else {
+        Durability::NoSync
     }
 }

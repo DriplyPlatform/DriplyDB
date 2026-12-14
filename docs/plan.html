@@ -159,11 +159,12 @@ footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--li
   <h2>Where we are</h2>
   <div class="tiles">
     <div class="tile"><b>7</b><span>crates built, release build clean</span></div>
-    <div class="tile"><b>284</b><span>automated tests, all passing (every backend)</span></div>
+    <div class="tile"><b>285</b><span>automated tests, all passing (every backend)</span></div>
     <div class="tile"><b>5 of 18</b><span>specs with working code (DRIP-001 to 005)</span></div>
     <div class="tile"><b>0 of 6</b><span>phases with every exit gate met</span></div>
   </div>
   <p>The alpha scope from DRIP-010 (local KV, memory, state, events, basic queries, benchmark harness) exists and works end to end on three storage engines: <strong>redb</strong> (default), <strong>SQLite</strong> and <strong>LMDB</strong>. Visual Studio Build Tools are installed, so the C-based engines compile.</p>
+  <p><strong>Update, 14 December 2026.</strong> Since the last version of this page: files Driply creates are owner-only on Unix and Windows; power-loss testing now covers a second power cut during recovery (redb and SQLite), a backup followed by a migration, and LMDB's real write order on Windows, with no violations in durable mode; LMDB now refuses no-sync mode because a power cut could corrupt the file; a truncated LMDB file is refused instead of crashing the process on Linux and macOS. The code is on GitHub (private) and CI passes on Windows, Linux and macOS. The server plan is accepted (<code>docs/server-plan.html</code>, ADR 0005) with your 12 decisions and five follow-up answers, and server milestone S0 (design and OpenRaft fit check) has started. A clickable Management Console prototype is at <code>docs/console-prototype.html</code>.</p>
   <p>No phase is fully closed. The three-backend comparison is done and the decision record is drafted (<code>docs/adr/0001-storage-backend.md</code>); you accepted redb as the default. Everything from search onward is untouched.</p>
   <div class="legend">
     <span class="pill done">built and tested</span>

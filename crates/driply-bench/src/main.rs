@@ -166,6 +166,20 @@ fn cleanup(kind: BackendKind, path: &Path) {
     }
 }
 
+/// Ask the operating system to drop its cached copy of a file, so the next read comes from
+/// the disk. Windows only: opening a file with FILE_FLAG_NO_BUFFERING while no other handle
+/// is open discards its cached pages. Returns false where this is not available.
+#[cfg(windows)]
+fn evict_from_os_cache(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+    std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(path).is_ok()
+}
+#[cfg(not(windows))]
+fn evict_from_os_cache(_path: &Path) -> bool {
+    false
+}
+
 /// One repetition on one backend, in this (fresh) process.
 fn run_once(cfg: &Config, kind: BackendKind, path: &Path, seed: u64, m: &mut Metrics) -> Result<()> {
     let opts = Options {
@@ -211,8 +225,37 @@ fn run_once(cfg: &Config, kind: BackendKind, path: &Path, seed: u64, m: &mut Met
     m.add("disk footprint (bytes/record)", info.disk_bytes as f64 / n as f64);
     m.add("disk footprint / logical bytes", info.disk_bytes as f64 / info.logical_bytes.max(1) as f64);
 
-    // Warm reopen: the file is in the OS page cache.
     drop(db);
+
+    // Cold cache: the file is not in the OS page cache and the database's own cache is empty.
+    // Not measured for LMDB: the trick does not evict a memory-mapped file (first reads
+    // stayed at warm speed when tried), so the number would be misleading.
+    let mut evicted = kind.as_str() != "lmdb" && evict_from_os_cache(path);
+    for side in kind.sidecar_files(path) {
+        if side.exists() {
+            evicted &= evict_from_os_cache(&side);
+        }
+    }
+    if evicted {
+        let mut cold_rng = Rng(seed ^ 0xC01D_C01D_C01D_C01D);
+        let t = Instant::now();
+        let db = Db::open(path, opts.clone())?;
+        m.add("cold open (ms)", t.elapsed().as_secs_f64() * 1e3);
+        let cold_reads = n.min(1_000);
+        let mut samples = Vec::with_capacity(cold_reads as usize);
+        let t = Instant::now();
+        for _ in 0..cold_reads {
+            let s = Instant::now();
+            let found = db.get("bench", &key(cold_rng.below(n)))?;
+            samples.push(s.elapsed().as_secs_f64());
+            assert!(found.is_some(), "benchmark record missing");
+        }
+        m.add("cold point read, uniform, first 1000 (ops/s)", cold_reads as f64 / t.elapsed().as_secs_f64());
+        m.latencies("cold point read, uniform, first 1000", "µs", 1e6, samples);
+        drop(db);
+    }
+
+    // Warm reopen: the file is in the OS page cache.
     let mut opens = Vec::new();
     for _ in 0..5 {
         let t = Instant::now();
@@ -364,7 +407,7 @@ fn worker(cfg: &Config, kind: BackendKind, rep: usize) -> ! {
 
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    let cfg = match parse_args(&raw) {
+    let mut cfg = match parse_args(&raw) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{e}\n\n{USAGE}");
@@ -399,6 +442,10 @@ fn main() {
     }
     if cfg.durability == Durability::NoSync {
         println!("WARNING: --nosync commits are not durable; do not compare them with durable results.");
+        if cfg.backends.iter().any(|k| k.as_str() == "lmdb") {
+            println!("NOTE: LMDB refuses no-sync mode (threat model T32); it is skipped in this run.");
+            cfg.backends.retain(|k| k.as_str() != "lmdb");
+        }
     }
 
     let exe = std::env::current_exe().expect("own executable path");

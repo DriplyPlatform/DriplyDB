@@ -1,8 +1,9 @@
 //! LMDB adapter (research), through heed.
 //!
 //! * The database is a single file (`NO_SUB_DIR`) plus a `-lock` file.
-//! * Commits are synchronous unless `Durability::NoSync` (`MDB_NOSYNC`). On
-//!   Windows a durable commit also calls FlushFileBuffers (see `commit`).
+//! * Commits are always synchronous. `Durability::NoSync` is refused with
+//!   `InvalidInput`: `MDB_NOSYNC` can corrupt the file on power loss (threat
+//!   model T32). On Windows a commit also calls FlushFileBuffers (see `commit`).
 //! * Read transactions are created without thread-local storage, so one thread
 //!   may hold several and they may move between threads.
 //! * LMDB maps the file into memory and needs a maximum size up front
@@ -109,16 +110,21 @@ fn check_existing_file(path: &Path) -> Result<()> {
 impl LmdbBackend {
     pub fn open(path: impl AsRef<Path>, opts: BackendOptions) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
+        // Owner decision, 14 Dec 2026 (threat model T32): without sync LMDB can write a meta page
+        // before the data it points to, and a power loss then leaves a corrupt file.
+        if opts.durability == Durability::NoSync {
+            return Err(Error::InvalidInput(
+                "LMDB does not support no-sync mode: a power loss can corrupt the file. Use durable mode, or redb or SQLite"
+                    .into(),
+            ));
+        }
         if !opts.create && !path.exists() {
             return Err(Error::Io(format!("database not found: {}", path.display())));
         }
         check_existing_file(&path)?;
         crate::owner_only::prepare(BackendKind::Lmdb, &path, &opts)?;
         let map_size = usize::try_from(opts.max_size_bytes).unwrap_or(usize::MAX);
-        let mut flags = EnvFlags::NO_SUB_DIR;
-        if opts.durability == Durability::NoSync {
-            flags |= EnvFlags::NO_SYNC;
-        }
+        let flags = EnvFlags::NO_SUB_DIR;
         let mut options = EnvOpenOptions::new().read_txn_without_tls();
         options.map_size(map_size).max_dbs(1).max_readers(1024);
         // SAFETY: LMDB requires that the file is not opened twice in one process

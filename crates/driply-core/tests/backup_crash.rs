@@ -78,7 +78,7 @@ impl Drop for Files {
 fn options(kind: BackendKind, encrypted: bool) -> Options {
     Options {
         backend: kind,
-        durability: Durability::NoSync,
+        durability: fast(kind),
         max_size_bytes: 256 * 1024 * 1024,
         encryption: encrypted.then(|| Encryption::raw_key([21; 32])),
         ..Options::default()
@@ -420,4 +420,13 @@ fn killing_the_backup_process_after_any_delay_never_leaves_a_false_backup() {
         }
         eprintln!("{} encrypted={encrypted}: kill outcomes {seen:?}", kind.as_str());
     });
+}
+
+/// Fast commits for tests. LMDB refuses `NoSync` (threat model T32), so it runs durable.
+fn fast(kind: BackendKind) -> Durability {
+    if kind.as_str() == "lmdb" {
+        Durability::Durable
+    } else {
+        Durability::NoSync
+    }
 }
