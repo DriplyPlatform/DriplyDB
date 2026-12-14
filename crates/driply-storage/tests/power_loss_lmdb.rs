@@ -39,6 +39,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+// LMDB uses the operating system's page size: 16 KiB on Apple silicon, 4 KiB elsewhere we test.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const PAGE: usize = 16384;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 const PAGE: usize = 4096;
 const SECTOR: usize = 512;
 
@@ -214,7 +218,7 @@ fn open_image_then(dir: &Dir, img: &[u8], write_after: bool) -> Result<State, St
 #[test]
 fn lmdb_recovers_from_any_subset_of_a_commits_pages() {
     let snaps = snapshots();
-    assert!(snaps.iter().all(|s| s.len() % PAGE == 0), "the file is not a whole number of 4 KiB pages");
+    assert!(snaps.iter().all(|s| s.len() % PAGE == 0), "the file is not a whole number of pages");
     let allowed = states(&workload());
     assert_eq!(snaps.len(), allowed.len());
     let dir = Dir::new("replay");
