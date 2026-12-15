@@ -268,19 +268,25 @@ async fn a_lagging_node_is_caught_up_by_installing_a_snapshot() {
         let ws = if i % 2 == 0 { 7 } else { 9 };
         last = c.write(ws, vec![put("k", &format!("n-{i}"), i)]).await.0;
     }
-    let leader = c.leader().await;
-    let raft = c.nodes[&leader].raft.clone();
-    raft.trigger().snapshot().await.unwrap();
-    raft.wait(Some(WAIT))
-        .metrics(|m| m.snapshot.is_some_and(|s| s.index() >= last), "leader builds a snapshot")
-        .await
-        .unwrap();
-    raft.trigger().purge_log(last).await.unwrap();
-    raft.wait(Some(WAIT))
-        .metrics(|m| m.purged.is_some_and(|p| p.index() >= last), "leader purges the log up to the snapshot")
-        .await
-        .unwrap();
-    assert!(c.nodes[&leader].log.len().unwrap() < 5, "the entries the lagging node needs are gone from the log");
+    // Both running nodes build a snapshot and purge their log, not only the current leader. On a busy machine
+    // leadership can move between this point and the restart below; a new leader that still had the whole log
+    // would catch the lagging node up from the log, and this test would then not be testing snapshots.
+    let running = c.running();
+    c.wait_applied(&running, last).await;
+    for id in &running {
+        let raft = c.nodes[id].raft.clone();
+        raft.trigger().snapshot().await.unwrap();
+        raft.wait(Some(WAIT))
+            .metrics(|m| m.snapshot.is_some_and(|s| s.index() >= last), format!("node {id} builds a snapshot"))
+            .await
+            .unwrap();
+        raft.trigger().purge_log(last).await.unwrap();
+        raft.wait(Some(WAIT))
+            .metrics(|m| m.purged.is_some_and(|p| p.index() >= last), format!("node {id} purges its log"))
+            .await
+            .unwrap();
+        assert!(c.nodes[id].log.len().unwrap() < 5, "the entries the lagging node needs are gone from node {id}");
+    }
 
     c.start_node(lagging).await;
     c.wait_applied(&[lagging], last).await;

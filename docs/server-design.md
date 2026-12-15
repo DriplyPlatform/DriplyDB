@@ -363,7 +363,13 @@ tests run, and the change reverted:
 | Leader's clock used as it is | clock unit test |
 | A rejected batch keeps its partial writes | rejections cluster test |
 
-The six cluster tests were run seven times without a failure.
+The six cluster tests were run seven times on a quiet machine without a failure. On 15 December, with four other
+build sessions loading the same machine, the snapshot test failed once: the lagging node had caught up without
+installing a snapshot. The likely cause, inferred and not reproduced, is that leadership moved to the other
+running node, which still had its whole log and so sent log entries. The test now builds a snapshot and purges
+the log on both running nodes, and passed five more runs. It was a wrong assumption in the test, not a wrong
+result from the cluster; but it shows that timing-based cluster tests are fragile under load, which is one more
+reason S1 needs the simulated runtime.
 
 One rough reading, **not a benchmark** (debug build, three nodes sharing one disk, 300 single-record
 writes of 200 bytes): acknowledged write p50 about 17 ms, p95 about 22 ms. Each write is one synced log
