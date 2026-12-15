@@ -1,0 +1,60 @@
+DriplyBench 0.2.0-alpha  |  backends redb, sqlite, lmdb  |  durability durable  |  encryption at rest off
+windows x86_64  |  12 logical CPUs  |  release build  |  100000 records x 128 B values, 16 B keys  |  3 reps, one process per run
+scratch dir: C:\Users\AKARAP~1\AppData\Local\Temp\
+  rep 1/3 redb   done (135 s elapsed)
+  rep 1/3 sqlite done (212 s elapsed)
+  rep 1/3 lmdb   done (299 s elapsed)
+  rep 2/3 redb   done (411 s elapsed)
+  rep 2/3 sqlite done (489 s elapsed)
+  rep 2/3 lmdb   done (572 s elapsed)
+  rep 3/3 redb   done (670 s elapsed)
+  rep 3/3 sqlite done (745 s elapsed)
+  rep 3/3 lmdb   done (826 s elapsed)
+
+metric (median, [min - max])                                                 redb                         sqlite                           lmdb
+build index over existing records (s)                    14.051 [13.272 - 14.532]          6.188 [5.003 - 6.925]          2.838 [2.199 - 4.314]
+disk size with index (MiB)                               68.004 [68.004 - 68.004]       63.620 [63.620 - 63.620]       99.742 [99.742 - 99.742]
+disk size without index (MiB)                            68.004 [68.004 - 68.004]       52.379 [52.379 - 52.379]       88.293 [88.293 - 88.293]
+index: count of filter == p50 (ms)                          0.165 [0.156 - 0.174]          0.292 [0.284 - 0.295]          0.090 [0.089 - 0.095]
+index: count of filter == p95 (ms)                          0.274 [0.238 - 0.402]          0.622 [0.506 - 0.627]          0.237 [0.184 - 0.239]
+index: count of filter == p99 (ms)                          0.733 [0.418 - 7.452]          3.569 [2.181 - 4.405]          1.060 [0.731 - 1.203]
+index: count of filter ==, records read                     0.000 [0.000 - 0.000]          0.000 [0.000 - 0.000]          0.000 [0.000 - 0.000]
+index: filter == (100 records) p50 (ms)                     1.160 [1.017 - 1.564]          1.506 [1.445 - 1.533]          0.530 [0.500 - 0.556]
+index: filter == (100 records) p95 (ms)                    5.013 [3.746 - 16.679]         8.381 [8.242 - 25.615]          1.136 [0.976 - 1.533]
+index: filter == (100 records) p99 (ms)                  52.627 [24.864 - 60.703]       33.941 [18.131 - 70.242]         7.411 [6.144 - 44.448]
+index: filter == (100 records), records read                100.0 [100.0 - 100.0]          100.0 [100.0 - 100.0]          100.0 [100.0 - 100.0]
+index: filter range (1% of records) p50 (ms)                0.906 [0.890 - 0.932]          1.405 [1.383 - 1.450]          0.651 [0.596 - 0.672]
+index: filter range (1% of records) p95 (ms)                4.809 [1.735 - 5.233]          5.024 [4.935 - 6.394]          1.801 [1.238 - 2.320]
+index: filter range (1% of records) p99 (ms)              35.066 [5.310 - 55.883]       39.940 [38.297 - 52.555]         9.938 [6.078 - 40.837]
+index: filter range (1% of records), records read           0.000 [0.000 - 0.000]          0.000 [0.000 - 0.000]          0.000 [0.000 - 0.000]
+index: top 10 by sort desc p50 (ms)                         0.067 [0.065 - 0.075]          0.177 [0.170 - 0.190]          0.058 [0.050 - 0.061]
+index: top 10 by sort desc p95 (ms)                         0.131 [0.121 - 0.182]          0.393 [0.297 - 0.522]          0.089 [0.077 - 0.205]
+index: top 10 by sort desc p99 (ms)                         0.388 [0.371 - 0.588]          1.943 [1.689 - 2.132]          0.267 [0.256 - 0.982]
+index: top 10 by sort desc, records read                 10.000 [10.000 - 10.000]       10.000 [10.000 - 10.000]       10.000 [10.000 - 10.000]
+load without index (s)                                     9.882 [9.353 - 10.957]       12.523 [12.292 - 16.828]       26.686 [26.152 - 29.738]
+no index: 10,000 records in one transaction (ms)         1847.2 [1411.7 - 2002.4]       2283.6 [2007.5 - 2686.1]          632.4 [444.7 - 646.4]
+no index: single-record commit p50 (ms)                     5.126 [4.985 - 5.204]          2.921 [2.842 - 3.430]          3.235 [3.140 - 3.769]
+no index: single-record commit p95 (ms)                     7.405 [6.911 - 9.570]          4.434 [3.671 - 5.030]        11.530 [4.218 - 12.753]
+no index: single-record commit p99 (ms)                   44.081 [8.766 - 49.647]        14.881 [4.577 - 39.150]       17.425 [17.119 - 22.188]
+scan: count of filter == p50 (ms)                          768.1 [690.1 - 1284.4]          533.5 [455.6 - 613.6]          411.6 [369.5 - 467.7]
+scan: count of filter == p95 (ms)                         1259.6 [889.5 - 1628.0]          723.5 [665.8 - 763.6]          549.4 [519.7 - 559.1]
+scan: count of filter == p99 (ms)                         1650.1 [897.4 - 1688.3]          860.4 [847.0 - 897.6]          598.9 [524.8 - 599.4]
+scan: count of filter ==, records read                   100000 [100000 - 100000]       100000 [100000 - 100000]       100000 [100000 - 100000]
+scan: filter == (100 records) p50 (ms)                     745.5 [742.2 - 1298.7]          575.8 [444.6 - 579.3]          488.1 [396.8 - 511.1]
+scan: filter == (100 records) p95 (ms)                   1050.7 [1008.1 - 1649.3]          822.1 [676.6 - 886.4]          621.6 [520.0 - 754.0]
+scan: filter == (100 records) p99 (ms)                   1093.5 [1016.6 - 1811.6]          842.7 [807.3 - 897.1]          737.4 [536.4 - 778.1]
+scan: filter == (100 records), records read              100000 [100000 - 100000]       100000 [100000 - 100000]       100000 [100000 - 100000]
+scan: filter range (1% of records) p50 (ms)                834.9 [750.9 - 1479.4]          443.0 [439.7 - 456.3]          485.8 [400.6 - 549.5]
+scan: filter range (1% of records) p95 (ms)               1226.2 [875.9 - 1683.7]          603.2 [603.0 - 746.0]          593.3 [585.2 - 874.6]
+scan: filter range (1% of records) p99 (ms)               1639.7 [997.4 - 2194.0]          688.9 [687.1 - 899.1]          655.3 [617.7 - 950.3]
+scan: filter range (1% of records), records read         100000 [100000 - 100000]       100000 [100000 - 100000]       100000 [100000 - 100000]
+scan: top 10 by sort desc p50 (ms)                       1645.5 [1293.6 - 1750.3]         955.7 [932.1 - 1152.0]         981.8 [885.2 - 1067.8]
+scan: top 10 by sort desc p95 (ms)                       2067.4 [1450.8 - 2160.3]       1420.3 [1005.8 - 1624.6]       1299.7 [1177.1 - 1715.9]
+scan: top 10 by sort desc p99 (ms)                       2314.1 [1774.2 - 2801.1]       1848.0 [1056.0 - 2159.9]       1394.9 [1380.3 - 1759.3]
+scan: top 10 by sort desc, records read                  100000 [100000 - 100000]       100000 [100000 - 100000]       100000 [100000 - 100000]
+with index: 10,000 records in one transaction (ms)       3774.7 [3073.5 - 4052.1]       2645.7 [2512.7 - 3721.5]          881.2 [643.0 - 972.0]
+with index: single-record commit p50 (ms)                   5.691 [5.160 - 5.812]          2.938 [2.929 - 3.390]          3.218 [3.004 - 3.273]
+with index: single-record commit p95 (ms)                   6.605 [6.262 - 7.266]          4.327 [4.239 - 6.833]         4.146 [3.833 - 13.470]
+with index: single-record commit p99 (ms)                 13.782 [7.715 - 33.970]         5.258 [5.017 - 13.416]         5.104 [4.466 - 24.700]
+
+results written to docs/bench/index-100k-128b.json

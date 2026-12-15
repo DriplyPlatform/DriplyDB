@@ -141,11 +141,24 @@ All on Windows x86_64, all three backends unless stated.
   with an index on every field, and must give the same rows, count and errors as without. The unit reference-model test
   does the same against its model.
 - Three deliberate bugs were introduced to see whether the tests notice: `>=` losing the equal value, old entries not
-  removed on update, and the type check (3) skipped. Results are in the session report.
+  removed on update, and the type check (3) skipped. Each was noticed: the first by the range unit test in `index.rs`, the second by four tests of
+  `index_model.rs`, the third by the QL unit test on sorted reads over long strings. In the third case the
+  differential tests did not get to run, because cargo stops at the first failing test binary, so it is not known
+  whether they would have noticed it too.
 
 ## Cost
 
-See the benchmark section of the README and `docs/bench/index-100k-*`.
+Measured at 100,000 records with 128 B values, durable commits, one Windows workstation, median of 3 runs (full output
+in `docs/bench/index-100k-128b.txt`, table in the README):
+
+- Queries that fit an index take about a millisecond or less instead of 0.4 to 1.6 seconds for the scan (redb: filter
+  `==` returning 100 records 746 ms → 1.16 ms; top 10 by sort 1646 ms → 0.07 ms).
+- Building the index over the existing records takes 14.1 s on redb, 6.2 s on SQLite, 2.8 s on LMDB. Each batch of
+  2,000 records is its own durable commit.
+- One index adds about 11 MiB to the SQLite and LMDB files (about 110 bytes per record for this data); the redb file
+  did not grow because redb had already reserved the space.
+- A one-record commit costs the same within measurement noise (the disk flush dominates). Writing 10,000 records in
+  one transaction is slower with the index: about 2x on redb, 1.16x on SQLite, 1.4x on LMDB.
 
 ## What is not covered
 

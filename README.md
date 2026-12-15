@@ -77,7 +77,7 @@ tested. The Unix code has not been run yet. See T31 in `docs/threat-model.md`.
 
 ### What the tests cover
 
-285 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
+305 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.
@@ -298,6 +298,34 @@ Results from this machine are in `docs/bench/` (1M records with 128 B values, re
 from one uncontrolled Windows workstation: use them to compare backends with each
 other, not as absolute numbers. The spec's 10M-record and cold-cache runs have not
 been done.
+
+### Index against scan
+
+```
+cargo run --release -p driply-bench -- --index --records 100000 --reps 3 --commits 100
+```
+
+`--index` loads a collection, times four queries by scan, builds an index on the
+filtered field, times the same queries again, checks that both give the same
+answer and that the index verifies. 100,000 records with 128 B values, durable
+commits, median of 3 runs (`docs/bench/index-100k-128b.txt`):
+
+| | redb | SQLite | LMDB |
+|---|---|---|---|
+| filter `==` returning 100 records: scan → index (ms, p50) | 746 → 1.16 | 576 → 1.51 | 488 → 0.53 |
+| count of that filter: scan → index (ms, p50) | 768 → 0.17 | 534 → 0.29 | 412 → 0.09 |
+| count of a range holding 1% of records: scan → index (ms, p50) | 835 → 0.91 | 443 → 1.41 | 486 → 0.65 |
+| top 10 by `sort desc`: scan → index (ms, p50) | 1646 → 0.07 | 956 → 0.18 | 982 → 0.06 |
+| build the index over the existing records (s) | 14.1 | 6.2 | 2.8 |
+| file size without → with the index (MiB) | 68.0 → 68.0 | 52.4 → 63.6 | 88.3 → 99.7 |
+| one-record commit without → with (ms, p50) | 5.13 → 5.69 | 2.92 → 2.94 | 3.24 → 3.22 |
+| 10,000 records in one transaction without → with (ms) | 1847 → 3775 | 2284 → 2646 | 632 → 881 |
+
+The scan reads all 100,000 records for each query; the index reads 100, 0, 0 and
+10. The slowest 1% of index queries were much slower than the median (up to
+about 50 ms for the 100-record filter), which on this machine is mostly noise
+from other programs. The redb file does not grow because redb had already
+reserved the space. Same caveat as above: one uncontrolled Windows workstation.
 
 ## What is not built
 
