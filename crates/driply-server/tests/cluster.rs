@@ -386,3 +386,46 @@ async fn rejections_and_retries_are_decided_the_same_way_on_every_node() {
     c.assert_same(7);
     c.finish().await;
 }
+
+/// Not a benchmark: one rough reading for the S0 report. Run with
+/// `cargo test -p driply-server --test cluster -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement, prints numbers"]
+async fn measure_write_latency_and_snapshot_size() {
+    let mut c = Cluster::start("measure").await;
+    let leader = c.leader().await;
+    let payload = Value::Str("x".repeat(200));
+    let n = 300;
+    let mut times = Vec::new();
+    for i in 0..n {
+        let op = Op::Put { collection: "k".into(), id: format!("id-{i:05}"), value: enc(payload.clone()) };
+        let cmd = c.command(7 + (i % 3), vec![op]);
+        let t = std::time::Instant::now();
+        c.write_on(leader, cmd).await;
+        times.push(t.elapsed());
+    }
+    times.sort();
+    println!(
+        "writes: {n}, p50 {:?}, p95 {:?}, max {:?}",
+        times[n as usize / 2],
+        times[n as usize * 95 / 100],
+        times[n as usize - 1]
+    );
+
+    let raft = c.nodes[&leader].raft.clone();
+    let t = std::time::Instant::now();
+    raft.trigger().snapshot().await.unwrap();
+    raft.wait(Some(WAIT)).metrics(|m| m.snapshot.is_some(), "snapshot").await.unwrap();
+    let dir = c.dir.join(format!("node-{leader}"));
+    let size = |p: PathBuf| -> u64 {
+        std::fs::read_dir(p).unwrap().flatten().map(|e| e.metadata().map_or(0, |m| m.len())).sum()
+    };
+    println!("snapshot built in {:?}, {} bytes", t.elapsed(), size(dir.join("snapshot")));
+    let gens: Vec<_> = std::fs::read_dir(dir.join("state")).unwrap().flatten().filter(|e| e.path().is_dir()).collect();
+    println!(
+        "live state files: {} bytes; raft.redb: {} bytes",
+        size(gens[0].path()),
+        std::fs::metadata(dir.join("raft.redb")).unwrap().len()
+    );
+    c.finish().await;
+}

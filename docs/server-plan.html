@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>DriplyDB server plan</title>
-<meta name="claude:search" content="Plan for the DriplyDB server (DRIP-007), revised for the owner decisions of 13 December 2026: replicated first release on OpenRaft with several workspaces per group, interactive optimistic transactions, internet exposure requirements, Linux and Windows, offline mesh prototype, fenced workspace moves, wire protocol and API, authentication, TLS and authorization tied to the threat model, operations, test strategy, milestones S0 to S3 with definitions of done, decisions made, new questions and risks.">
+<meta name="claude:search" content="Plan for the DriplyDB server (DRIP-007), revised for the owner decisions of 13 December 2026 and the answers to questions N1 to N5 of 14 December 2026: replicated first release on OpenRaft with several workspaces per group, interactive optimistic transactions, internet exposure requirements, Linux and Windows, offline mesh prototype, fenced workspace moves, wire protocol and API, authentication, TLS and authorization tied to the threat model, operations, test strategy, milestones S0 to S3 with definitions of done, decisions made, new questions and risks.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
@@ -150,9 +150,9 @@ h3.sub { font-weight: 700; }
 <main>
 
 <header>
-  <div class="meta"><span>DRIP-007 · P5</span><span>Workspace 0.2.0-alpha</span><span>13 December 2026</span><span>ADR 0005 accepted</span></div>
+  <div class="meta"><span>DRIP-007 · P5</span><span>Workspace 0.2.0-alpha</span><span>Revised 15 December 2026</span><span>ADR 0005 accepted</span><span>N1–N5 answered 14 Dec</span><span>S0 spike done</span></div>
   <h1>DriplyDB server plan</h1>
-  <p class="lede">How the embedded engine becomes a replicated, authenticated, internet-facing service. Revised on 13 December 2026 to match your twelve decisions. Planning only: no server code exists and nothing here is measured.</p>
+  <p class="lede">How the embedded engine becomes a replicated, authenticated, internet-facing service. Revised on 13 December 2026 to match your twelve decisions, and on 15 December to record your answers to N1–N5 (given 14 December) and the result of the S0 OpenRaft spike. The only server code is that spike (<code>crates/driply-server</code>); the design is in <code>docs/server-design.md</code>. No performance number here is a benchmark.</p>
   <nav aria-label="Sections">
     <a href="#summary">In short</a>
     <a href="#goals">Goals</a>
@@ -166,7 +166,7 @@ h3.sub { font-weight: 700; }
     <a href="#tests">Tests</a>
     <a href="#milestones">Milestones</a>
     <a href="#decisions">Decisions made</a>
-    <a href="#questions">New questions</a>
+    <a href="#questions">Questions answered</a>
     <a href="#risks">Risks</a>
   </nav>
 </header>
@@ -175,16 +175,18 @@ h3.sub { font-weight: 700; }
   <h2>In short</h2>
   <div class="tiles">
     <div class="tile"><b>12</b><span>decisions made on 13 December, recorded in ADR 0005</span></div>
-    <div class="tile"><b>5</b><span>new questions these decisions raise</span></div>
+    <div class="tile"><b>5</b><span>follow-up questions (N1–N5), all answered on 14 December</span></div>
     <div class="tile"><b>S0–S3</b><span>milestones; the first release comes after S2 and a release gate</span></div>
-    <div class="tile"><b>2</b><span>production platforms: Linux and Windows</span></div>
+    <div class="tile"><b>2</b><span>production platforms: Linux, and Windows on any edition and filesystem</span></div>
   </div>
   <ul class="plain">
     <li><strong>Replicated from the first release, on OpenRaft.</strong> A Raft group holds several workspaces; each workspace is still its own embedded <code>Db</code> file. A small routing group maps workspaces to groups with an ownership epoch.</li>
-    <li><strong>Interactive transactions over the network</strong>, optimistic: reads from one pinned snapshot on the leader, writes buffered there, and at commit the read set is validated on every replica as part of one replicated command. Serializable within a workspace.</li>
-    <li><strong>Internet-facing from the first release</strong>: TLS 1.3, server-issued tokens, workspace roles and agent-scoped tokens, hash-chained audit, limits on everything a stranger can send. An independent security review is strongly advised before the first public endpoint, and the encryption review (T27) is still open.</li>
-    <li><strong>Linux and Windows</strong> both in production, so both in every CI layer.</li>
-    <li><strong>An offline mesh prototype runs beside S2</strong> in its own crate, talking to the server only through its public API, so it never touches replication safety.</li>
+    <li><strong>Interactive transactions over the network</strong>, optimistic: reads from one pinned snapshot on the leader, writes buffered there, and at commit the read set is validated on every replica as part of one replicated command. Serializable within a workspace, and serializable only (N2).</li>
+    <li><strong>Internet-facing from the first release</strong>: TLS 1.3, server-issued tokens, workspace roles and agent-scoped tokens, hash-chained audit, limits on everything a stranger can send. An independent security review of authentication, TLS and limits is a release blocker for any public endpoint (N1); operator calls and metrics are served on a private interface only. The encryption review (T27) is still open.</li>
+    <li><strong>Linux and Windows</strong> both in production. Windows means any edition and any filesystem (N3), in same-OS clusters; that widens the test matrix well beyond what hosted CI covers.</li>
+    <li><strong>An offline mesh prototype runs beside S2</strong> in its own crate, talking to the server only through its public API, so it never touches replication safety. It syncs device ↔ server and device ↔ device, immutable events and memory records only (N4).</li>
+    <li><strong>S0 result:</strong> OpenRaft 0.10.2 fits. A three-node group drives <code>driply-core</code> databases on redb and passes restart, leader-loss, partition and snapshot tests on Windows. Crash safety, a real network, Linux and simulation are not yet shown. Details and verdict: <code>docs/server-design.md</code>, sections 12 and 13.</li>
+    <li><strong>Pilots</strong> may run S1 and S2 builds on a private network, labelled unsupported, with no promise that data survives a version change (N5).</li>
   </ul>
 </section>
 
@@ -201,7 +203,7 @@ h3.sub { font-weight: 700; }
         <li>Safe to expose to the internet within the limits listed under Security.</li>
         <li>Encryption at rest (ADR 0003) and owner-only files, as already decided.</li>
         <li>Backups, restore, offline moves of a workspace between groups, rolling upgrades.</li>
-        <li>Linux and Windows production builds with the same test evidence.</li>
+        <li>Linux and Windows production builds with the same test evidence. On Windows: any edition and any filesystem (N3), subject to the two open points in the design document (filesystems without permissions, network shares).</li>
       </ul>
     </div>
     <div class="card">
@@ -213,7 +215,8 @@ h3.sub { font-weight: 700; }
         <li>Shipping the offline mesh: it is a prototype only.</li>
         <li>Hostile-tenant isolation beyond separate files and per-call authorization: the server process is trusted.</li>
         <li>Promised RPO/RTO or throughput: measured per deployment, as DRIP-007 says.</li>
-        <li>Mixed Linux and Windows nodes in one group (see question N3).</li>
+        <li>Mixed Linux and Windows nodes in one group: not chosen in N3, so every cluster is all-Linux or all-Windows.</li>
+        <li>Snapshot isolation or any weaker isolation level for interactive transactions (N2).</li>
       </ul>
     </div>
   </div>
@@ -276,7 +279,7 @@ h3.sub { font-weight: 700; }
         <li><strong>Serializable for committed transactions within one workspace.</strong> Each commit checks, in log order, that everything it read is unchanged in the state it applies to, so the committed history is equivalent to running them one by one in log order.</li>
         <li>Every read inside a transaction, including one that later aborts, comes from one snapshot, so application code never sees a mix of states.</li>
         <li>Strict serializability is the target: it rests on the read-index check at Begin and on commit order being log order. It is claimed only once the history checker shows it.</li>
-        <li>Snapshot isolation is cheaper (validate only write-write conflicts) and could be offered per transaction; see question N2.</li>
+        <li>Snapshot isolation is not offered (N2, decided 14 December): there is no per-transaction option to skip read validation. The cost is that the abort rate and the validation work on replicas cannot be traded away by a client; they are bounded only by the limits.</li>
       </ul>
     </div>
     <div class="card">
@@ -350,12 +353,13 @@ h3.sub { font-weight: 700; }
       </ul>
     </div>
     <div class="card">
-      <h3 class="sub">Prototype scope (recommended, question N4)</h3>
+      <h3 class="sub">Prototype scope (decided 14 December, N4)</h3>
       <ul>
-        <li>Embedded device database ↔ server workspace; device ↔ device only if time allows.</li>
+        <li>Embedded device database ↔ server workspace, <strong>and device ↔ device</strong> with no server reachable.</li>
         <li>Immutable events (already idempotent by event ID) and memory records. Tasks, leases, checkpoints and permissions are never merged: the server stays authoritative.</li>
         <li>Device identity, cursors, tombstones, revocation (DRIP-013 vocabulary).</li>
-        <li><strong>Done means:</strong> DRIP-013's acceptance tests pass on the prototype (replay, duplicate delivery, offline conflicts, interrupted sync, tombstone retention, revoked device) and a findings report says what the real design needs.</li>
+        <li><strong>What device ↔ device adds</strong> (this went against my recommendation; the cost, plainly): peers must authenticate each other without the server, so devices need credentials the server issued in advance; there is no central order, so each device tracks what every peer has seen (a cursor per peer per stream); tombstones must be kept until every known peer has converged, not just the server; and a revoked device can keep syncing with peers that have not yet heard of the revocation. The prototype has to cover all four, which makes it roughly twice the device ↔ server version, and the findings report must say which of them a real design can and cannot close.</li>
+        <li><strong>Done means:</strong> DRIP-013's acceptance tests pass on the prototype (replay, duplicate delivery, offline conflicts, interrupted sync, tombstone retention, revoked device), each in both topologies, plus a three-device test where two devices sync with each other and only one of them later reaches the server; and a findings report says what the real design needs.</li>
       </ul>
     </div>
   </div>
@@ -376,8 +380,8 @@ h3.sub { font-weight: 700; }
         <tr><td class="id">ReadStream / Subscribe</td><td>reader</td><td>stream reads from a sequence</td><td>Subscribe is server streaming; core subscriptions are not built yet (P4), so the server polls and pushes at first.</td></tr>
         <tr><td class="id">Info, TaskGet, StateGet</td><td>reader</td><td><code>Db::info</code>, task and checkpoint reads</td><td>Names are visible metadata (T21), shown only to the workspace's own principals.</td></tr>
         <tr><td class="id">Backup, Rekey, Move</td><td>workspace admin, operator</td><td>group snapshot, <code>Db::rekey</code>, offline move</td><td>Server-side only; no file streamed to clients.</td></tr>
-        <tr><td class="id">Workspaces, tokens, roles</td><td>operator</td><td>system database, routing group</td><td>All audited. Not on the public port by default (question N1).</td></tr>
-        <tr><td class="id">Health, metrics</td><td>none</td><td>process state</td><td>Separate port, bound to localhost by default.</td></tr>
+        <tr><td class="id">Workspaces, tokens, roles</td><td>operator</td><td>system database, routing group</td><td>All audited. Private listener only, never on the public port (N1).</td></tr>
+        <tr><td class="id">Health, metrics</td><td>none</td><td>process state</td><td>Private listener only (N1), bound to localhost by default.</td></tr>
       </tbody>
     </table>
   </div>
@@ -397,6 +401,7 @@ h3.sub { font-weight: 700; }
         <li><strong>Server key</strong> from a key file with owner-only permissions; each workspace keeps its own data key (ADR 0003).</li>
         <li><strong>Hash-chained audit stream</strong> in the system database: authentication results, every denial, token and role changes, workspace creation, moves, backups, rekeys, task action intents. Payloads redacted. Detects edits or deletions inside the chain; does not stop someone with the server's account from rewriting all of it.</li>
         <li><strong>Cluster port</strong>: mutual TLS with a cluster CA, never exposed publicly.</li>
+        <li><strong>Private listener</strong> (N1): operator calls, health and metrics are served only there. It refuses a wildcard bind address and the public listener's address; the public listener does not serve them at all. Whether an address really is private is the operator's network to guarantee.</li>
       </ul>
     </div>
     <div class="card">
@@ -407,9 +412,9 @@ h3.sub { font-weight: 700; }
         <li><strong>Request limits:</strong> per-token rate and concurrency, per-workspace admission (writer queue, open transactions), server caps on scan rows, sort size, deadline, transaction lifetime and read-set size.</li>
         <li><strong>Authentication failures:</strong> backoff per source and per token prefix; unauthenticated callers get no detail beyond <code>unauthorized</code>.</li>
         <li><strong>Leakage:</strong> T19 reviewed: no values, tokens or paths in errors, logs or metric labels; numeric workspace IDs only (T21).</li>
-        <li><strong>Operator calls and metrics</strong> off the public port unless you decide otherwise (N1).</li>
+        <li><strong>Operator calls and metrics</strong> on the private listener only (N1, decided), with a test that the public listener rejects every one of them.</li>
         <li><strong>Dependencies:</strong> <code>cargo audit</code> in CI on both OSes, with the TLS and HTTP/2 stack pinned and watched.</li>
-        <li><strong>Strongly advised:</strong> an independent security review of authentication, TLS configuration and limits before exposure (question N1). <strong>Still open:</strong> the independent review of the encryption design (T27).</li>
+        <li><strong>Release blocker (N1, decided):</strong> an independent security review of authentication, TLS configuration and limits, with every finding fixed or accepted by you in writing, before any public endpoint. <strong>Still open:</strong> the independent review of the encryption design (T27).</li>
         <li>"Security headers" in the browser sense do not apply to gRPC; if an HTTP/JSON gateway is ever added, it gets them then.</li>
       </ul>
     </div>
@@ -440,6 +445,8 @@ h3.sub { font-weight: 700; }
         <li>Layout: <code>data/system.drip</code>, <code>data/groups/&lt;g&gt;/raft.redb</code>, <code>data/ws/&lt;id&gt;.drip</code>, keys directory; owner-only on both OSes.</li>
         <li>Limits per server, per token and per workspace, with defaults set after measurement.</li>
         <li>Runs as a systemd service on Linux and a Windows service on Windows; graceful shutdown on both (signals versus service control events).</li>
+        <li>Three listeners: public (client API), cluster (mutual TLS), private (operator calls, health, metrics; N1).</li>
+        <li>At start the server reports the filesystem of its data and key directories and what it could not enforce there (N3).</li>
       </ul>
     </div>
     <div class="card">
@@ -459,6 +466,15 @@ h3.sub { font-weight: 700; }
       </ul>
     </div>
     <div class="card">
+      <h3 class="sub">Pilot builds (N5, decided)</h3>
+      <ul>
+        <li>S1 and S2 builds may be used by pilots on a private network.</li>
+        <li>They say "unsupported pilot build" at start and in <code>Info</code>, and need an explicit configuration line acknowledging that data is not guaranteed to be readable by later versions.</li>
+        <li>They mark their data directories; a release build refuses a marked directory. The way across is a logical export and import, and it is not promised.</li>
+        <li>No public endpoint: the release gate, including the security review, applies before any.</li>
+      </ul>
+    </div>
+    <div class="card">
       <h3 class="sub">Metrics and logs</h3>
       <ul>
         <li>Requests by call and result, latency percentiles, commit and apply latency, open transactions, aborts by reason, admission refusals, limit hits, authentication failures.</li>
@@ -471,7 +487,7 @@ h3.sub { font-weight: 700; }
 
 <section id="tests">
   <h2>Test strategy</h2>
-  <p class="note">Same rules as the embedded engine: every check is shown to catch at least one deliberately injected bug before it counts, and every result names its test. Every layer runs on Linux and Windows in CI.</p>
+  <p class="note">Same rules as the embedded engine: every check is shown to catch at least one deliberately injected bug before it counts, and every result names its test. Every layer runs on Linux and Windows in CI. Hosted CI offers Windows Server on NTFS only; the rest of the Windows matrix (N3) is a separate row below and needs machines or virtual disks we provide.</p>
   <div class="frame">
     <table>
       <thead><tr><th>Layer</th><th>What runs</th><th>Oracle</th><th>Injected bugs it must catch</th></tr></thead>
@@ -487,6 +503,7 @@ h3.sub { font-weight: 700; }
         <tr><td>Jepsen-style</td><td>Linux: Jepsen itself or a Rust harness with Elle-style list-append checks. Windows: the Rust harness with the fault proxy and process suspension, since Jepsen drives Linux nodes</td><td>History checkers</td><td>A sample of the bugs above, re-injected</td></tr>
         <tr><td>Drills</td><td>Restore, leader loss, node replacement, rolling upgrade with mixed versions, on each OS</td><td>Restored data equals the source; old log entries replay on the new binary</td><td>Unversioned command change</td></tr>
         <tr><td>OS differences</td><td>Real-disk crash tests per OS; rename and directory sync; file locking; ACLs and mode bits; service start and stop</td><td>Same model</td><td>A missing directory sync after rename (Linux); a missing flush (Windows)</td></tr>
+        <tr><td>Windows editions and filesystems (N3)</td><td>The crash, snapshot-install, permission and service tests above, repeated per cell. Filesystems: NTFS, ReFS, exFAT, FAT32 (virtual disks formatted in the test where the runner allows it). Editions: Windows Server (current and previous), Windows 11 Pro and Home, Windows 10. Each cell ends as "supported", "supported with a stated limit" or "refused at start with a clear message"</td><td>Same model; plus the start-up report names the filesystem and what could not be enforced on it</td><td>Owner-only check skipped silently on a filesystem without permissions; rename-over-existing assumed atomic where it is not; a file larger than FAT32 allows (4 GiB) not refused cleanly</td></tr>
         <tr><td>Performance</td><td><code>driply-bench</code> in client mode, per OS</td><td>None: measured and published with durability mode and hardware</td><td>(not applicable)</td></tr>
       </tbody>
     </table>
@@ -501,16 +518,17 @@ h3.sub { font-weight: 700; }
   <ol class="steps">
     <li><h3>S0 · Design and OpenRaft fit spike</h3><span class="tag">no product code</span>
       <p>Command, transaction and read-set format written down. Wire schema draft. Threat model rewritten for the network. OpenRaft spike: implement its storage traits over Driply files for a toy state machine, check snapshot install and membership change, and find out whether it runs under deterministic simulation. Simulator chosen. Linux and Windows CI runners in place.</p>
-      <p class="done-means"><b>Done means:</b> spike report recorded in ADR 0005 (fit confirmed, simulation approach named); new questions N1 to N5 answered.</p></li>
+      <p class="done-means"><b>Done means:</b> spike report recorded in ADR 0005 (fit confirmed, simulation approach named); new questions N1 to N5 answered.</p>
+      <p><strong>Status, 15 December 2026.</strong> Done: design written (<code>docs/server-design.md</code>, <code>docs/server-api-draft.proto</code>); spike built on OpenRaft 0.10.2 with the real engine, not a toy (fit confirmed; snapshot install, restart, leader loss and partition tested on Windows); N1–N5 answered; CI exists for Windows, Linux and macOS. <strong>Not done:</strong> the threat model rewrite; membership change was not exercised; simulation was not run (OpenRaft publishes its own deterministic runtime, <code>openraft-rt-sim</code>, which is the named approach, but our storage has not been run on it); the spike has not run on Linux.</p></li>
     <li><h3>S1 · Replicated core (internal)</h3><span class="tag">DRIP-007, 003 · not exposed</span>
-      <p>Groups with several workspaces, commands, interactive transactions, snapshots, membership change, routing group with epochs, offline moves. Rust client only.</p>
+      <p>Groups with several workspaces, commands, interactive transactions (serializable only), snapshots, membership change, routing group with epochs, offline moves. Rust client only. Starts with the core changes the spike found (owned read snapshots, backup from a snapshot, a reserved keyspace, the read overlay) and a simulation trial; see the design document, section 13. Pilots may use S1 builds on a private network, labelled unsupported (N5).</p>
       <p class="done-means"><b>Done means:</b> command, transaction and simulated replication tests pass on Linux and Windows with every injected bug caught; no split-brain commit, snapshot catch-up and bounded backlog shown; first latency and abort-rate measurements published.</p></li>
     <li><h3>S2 · Service, hardening and release candidate</h3><span class="tag">DRIP-008, 012, 016 · mesh prototype runs beside it</span>
-      <p>Full gRPC API, tokens, roles and agent scopes, TLS 1.3, every exposure limit, audit chain, backups, metrics, services on both OSes, rolling upgrades, real-process and Jepsen-style runs, Python client if pilots need it. In parallel and separately: the <code>driply-mesh</code> prototype.</p>
+      <p>Full gRPC API, tokens, roles and agent scopes, TLS 1.3, every exposure limit, audit chain, backups, metrics, services on both OSes, rolling upgrades, real-process and Jepsen-style runs, Python client if pilots need it. Three listeners, with operator calls and metrics on the private one only (N1). The Windows edition and filesystem matrix (N3). In parallel and separately: the <code>driply-mesh</code> prototype, device ↔ server and device ↔ device (N4). Pilots may use S2 builds on a private network, labelled unsupported (N5).</p>
       <p class="done-means"><b>Done means:</b> every row of the test table passes on both OSes; T19 reviewed; rewritten threat model complete; drills pass. The mesh prototype has its own gate and does not block this one.</p></li>
     <li><h3>First release gate</h3><span class="tag">before any public endpoint</span>
-      <p>Independent security review of the exposed surface (strongly advised; N1). Operational readiness review (DRIP-010). Encryption review (T27) status stated in the release notes.</p>
-      <p class="done-means"><b>Done means:</b> review findings fixed or accepted by you in writing; RPO/RTO measured for a named deployment shape.</p></li>
+      <p>Independent security review of authentication, TLS and limits: <strong>a release blocker</strong> (N1, decided 14 December). Operational readiness review (DRIP-010). Encryption review (T27) status stated in the release notes. The published list of Windows editions and filesystems with their status (N3).</p>
+      <p class="done-means"><b>Done means:</b> the review is complete and every finding is fixed or accepted by you in writing; a test shows the public listener serves no operator call, health or metrics; RPO/RTO measured for a named deployment shape. Until then no endpoint is public, pilot builds included.</p></li>
     <li><h3>S3 · After the first release</h3><span class="tag">DRIP-007 P4</span>
       <p>Online moves, automatic rebalancing of hot groups, parallel apply across workspaces in a group, bounded scatter/gather for operator queries. Mesh: the real DRIP-013 design, informed by the prototype's findings.</p>
       <p class="done-means"><b>Done means:</b> online moves under load and partitions never accept a command at two owners and never lose a write.</p></li>
@@ -519,7 +537,7 @@ h3.sub { font-weight: 700; }
 
 <section id="decisions">
   <h2>Decisions made</h2>
-  <p class="note">All twelve answered on 13 December 2026. Where your choice differs from my earlier recommendation, the trade-off is listed under Risks.</p>
+  <p class="note">All twelve answered on 13 December 2026, and the five follow-up questions on 14 December 2026 (next section). Where your choice differs from my earlier recommendation, the trade-off is listed under Risks.</p>
   <div class="frame">
     <table>
       <thead><tr><th>#</th><th>Question</th><th>Decided 13 Dec 2026</th><th>Where it shows</th></tr></thead>
@@ -542,26 +560,21 @@ h3.sub { font-weight: 700; }
 </section>
 
 <section id="questions">
-  <h2>New questions these decisions raise</h2>
-  <div class="decisions">
-    <div class="decision"><h3>N1. Is the security review a release blocker?</h3>
-      <ul class="opts"><li>a. Yes: no public endpoint until an independent review of auth, TLS and limits is done and its findings handled</li><li>b. Review after launch</li><li>c. Internal review only</li></ul>
-      <p>Also: are operator calls and metrics ever reachable from the internet?</p>
-      <p class="rec"><b>Recommendation:</b> a, and operator calls and metrics on a private interface only.</p></div>
-    <div class="decision"><h3>N2. Which isolation for interactive transactions?</h3>
-      <ul class="opts"><li>a. Serializable only</li><li>b. Serializable by default, snapshot isolation as a per-transaction option</li><li>c. Snapshot isolation only</li></ul>
-      <p>Snapshot isolation skips read validation: fewer aborts and less work on replicas, but write skew is possible (DRIP-003 warns about it).</p>
-      <p class="rec"><b>Recommendation:</b> a for the first release; add b only if measured aborts or validation cost demand it.</p></div>
-    <div class="decision"><h3>N3. What does "Windows in production" cover?</h3>
-      <ul class="opts"><li>a. Windows Server on NTFS, same-OS clusters only</li><li>b. Any Windows edition and filesystem</li><li>c. Mixed Linux and Windows nodes in one group</li></ul>
-      <p class="rec"><b>Recommendation:</b> a, with the data directory excluded from antivirus scanning documented as a requirement (it is the likely cause of the 30 ms redb reopen, ADR 0001). Mixed clusters double the fault matrix again.</p></div>
-    <div class="decision"><h3>N4. What does the mesh prototype sync?</h3>
-      <ul class="opts"><li>a. Device ↔ server; immutable events and memory records only</li><li>b. Also device ↔ device</li><li>c. Also mutable records, with conflicts as proposals</li></ul>
-      <p class="rec"><b>Recommendation:</b> a. Tasks, leases, checkpoints and permissions stay server-authoritative in every option (DRIP-007).</p></div>
-    <div class="decision"><h3>N5. Can pilots use a build before the release gate?</h3>
-      <ul class="opts"><li>a. Yes: S1 or S2 builds on a private network, labelled unsupported, data not guaranteed across versions</li><li>b. No: pilots wait for the first release</li></ul>
-      <p class="rec"><b>Recommendation:</b> a, so PromptX and Spike feedback reaches the API before the command format is frozen.</p></div>
+  <h2>Follow-up questions, answered 14 December 2026</h2>
+  <p class="note">All five are answered. Two answers (N3, N4) differ from my recommendation; their cost is stated here and under Risks, not re-argued.</p>
+  <div class="frame">
+    <table>
+      <thead><tr><th>#</th><th>Question</th><th>Answered 14 Dec 2026</th><th>What it changes</th></tr></thead>
+      <tbody>
+        <tr><td class="id">N1</td><td>Is the security review a release blocker? Are operator calls and metrics ever reachable from the internet?</td><td><strong>Yes, a blocker:</strong> no public endpoint until an independent review of authentication, TLS and limits is done and its findings handled. Operator calls and metrics on a private interface only. (As recommended.)</td><td>Release gate; a third, private listener; a test that the public listener serves none of them. Security, Operations, Milestones.</td></tr>
+        <tr><td class="id">N2</td><td>Which isolation for interactive transactions?</td><td><strong>Serializable only.</strong> (As recommended.)</td><td>No isolation option in the API; every commit validates its read set. Transactions.</td></tr>
+        <tr><td class="id">N3</td><td>What does "Windows in production" cover?</td><td><strong>Any Windows edition and any filesystem.</strong> Mixed Linux and Windows groups were not chosen, so clusters are same-OS. (Recommendation was Windows Server on NTFS.)</td><td>A new test-matrix row and start-up report; two open points for you in the design document (Q1, Q2). Tests, Operations, release gate. <strong>Cost:</strong> hosted CI covers one cell (Windows Server, NTFS); every other cell needs machines or virtual disks we set up, and each test that touches the disk runs once per cell. FAT32 and exFAT have no file permissions, so the owner-only rule for the key file and data (decision 7, T31) cannot be enforced there, and FAT32 cannot hold a file over 4 GiB. Some cells will therefore end as "supported with a stated limit" or "refused at start", not "supported". The antivirus effect on reopen (about 30 ms, ADR 0001) is now something we must live with on any edition, not exclude by requirement.</td></tr>
+        <tr><td class="id">N4</td><td>What does the mesh prototype sync?</td><td><strong>Device ↔ server and device ↔ device;</strong> immutable events and memory records only. Tasks, leases, checkpoints and permissions stay server-authoritative. (Recommendation was device ↔ server only.)</td><td>Mesh prototype scope and its done-means. <strong>Cost:</strong> peer authentication without the server, per-peer cursors in place of one server order, tombstones kept until every peer converges, and revocation that cannot reach offline peers. Roughly twice the prototype, competing with S2 for the same people; it still cannot block S2.</td></tr>
+        <tr><td class="id">N5</td><td>Can pilots use a build before the release gate?</td><td><strong>Yes:</strong> S1 or S2 builds on a private network, labelled unsupported, data not guaranteed across versions. (As recommended.)</td><td>Pilot-build labelling and data marker. Operations, Milestones.</td></tr>
+      </tbody>
+    </table>
   </div>
+  <p>Questions the S0 design raised in turn (filesystems without permissions, network shares, one server key per cluster or per node, the system group, where authentication failures are audited, device credentials for the mesh, command-ID retention) are listed with recommendations in <code>docs/server-design.md</code>, section 14.</p>
 </section>
 
 <section id="risks">
@@ -573,7 +586,8 @@ h3.sub { font-weight: 700; }
     <li><strong>Interactive transactions (3):</strong> aborts under contention, validation repeated on every replica, larger log entries, leader-held sessions lost on failover.</li>
     <li><strong>Linux and Windows in production (8):</strong> every test layer, drill and benchmark runs twice, and the Windows server behaviour (sync, rename, antivirus) is unmeasured.</li>
     <li><strong>Internet-facing from the start (9):</strong> unreviewed authentication, TLS and limit code, and the unreviewed encryption design (T27), are reachable by anyone.</li>
-    <li><strong>Mesh beside S2 (11):</strong> competes with the replication and hardening work for the same people.</li>
+    <li><strong>Mesh beside S2 (11), with device ↔ device (N4):</strong> competes with the replication and hardening work for the same people, and the device ↔ device half roughly doubles the prototype.</li>
+    <li><strong>Any Windows edition and filesystem (N3):</strong> most of the matrix cannot run in hosted CI; filesystems without permissions cannot meet the owner-only rule; durability claims have to be made, tested and published per filesystem instead of once.</li>
     <li><strong>Several workspaces per group (12):</strong> head-of-line blocking within a group, a group failure affects all its workspaces, and moves are needed from the first release.</li>
   </ul>
   <h3 class="sub">Other risks</h3>
@@ -582,13 +596,14 @@ h3.sub { font-weight: 700; }
     <li><strong>Simulation retrofits are expensive.</strong> The I/O boundary (network, timers, disk) has to be designed for simulation in S0.</li>
     <li><strong>Memory per node.</strong> Followers keep their workspaces open; each redb handle has its own cache. How many workspaces a node can host is unknown.</li>
     <li><strong>Coarse deadlines</strong> (T10) and <strong>unreviewed leakage</strong> (T19) become internet-visible.</li>
-    <li><strong>No Linux machine yet.</strong> Every number in the project comes from one Windows workstation; CI on both OSes depends on the repository you said you would create.</li>
+    <li><strong>Linux evidence is CI only.</strong> Every measurement in the project comes from one Windows workstation. CI now runs the embedded engine on Windows, Linux and macOS, but the server spike has not run there yet.</li>
+    <li><strong>From the S0 spike:</strong> crash safety of snapshot install and purge is untested; a full copy of every workspace per snapshot will not scale; OpenRaft is pre-1.0 and changed its storage and network interfaces in 0.10; the core changes it needs are on S1's critical path. See <code>docs/server-design.md</code>, section 13.</li>
     <li><strong>Scope.</strong> The build plan still lists search, SDKs, mobile and import ahead of the server; this server is larger than DRIP-010's P5 assumed.</li>
   </ul>
 </section>
 
 <footer>
-  Sources: <code>docs/spec/DRIP-001…018.md</code> (mainly 007, 003, 008, 010, 012, 013, 016), <code>docs/threat-model.md</code>, ADRs 0001 to 0004, <code>docs/plan.html</code>, and the public API of <code>driply-core</code> at commit 9c1e854. Architecture record: <code>docs/adr/0005-server-architecture.md</code> (accepted 13 December 2026).
+  Sources: <code>docs/spec/DRIP-001…018.md</code> (mainly 007, 003, 008, 010, 012, 013, 016), <code>docs/threat-model.md</code>, ADRs 0001 to 0004, <code>docs/plan.html</code>, and the public API of <code>driply-core</code> at commit 9c1e854. Architecture record: <code>docs/adr/0005-server-architecture.md</code> (accepted 13 December 2026; N1–N5 and the S0 spike result recorded 15 December 2026). S0 design: <code>docs/server-design.md</code>.
 </footer>
 
 </main>

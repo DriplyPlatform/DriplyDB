@@ -1,0 +1,317 @@
+// DRAFT (milestone S0). Not compiled, not implemented, will change before S2.
+// Design: docs/server-design.md section 6. Decisions: docs/adr/0005-server-architecture.md.
+//
+// Rules that hold for every call and are not repeated below:
+// - The workspace comes from the bearer token, never from a request field.
+// - Values are bytes in Driply's own encoding (Value::encode).
+// - Every request carries a gRPC deadline; the server caps it.
+// - Errors use gRPC status plus an ErrorDetail with one stable code. No paths, no values.
+// - Isolation of transactions is serializable. There is no isolation option (decision N2).
+
+syntax = "proto3";
+
+package driply.v1;
+
+// ---------------------------------------------------------------------------
+// Public listener: client API
+// ---------------------------------------------------------------------------
+
+service Driply {
+  // One-shot batch: all operations in one replicated command, all or nothing.
+  rpc Execute(ExecuteRequest) returns (ExecuteResponse);
+
+  // Interactive transaction. Leader only; a follower answers NOT_LEADER with a hint.
+  rpc Begin(BeginRequest) returns (BeginResponse);
+  rpc Commit(CommitRequest) returns (CommitResponse);
+  rpc Rollback(RollbackRequest) returns (RollbackResponse);
+
+  // Reads. With `txn` set they run inside that transaction (own writes visible, read set
+  // recorded); without it they are single linearizable reads unless `stale_ok` is set.
+  rpc Get(GetRequest) returns (GetResponse);
+  rpc Scan(ScanRequest) returns (ScanResponse);
+  rpc Query(QueryRequest) returns (QueryResponse);
+  rpc Explain(QueryRequest) returns (ExplainResponse);
+  rpc Recall(RecallRequest) returns (RecallResponse);
+  rpc Context(ContextRequest) returns (ContextResponse);
+  rpc ReadStream(ReadStreamRequest) returns (ReadStreamResponse);
+  rpc Subscribe(SubscribeRequest) returns (stream Event);
+  rpc TaskGet(TaskGetRequest) returns (Task);
+  rpc CheckpointGet(CheckpointGetRequest) returns (Checkpoint);
+  rpc Info(InfoRequest) returns (InfoResponse);
+}
+
+// Stable error codes: the seven of driply-core plus three transport outcomes.
+enum Code {
+  CODE_UNSPECIFIED = 0;
+  CONFLICT = 1;
+  INVALID_INPUT = 2;
+  UNAUTHORIZED = 3;
+  QUOTA_EXHAUSTED = 4;
+  CORRUPTION = 5;
+  IO = 6;
+  CANCELLED = 7;
+  UNAVAILABLE = 8;  // retry; for a commit, retry with the same command_id
+  NOT_LEADER = 9;   // retry at `leader_hint`
+  MOVED = 10;       // workspace is owned by another group; retry at `leader_hint`
+}
+
+message ErrorDetail {
+  Code code = 1;
+  string message = 2;      // no file paths, no stored values
+  string leader_hint = 3;  // public address, when known
+}
+
+message ReadOptions {
+  bytes txn = 1;       // transaction handle from Begin; empty for a single read
+  bool stale_ok = 2;   // allow any replica to answer; ignored inside a transaction
+}
+
+// --- operations (the logical operations of a replicated command) ---
+
+message Op {
+  oneof op {
+    Put put = 1;
+    PutIf put_if = 2;
+    Delete delete = 3;
+    Append append = 4;
+    Ack ack = 5;
+    CheckpointPut checkpoint = 6;
+    TaskCreate task_create = 7;
+    TaskLease task_lease = 8;
+    TaskFinish task_finish = 9;
+    TaskReconcile task_reconcile = 10;
+    Remember remember = 11;
+    Forget forget = 12;
+  }
+}
+
+message Put { string collection = 1; string id = 2; bytes value = 3; }
+message PutIf { string collection = 1; string id = 2; uint64 expected_version = 3; bytes value = 4; }
+message Delete { string collection = 1; string id = 2; }
+message Append { string stream = 1; string event_id = 2; bytes payload = 3; }
+message Ack { string stream = 1; string consumer = 2; uint64 seq = 3; }
+message CheckpointPut { string agent = 1; uint64 expected_version = 2; bytes payload = 3; }
+message TaskCreate { string id = 1; bytes payload = 2; }
+// No time field: the leader stamps the command.
+message TaskLease { string id = 1; string worker = 2; uint64 ttl_ms = 3; bytes intent = 4; }
+message TaskFinish { string id = 1; uint64 fencing_token = 2; TaskStatus status = 3; bytes outcome = 4; }
+message TaskReconcile { string id = 1; TaskStatus status = 2; bytes outcome = 3; }
+message Remember { bytes memory_record = 1; }
+message Forget { string memory_id = 1; }
+
+enum TaskStatus {
+  TASK_STATUS_UNSPECIFIED = 0;
+  PENDING = 1;
+  LEASED = 2;
+  COMPLETED = 3;
+  FAILED = 4;
+  UNCERTAIN = 5;
+}
+
+message OpResult {
+  oneof result {
+    uint64 version = 1;          // put, put_if, checkpoint, remember
+    bool existed = 2;            // delete, forget
+    Appended appended = 3;
+    uint64 offset = 4;           // ack
+    Task task = 5;
+  }
+}
+
+message Appended { uint64 seq = 1; bool duplicate = 2; }
+
+// --- writes ---
+
+message ExecuteRequest {
+  bytes command_id = 1;   // 16 to 64 bytes, chosen by the client; a retry returns the first result
+  repeated Op ops = 2;
+}
+
+message ExecuteResponse {
+  repeated OpResult results = 1;  // one per operation, in order
+}
+
+message BeginRequest {
+  bool read_only = 1;
+}
+
+message BeginResponse {
+  bytes txn = 1;            // opaque handle, bound to this token and workspace
+  uint64 expires_in_ms = 2; // server's lifetime limit for this transaction
+}
+
+// Writes inside a transaction are sent with Commit: the client SDK buffers nothing the
+// server needs earlier, except when a later read must see them, in which case it sends
+// them with that read (`pending_ops` below).
+message CommitRequest {
+  bytes txn = 1;
+  bytes command_id = 2;     // retry an unanswered Commit with the same value
+  repeated Op ops = 3;      // operations not yet sent through `pending_ops`
+}
+
+message CommitResponse {
+  repeated OpResult results = 1;  // values assigned at apply: versions, sequences, fencing tokens
+}
+
+message RollbackRequest { bytes txn = 1; }
+message RollbackResponse {}
+
+// --- reads ---
+
+message Record { string id = 1; uint64 version = 2; bytes value = 3; }
+
+message GetRequest {
+  ReadOptions read = 1;
+  string collection = 2;
+  string id = 3;
+  repeated Op pending_ops = 4;  // transaction only: writes to buffer before this read
+}
+message GetResponse { Record record = 1; bool found = 2; }
+
+message ScanRequest {
+  ReadOptions read = 1;
+  string collection = 2;
+  string after = 3;      // exclusive; empty starts at the beginning
+  uint32 limit = 4;      // capped by the server
+  repeated Op pending_ops = 5;
+}
+message ScanResponse { repeated Record records = 1; bool more = 2; }
+
+message QueryRequest {
+  ReadOptions read = 1;
+  string text = 2;                 // DriplyQL
+  map<string, bytes> params = 3;   // values only; never spliced into the text
+  uint64 max_scan_rows = 4;        // the server may lower this, never raise it
+  repeated Op pending_ops = 5;
+}
+message QueryResponse { repeated Row rows = 1; uint64 scanned = 2; }
+message Row { string id = 1; uint64 version = 2; bytes value = 3; }
+message ExplainResponse { string plan = 1; }
+
+message RecallRequest { ReadOptions read = 1; string query = 2; string scope = 3; uint32 limit = 4; }
+message RecallResponse { repeated bytes hits = 1; }
+message ContextRequest { ReadOptions read = 1; bytes request = 2; uint32 budget_tokens = 3; }
+message ContextResponse { bytes context = 1; }
+
+message Event { uint64 seq = 1; string event_id = 2; bytes payload = 3; }
+message ReadStreamRequest { ReadOptions read = 1; string stream = 2; uint64 after = 3; uint32 limit = 4; }
+message ReadStreamResponse { repeated Event events = 1; uint64 head = 2; }
+message SubscribeRequest { string stream = 1; uint64 after = 2; }
+
+message TaskGetRequest { ReadOptions read = 1; string id = 2; }
+message Task {
+  string id = 1;
+  uint64 version = 2;
+  TaskStatus status = 3;
+  uint64 fencing_token = 4;
+  string owner = 5;
+  uint64 lease_expires_ms = 6;
+  bytes payload = 7;
+  bytes intent = 8;
+  bytes outcome = 9;
+  bool found = 10;
+}
+
+message CheckpointGetRequest { ReadOptions read = 1; string agent = 2; }
+message Checkpoint { string agent = 1; uint64 version = 2; bytes payload = 3; bool found = 4; }
+
+message InfoRequest {}
+message InfoResponse {
+  uint64 workspace = 1;         // numeric ID only (threat model T21)
+  uint64 format_version = 2;
+  bool encrypted = 3;
+  uint64 logical_bytes = 4;
+  repeated string collections = 5;
+  repeated string streams = 6;
+  string build = 7;             // includes "unsupported pilot build" for S1/S2 builds (N5)
+}
+
+// ---------------------------------------------------------------------------
+// Private listener only (decision N1): operator API. Never served on the public port.
+// ---------------------------------------------------------------------------
+
+service Admin {
+  rpc CreateWorkspace(CreateWorkspaceRequest) returns (WorkspaceInfo);
+  rpc DropWorkspace(WorkspaceRef) returns (Empty);
+  rpc ListWorkspaces(Empty) returns (ListWorkspacesResponse);
+  rpc MoveWorkspace(MoveWorkspaceRequest) returns (Empty);       // offline move
+  rpc SetQuota(SetQuotaRequest) returns (Empty);
+
+  rpc IssueToken(IssueTokenRequest) returns (IssueTokenResponse); // secret returned once
+  rpc RevokeToken(TokenRef) returns (Empty);
+  rpc ListTokens(WorkspaceRef) returns (ListTokensResponse);      // IDs and claims, never secrets
+
+  rpc Backup(BackupRequest) returns (BackupResponse);             // written on the server, not streamed out
+  rpc Rekey(WorkspaceRef) returns (Empty);
+
+  rpc ClusterStatus(Empty) returns (ClusterStatusResponse);
+  rpc AddNode(NodeRef) returns (Empty);
+  rpc RemoveNode(NodeRef) returns (Empty);
+  rpc SetClusterVersion(ClusterVersion) returns (Empty);
+
+  rpc ExportAudit(ExportAuditRequest) returns (stream AuditEntry);
+}
+
+message Empty {}
+message WorkspaceRef { uint64 workspace = 1; }
+message NodeRef { uint64 node = 1; string cluster_address = 2; }
+message TokenRef { string token_id = 1; }
+message ClusterVersion { uint32 version = 1; }
+
+message CreateWorkspaceRequest { uint64 quota_bytes = 1; }
+message WorkspaceInfo { uint64 workspace = 1; uint64 group = 2; uint64 epoch = 3; }
+message ListWorkspacesResponse { repeated WorkspaceInfo workspaces = 1; }
+message MoveWorkspaceRequest { uint64 workspace = 1; uint64 target_group = 2; }
+message SetQuotaRequest { uint64 workspace = 1; uint64 quota_bytes = 2; }
+
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  READER = 1;
+  WRITER = 2;
+  ADMIN = 3;
+  OPERATOR = 4;  // server-wide; `workspace` is ignored
+}
+
+message IssueTokenRequest {
+  uint64 workspace = 1;
+  Role role = 2;
+  repeated string agent_ids = 3;  // non-empty makes it an agent-scoped token
+  uint64 expires_at_ms = 4;       // required
+}
+message IssueTokenResponse { string token = 1; string token_id = 2; }
+message TokenClaims {
+  string token_id = 1;
+  uint64 workspace = 2;
+  Role role = 3;
+  repeated string agent_ids = 4;
+  uint64 expires_at_ms = 5;
+  bool revoked = 6;
+}
+message ListTokensResponse { repeated TokenClaims tokens = 1; }
+
+message BackupRequest { uint64 workspace = 1; string server_path = 2; }
+message BackupResponse { uint64 pairs_copied = 1; }
+
+message GroupStatus {
+  uint64 group = 1;
+  uint64 term = 2;
+  uint64 leader = 3;
+  uint64 committed_index = 4;
+  uint64 applied_index = 5;
+  uint64 snapshot_index = 6;
+  uint32 workspaces = 7;
+}
+message ClusterStatusResponse { uint32 cluster_version = 1; repeated GroupStatus groups = 2; }
+
+message ExportAuditRequest { uint64 node = 1; uint64 after_seq = 2; }  // node 0 = the replicated chain
+message AuditEntry {
+  uint64 seq = 1;
+  uint64 time_ms = 2;
+  uint64 node = 3;
+  string principal = 4;   // token ID, never the secret
+  string action = 5;
+  string target = 6;
+  string outcome = 7;
+  bytes prev_hash = 8;
+  bytes hash = 9;
+}

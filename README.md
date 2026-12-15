@@ -73,7 +73,7 @@ tested. The Unix code has not been run yet. See T31 in `docs/threat-model.md`.
 
 ### What the tests cover
 
-284 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
+295 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption; 11 are the S0 server spike in `driply-server`). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.
@@ -166,6 +166,7 @@ let out = driply_ql::run(&r, "from people | filter age > $min | count",
 | `driply-ql` | DriplyQL parser, planner, bounded executor, `explain`. |
 | `driply-cli` | The `driply` binary. |
 | `driply-bench` | DriplyBench workloads. Not linked into the runtime. |
+| `driply-server` | **S0 spike, not a server.** An OpenRaft 0.10.2 group of three in-process nodes whose state machine applies replicated commands to `driply-core` databases on redb. No network, TLS, tokens or roles. See `docs/server-design.md`. |
 
 Dependencies point toward core; core imports nothing from memory, query or CLI.
 
