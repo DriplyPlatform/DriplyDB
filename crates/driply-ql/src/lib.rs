@@ -623,7 +623,10 @@ fn read_index<'p, T: Read + ?Sized>(
             let mut unordered: Option<Vec<Row>> = first.is_truncated().then(Vec::new);
             let mut after: Option<Vec<u8>> = None;
             'group: loop {
-                let Some(p) = page(&group, after.as_deref(), 256)? else { return Ok(None) };
+                // Ask for no more entries than rows still wanted, so a small `limit` stays
+                // inside a small read bound.
+                let want = if unordered.is_some() { 256 } else { (n - c.matched).min(256) };
+                let Some(p) = page(&group, after.as_deref(), want)? else { return Ok(None) };
                 for e in &p {
                     let row = fetch(&e.id)?;
                     match &mut unordered {
@@ -637,7 +640,7 @@ fn read_index<'p, T: Read + ?Sized>(
                     }
                 }
                 match p.last() {
-                    Some(last) if p.len() == 256 => after = Some(last.key.clone()),
+                    Some(last) if p.len() as u64 == want => after = Some(last.key.clone()),
                     _ => break,
                 }
             }
@@ -657,8 +660,13 @@ fn read_index<'p, T: Read + ?Sized>(
     let mut after: Option<Vec<u8>> = None;
     let mut ids: Vec<String> = Vec::new();
     loop {
-        let Some(p) = page(&ip.range, after.as_deref(), 1000)? else { return Ok(None) };
-        let more = p.len() == 1000;
+        // With a `limit` on one value, ask for no more entries than rows still wanted.
+        let want = match plan.stop_after {
+            Some(n) if ip.range.is_single_value() => n.saturating_sub(c.matched).clamp(1, 1000),
+            _ => 1000,
+        };
+        let Some(p) = page(&ip.range, after.as_deref(), want)? else { return Ok(None) };
+        let more = p.len() as u64 == want;
         after = p.last().map(|e| e.key.clone());
         if ip.range.is_single_value() {
             for e in &p {

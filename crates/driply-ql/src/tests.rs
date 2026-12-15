@@ -296,20 +296,30 @@ fn random_pipelines_match_a_reference_model() {
             tag: tags[rnd(3) as usize],
         })
         .collect();
+    // The same data twice: plain, and with an index on each field, so every pipeline is
+    // answered by a scan and by whatever index plan the planner picks.
     let (db, _t) = db("differential");
-    db.update(|tx| {
-        for it in &items {
-            let mut m = BTreeMap::from([("tag".to_string(), Value::from(it.tag))]);
-            match it.n {
-                None => {}
-                Some(None) => drop(m.insert("n".into(), Value::Null)),
-                Some(Some(n)) => drop(m.insert("n".into(), Value::Int(n))),
+    let (indexed, _t2) = db_named("differential-ix");
+    indexed.create_index("items", "by_n", "n", &Default::default()).unwrap();
+    for db in [&db, &indexed] {
+        db.update(|tx| {
+            for it in &items {
+                let mut m = BTreeMap::from([("tag".to_string(), Value::from(it.tag))]);
+                match it.n {
+                    None => {}
+                    Some(None) => drop(m.insert("n".into(), Value::Null)),
+                    Some(Some(n)) => drop(m.insert("n".into(), Value::Int(n))),
+                }
+                tx.put("items", &it.id, &Value::Map(m))?;
             }
-            tx.put("items", &it.id, &Value::Map(m))?;
-        }
-        Ok(())
-    })
-    .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    }
+    // Declared after the data, so this one is built over existing records.
+    indexed.create_index("items", "by_tag", "tag", &Default::default()).unwrap();
+    let ri = indexed.read().unwrap();
+    let mut index_plans = 0;
     let r = db.read().unwrap();
     let ops = [("==", Cmp::Eq), ("!=", Cmp::Ne), (">", Cmp::Gt), (">=", Cmp::Ge), ("<", Cmp::Lt), ("<=", Cmp::Le)];
 
@@ -360,14 +370,19 @@ fn random_pipelines_match_a_reference_model() {
         if counting {
             text += " | count";
         }
-        let out = run(&r, &text, &Params::new(), &ExecOptions::default()).unwrap();
-        if counting {
-            assert_eq!(out.count, Some(expect.len() as u64), "{text}");
-        } else {
-            let want: Vec<&str> = expect.iter().map(|it| it.id.as_str()).collect();
-            assert_eq!(ids(&out), want, "{text}");
+        let plan = explain(&ri, &parse(&text).unwrap(), &Params::new(), &ExecOptions::default()).unwrap();
+        index_plans += usize::from(plan.contains("access: index "));
+        for (which, tx) in [("scan", &r), ("indexed", &ri)] {
+            let out = run(tx, &text, &Params::new(), &ExecOptions::default()).unwrap();
+            if counting {
+                assert_eq!(out.count, Some(expect.len() as u64), "{which}: {text}\n{plan}");
+            } else {
+                let want: Vec<&str> = expect.iter().map(|it| it.id.as_str()).collect();
+                assert_eq!(ids(&out), want, "{which}: {text}\n{plan}");
+            }
         }
     }
+    assert!(index_plans > 150, "only {index_plans} of 400 pipelines used an index");
 }
 
 /// Deterministic hostile-input check of the parser: it must return an error or a
@@ -421,4 +436,254 @@ fn parser_never_panics_on_mutated_or_random_text() {
         }
     }
     assert!(ok > 500 && err > 500, "mutations should reach both outcomes: {ok} ok, {err} err");
+}
+
+fn db_named(name: &str) -> (Db, Temp) {
+    db(name)
+}
+
+fn indexed_people(name: &str) -> (Db, Temp) {
+    let (db, t) = db(name);
+    people(&db);
+    db.create_index("people", "by_age", "age", &Default::default()).unwrap();
+    db.create_index("people", "by_name", "name", &Default::default()).unwrap();
+    (db, t)
+}
+
+#[test]
+fn explain_shows_which_index_is_used_and_how() {
+    let (db, _t) = indexed_people("explain-ix");
+    let r = db.read().unwrap();
+    let opts = ExecOptions::default();
+    let text = |s: &str| explain(&r, &parse(s).unwrap(), &Params::new(), &opts).unwrap();
+
+    let eq = text("from people | filter age == 30 | select name");
+    assert!(eq.contains("access: index by_age on field age"), "{eq}");
+    assert!(eq.contains("index range from: filter age == 30"), "{eq}");
+    assert!(eq.contains("which the index lists in id order"), "{eq}");
+
+    let range = text("from people | filter age >= 26 | filter age < 41 | limit 5");
+    assert!(range.contains("index range from: filter age >= 26"), "{range}");
+    assert!(range.contains("index range from: filter age < 41"), "{range}");
+    assert!(range.contains("collect matching ids from the index"), "{range}");
+    assert!(range.contains("stop reading after 5"), "{range}");
+
+    let count = text("from people | filter age > 26 | count");
+    assert!(count.contains("count index entries; no record is read"), "{count}");
+    assert!(count.contains("at most 0 record reads"), "{count}");
+
+    let top = text("from people | sort age desc | limit 2");
+    assert!(top.contains("access: index by_age"), "{top}");
+    assert!(top.contains("index range: the whole index"), "{top}");
+    assert!(top.contains("read records in index order (desc), stop after 2"), "{top}");
+
+    // Equality is preferred over a range on another field.
+    let both = text(r#"from people | filter age > 20 | filter name == "ann""#);
+    assert!(both.contains("access: index by_name"), "{both}");
+
+    // No index helps: `!=` a value, a sort without a limit, an unindexed field, and a
+    // filter behind a stage that is not a filter.
+    for q in [
+        "from people | filter age != 30",
+        "from people | sort age",
+        "from people | filter active == true",
+        "from people | limit 100 | filter age == 30",
+    ] {
+        assert!(text(q).contains("access: ordered scan by id"), "{q}\n{}", text(q));
+    }
+    // A point lookup still wins.
+    assert!(text(r#"from people | filter id == "p1" | filter age == 30"#).contains("point lookup"));
+}
+
+#[test]
+fn index_plans_read_fewer_records_and_give_the_scan_answer() {
+    let (plain, _t1) = db("ix-plain");
+    people(&plain);
+    let (indexed, _t2) = indexed_people("ix-indexed");
+    let (rp, ri) = (plain.read().unwrap(), indexed.read().unwrap());
+    let opts = ExecOptions::default();
+    for (q, scanned) in [
+        ("from people | filter age == 30", 2),
+        ("from people | filter age == 30 | limit 1", 1),
+        ("from people | filter age >= 30 | filter age <= 41", 3),
+        ("from people | filter age > 25 | count", 0),
+        ("from people | filter age == null", 1),
+        ("from people | filter age != null | count", 0),
+        ("from people | filter age != null | filter active == true", 4),
+        ("from people | sort age | limit 2", 2),
+        ("from people | sort age desc | limit 3", 3),
+        ("from people | filter age > 25 | sort age desc | limit 1", 1),
+        (r#"from people | filter name >= "cy" | sort name | limit 2"#, 2),
+        ("from people | filter age == 77", 0),
+    ] {
+        let (a, b) = (run(&rp, q, &Params::new(), &opts).unwrap(), run(&ri, q, &Params::new(), &opts).unwrap());
+        assert_eq!((&a.rows, a.count), (&b.rows, b.count), "{q}");
+        assert!(a.scanned == 6 || q.ends_with("== 30 | limit 1"), "{q}: the scan reads every record");
+        assert_eq!(b.scanned, scanned, "{q}: records read through the index");
+    }
+}
+
+#[test]
+fn sorted_index_reads_break_ties_by_id_and_order_long_strings_exactly() {
+    let long = |tail: &str| format!("{}{tail}", "x".repeat(driply_core::INDEX_VALUE_PREFIX_BYTES));
+    let rows: Vec<(&str, Value)> = vec![
+        ("a", Value::from(long("b"))),
+        ("b", Value::from(long("a"))),
+        ("c", Value::from(long(""))),
+        ("d", Value::from(long("b"))),
+        ("e", Value::from("x")),
+        ("f", Value::Null),
+        ("g", Value::Int(3)),
+        ("h", Value::Float(1.5)),
+        ("i", Value::List(vec![])),
+        ("j", Value::from(long("a"))),
+    ];
+    let (plain, _t1) = db("ix-ties-plain");
+    let (indexed, _t2) = db("ix-ties");
+    for db in [&plain, &indexed] {
+        for (id, v) in &rows {
+            db.put("t", id, &Value::map([("s", v.clone())])).unwrap();
+        }
+        db.put("t", "k", &Value::map([("other", Value::Int(1))])).unwrap();
+    }
+    indexed.create_index("t", "by_s", "s", &Default::default()).unwrap();
+    let (rp, ri) = (plain.read().unwrap(), indexed.read().unwrap());
+    let opts = ExecOptions::default();
+    for dir in ["asc", "desc"] {
+        for n in 0..=12 {
+            let q = format!("from t | sort s {dir} | limit {n}");
+            let (a, b) = (run(&rp, &q, &Params::new(), &opts).unwrap(), run(&ri, &q, &Params::new(), &opts).unwrap());
+            assert_eq!(ids(&a), ids(&b), "{q}");
+        }
+    }
+    let desc = run(&ri, "from t | sort s desc | limit 6", &Params::new(), &opts).unwrap();
+    assert_eq!(ids(&desc), ["i", "a", "d", "b", "j", "c"], "lists, then long strings by full value and id");
+    // Mixed types under a typed filter: the scan reports the type error, so the index is
+    // not used and the query fails the same way.
+    let q = parse(r#"from t | filter s == "x""#).unwrap();
+    let plan = explain(&ri, &q, &Params::new(), &opts).unwrap();
+    assert!(plan.contains("access: ordered scan by id") && plan.contains("note: index by_s not used"), "{plan}");
+    assert_eq!(
+        execute(&ri, &q, &Params::new(), &opts).unwrap_err(),
+        execute(&rp, &q, &Params::new(), &opts).unwrap_err()
+    );
+    // A compared string longer than the indexed prefix: rows are re-checked.
+    let (plain, _t3) = db("ix-long-plain");
+    let (indexed, _t4) = db("ix-long");
+    for db in [&plain, &indexed] {
+        for (id, v) in rows.iter().filter(|(_, v)| matches!(v, Value::Str(_))) {
+            db.put("t", id, &Value::map([("s", v.clone())])).unwrap();
+        }
+    }
+    indexed.create_index("t", "by_s", "s", &Default::default()).unwrap();
+    let (rp, ri) = (plain.read().unwrap(), indexed.read().unwrap());
+    for op in ["==", ">", ">=", "<", "<="] {
+        for tail in ["", "a", "b", "c"] {
+            for end in ["", " | count", " | limit 1"] {
+                let q = format!("from t | filter s {op} $v{end}");
+                let params = Params::from([("v".to_string(), Value::from(long(tail)))]);
+                let (a, b) = (run(&rp, &q, &params, &opts).unwrap(), run(&ri, &q, &params, &opts).unwrap());
+                assert_eq!((ids(&a), a.count), (ids(&b), b.count), "{q} with tail {tail:?}");
+                let plan = explain(&ri, &parse(&q).unwrap(), &params, &opts).unwrap();
+                assert!(plan.contains("access: index by_s"), "{plan}");
+                // Only the string of exactly the kept length is not cut.
+                assert!(tail.is_empty() || !plan.contains("no record is read"), "a cut value was counted: {plan}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_index_never_fails_where_the_scan_succeeds_and_respects_the_bound() {
+    let (db, _t) = db("ix-bound");
+    db.update(|tx| {
+        for i in 0..50 {
+            tx.put("r", &format!("k{i:02}"), &Value::map([("n", Value::Int(i % 5))]))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let scan_of = |q: &str, max: usize| {
+        let r = db.read().unwrap();
+        run(&r, q, &Params::new(), &ExecOptions { max_scan_rows: max, ..Default::default() })
+    };
+    let before: Vec<_> = [("from r | filter n > 0 | limit 1", 2), ("from r | filter n == 4 | limit 1", 5)]
+        .into_iter()
+        .map(|(q, max)| (q, max, scan_of(q, max).unwrap()))
+        .collect();
+    db.create_index("r", "by_n", "n", &Default::default()).unwrap();
+    // The scan stops after two records. The index range holds 40 entries, more than the
+    // bound, so the executor goes back to the scan instead of failing.
+    for (q, max, want) in &before {
+        assert_eq!(&scan_of(q, *max).unwrap().rows, &want.rows, "{q}");
+    }
+    // An index answers within a bound the scan would pass.
+    assert_eq!(scan_of("from r | filter n == 3", 10).unwrap().rows.len(), 10);
+    assert_eq!(scan_of("from r | filter n == 3 | count", 10).unwrap().count, Some(10));
+    assert_eq!(ids(&scan_of("from r | sort n desc | limit 2", 3).unwrap()), ["k04", "k09"]);
+    // Past the bound either way: the same error as without an index.
+    let err = scan_of("from r | filter n >= 1", 20).unwrap_err();
+    assert!(matches!(err, Error::QuotaExhausted(_)), "{err}");
+    // A deadline in the past cancels an index read too.
+    let r = db.read().unwrap();
+    let late =
+        ExecOptions { deadline: Some(Instant::now() - std::time::Duration::from_millis(1)), ..Default::default() };
+    assert!(matches!(run(&r, "from r | filter n == 3", &Params::new(), &late), Err(Error::Cancelled(_))));
+}
+
+#[test]
+fn an_index_is_used_only_once_built_and_sees_uncommitted_writes() {
+    let (db, _t) = db("ix-building");
+    people(&db);
+    db.update(|tx| tx.create_index("people", "by_age", "age", &Default::default())).unwrap();
+    let q = parse("from people | filter age == 30").unwrap();
+    let opts = ExecOptions::default();
+    let plan = |db: &Db| explain(&db.read().unwrap(), &q, &Params::new(), &opts).unwrap();
+    assert!(plan(&db).contains("ordered scan by id"), "an index still building must not be used");
+    assert_eq!(execute(&db.read().unwrap(), &q, &Params::new(), &opts).unwrap().rows.len(), 2);
+    db.build_index("people", "by_age").unwrap();
+    assert!(plan(&db).contains("access: index by_age"));
+
+    // Inside a write transaction the index already reflects that transaction's writes.
+    let mut tx = db.write().unwrap();
+    tx.put("people", "p7", &Value::map([("age", 30.into())])).unwrap();
+    tx.delete("people", "p1").unwrap();
+    tx.put("people", "p3", &Value::map([("age", 31.into())])).unwrap();
+    let out = execute(&tx, &q, &Params::new(), &opts).unwrap();
+    assert_eq!((ids(&out), out.scanned), (vec!["p7"], 1));
+    drop(tx);
+    let out = execute(&db.read().unwrap(), &q, &Params::new(), &opts).unwrap();
+    assert_eq!(ids(&out), ["p1", "p3"], "the abandoned transaction left no trace in the index");
+
+    // Dropped: back to the scan, same answer.
+    assert!(db.drop_index("people", "by_age").unwrap());
+    assert!(plan(&db).contains("ordered scan by id"));
+}
+
+#[test]
+fn the_plan_cache_parses_each_text_once_and_stays_bounded() {
+    let (db, _t) = indexed_people("plan-cache");
+    let cache = PlanCache::new(2);
+    let r = db.read().unwrap();
+    let opts = ExecOptions::default();
+    let q = "from people | filter age == $age";
+    let with = |age: i64| Params::from([("age".to_string(), Value::Int(age))]);
+    let first = cache.parse(q).unwrap();
+    assert!(Arc::ptr_eq(&first, &cache.parse(q).unwrap()), "the second request must reuse the parsed query");
+    // One cached query, different parameters each run.
+    assert_eq!(ids(&cache.run(&r, q, &with(30), &opts).unwrap()), ["p1", "p3"]);
+    assert_eq!(ids(&cache.run(&r, q, &with(41), &opts).unwrap()), ["p6"]);
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.run(&r, "from", &Params::new(), &opts).unwrap_err().code(), "invalid_input");
+    assert_eq!(cache.len(), 1, "text that does not parse is not kept");
+    // A cached query follows index changes, because the access path is chosen per run.
+    drop(r);
+    db.drop_index("people", "by_age").unwrap();
+    let r = db.read().unwrap();
+    let out = cache.run(&r, q, &with(30), &opts).unwrap();
+    assert_eq!((ids(&out), out.scanned), (vec!["p1", "p3"], 6));
+    cache.parse("from people").unwrap();
+    cache.parse("from people | count").unwrap();
+    assert!(cache.len() <= 2, "the cache never holds more than its capacity");
+    assert!(!cache.is_empty());
 }
