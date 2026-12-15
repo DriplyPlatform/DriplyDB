@@ -212,7 +212,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("driply-ffi-txn-{name}-{}.drip", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let db = Db::open(&path, Options::default()).unwrap();
-        (Arc::new(DbShared::new(db, KdfParams::default())), path)
+        (Arc::new(DbShared::new(db, KdfParams::default(), None)), path)
     }
 
     #[test]

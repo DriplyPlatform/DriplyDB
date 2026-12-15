@@ -13,6 +13,8 @@
  *
  * Exit status 0 means every step behaved as documented.
  */
+/* MSVC: fopen and snprintf are standard C; do not warn that they are "unsafe". */
+#define _CRT_SECURE_NO_WARNINGS
 #include <stdio.h>
 #include <string.h>
 
@@ -26,6 +28,13 @@ static driply_str str(const char *text) {
 }
 
 static const driply_str ABSENT = {NULL, 0};
+
+/* Progress callback for driply_import: counts the batches it is told about. */
+static void on_progress(void *user_data, const uint8_t *json, size_t len) {
+    (void)json;
+    (void)len;
+    *(int *)user_data += 1;
+}
 
 #define CHECK(cond)                                                                  \
     do {                                                                             \
@@ -45,6 +54,7 @@ int main(int argc, char **argv) {
     int32_t found = -1;
 
     CHECK(driply_abi_version() == DRIPLY_ABI_VERSION);
+    CHECK(driply_abi_minor() >= 1); /* indexes, explain and import */
     printf("DriplyDB %s, C ABI %u\n", driply_version(), (unsigned)driply_abi_version());
 
     remove(path);
@@ -79,6 +89,37 @@ int main(int argc, char **argv) {
     printf("older than 30: %s\n", (const char *)out.ptr);
     CHECK(strstr((const char *)out.ptr, "\"count\":1") != NULL);
     driply_buf_free(&out);
+
+    /* A secondary index, and the plan that uses it (ABI minor version 1). */
+    CHECK(driply_index_create(db, str("people"), str("by_age"), str("age"), ABSENT) == DRIPLY_OK);
+    CHECK(driply_explain(db, str("from people | filter age == 25"), ABSENT, ABSENT, &out) == DRIPLY_OK);
+    printf("plan: %s\n", (const char *)out.ptr);
+    CHECK(strstr((const char *)out.ptr, "by_age") != NULL);
+    driply_buf_free(&out);
+
+    /* Import a JSON Lines file, with a progress callback. */
+    {
+        char source[1024], escaped[2048], options[4096];
+        size_t i, j = 0;
+        int batches = 0;
+        FILE *file;
+        snprintf(source, sizeof source, "%s.jsonl", path);
+        file = fopen(source, "w");
+        CHECK(file != NULL);
+        fputs("{\"id\":\"cy\",\"age\":41}\n{\"id\":\"di\",\"age\":29}\n", file);
+        fclose(file);
+        for (i = 0; source[i] != 0 && j + 2 < sizeof escaped; i++) { /* JSON-escape the path */
+            if (source[i] == '\\' || source[i] == '"') escaped[j++] = '\\';
+            escaped[j++] = source[i];
+        }
+        escaped[j] = 0;
+        snprintf(options, sizeof options, "{\"source\":\"%s\",\"collection\":\"people\"}", escaped);
+        CHECK(driply_import(db, str(options), on_progress, &batches, &out) == DRIPLY_OK);
+        printf("import: %s\n", (const char *)out.ptr);
+        CHECK(batches == 1 && strstr((const char *)out.ptr, "\"inserted\":2") != NULL);
+        driply_buf_free(&out);
+        remove(source);
+    }
 
     /* Misuse comes back as an error, not a crash. */
     CHECK(driply_txn_commit(txn) == DRIPLY_INVALID_INPUT);            /* finished transaction */

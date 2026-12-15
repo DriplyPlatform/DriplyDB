@@ -119,7 +119,7 @@ and T50 to T57 in `docs/threat-model.md`):
 
 ### What the tests cover
 
-473 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
+484 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.
@@ -329,8 +329,9 @@ let out = driply_ql::run(&r, "from people | filter age > $min | count",
 
 ## Using it from other languages (C ABI and Python)
 
-`crates/driply-ffi` is a C interface to the engine (ADR 0007): 34 functions, a
-generated header (`crates/driply-ffi/include/driply.h`), a shared and a static
+`crates/driply-ffi` is a C interface to the engine (ADR 0007), version 1.1: 43
+functions (records, queries and `explain`, transactions, streams, memory, agent
+state, secondary indexes, file import with progress), a generated header (`crates/driply-ffi/include/driply.h`), a shared and a static
 library. A closed or wrong handle, a null pointer or bad text returns an error
 code; it does not crash. Values and results are JSON. Build it with
 
@@ -343,8 +344,11 @@ Use that profile, not `--release`: it lets the library catch an internal error a
 report it instead of stopping the host program. A C example is in
 `crates/driply-ffi/examples/c/smoke.c`.
 
-`sdk/python` is a Python package on top of that library (plain `ctypes`, nothing
-to compile, Python 3.9+). It is not published; see `sdk/python/README.md`.
+`sdk/python` is the Python package `driply` on top of that library (plain
+`ctypes`, Python 3.9+). Its wheels bundle the library, so installing one needs no
+Rust and no compiler: `python sdk/python/scripts/build_wheel.py` builds one for
+this machine (CI builds Windows x86_64, manylinux_2_28 x86_64, macOS arm64 and
+x86_64). **Nothing is published to PyPI**; see `sdk/python/README.md`.
 
 ```python
 import driply
@@ -359,11 +363,15 @@ with driply.open("app.drip") as db:
         db.put("people", "ada", {"age": 37}, expected_version=7)
     except driply.ConflictError:
         pass                                  # someone else changed it first
+    db.create_index("people", "by_age", "age")
+    print(db.explain("from people | filter age == 36"))   # uses by_age
+    db.import_file("more.csv", "people", types={"age": "int"})  # restartable, verified
 ```
 
 Run its tests with `uv run --project sdk/python pytest sdk/python/tests` (after
-the build above). Verified on Windows only; Linux and macOS are in CI but that job
-has not run yet. Android and iOS: the engine and the C ABI pass `cargo check` for
+the build above). Verified on Windows only, also from an installed wheel; Linux and
+macOS (tests and wheels) are in CI but those jobs have not run yet. Search is not
+in the C ABI yet (ADR 0007, section 13). Android and iOS: the engine and the C ABI pass `cargo check` for
 `aarch64-linux-android` and `aarch64-apple-ios`; nothing has been linked or run
 on a device.
 ## MCP server (read-only, for AI agents)
@@ -675,8 +683,8 @@ reserved the space. Same caveat as above: one uncontrolled Windows workstation.
   the `search` stage in DriplyQL, vector candidates in memory recall, a real embedding model
   (the caller supplies vectors), the Grephi adapter, and the 1M-document milestone.
 - Server, replication, sync (DRIP-007, DRIP-013).
-- FFI, Flutter/Kotlin/Swift SDKs, Android/iOS builds (DRIP-011). Python and
-  TypeScript SDKs.
+- Flutter/Kotlin/Swift and TypeScript SDKs, Android/iOS builds (DRIP-011). Search
+  through the C ABI and the Python SDK. Published Python wheels (built, not uploaded).
 - SQL, MCP, Redis and PostgreSQL adapters (DRIP-012).
 - Authentication and an audit log (DRIP-008, DRIP-016). The host process is fully
   trusted. Encryption at rest exists with limits, see above and ADR 0003: IDs and

@@ -39,6 +39,9 @@ fn every_data_call(handle: u64) -> Vec<(&'static str, i32)> {
             ("task_lease", driply_task_lease(handle, id, s("w"), 10, 0, v, &mut buf)),
             ("task_finish", driply_task_finish(handle, id, 1, s("failed"), v, &mut buf)),
             ("task_reconcile", driply_task_reconcile(handle, id, s("failed"), v, &mut buf)),
+            ("index_list", driply_index_list(handle, c, &mut buf)),
+            ("index_verify", driply_index_verify(handle, NONE, &mut buf)),
+            ("explain", driply_explain(handle, s("from c | count"), NONE, NONE, &mut buf)),
         ]
     };
     assert!(buf.ptr.is_null(), "a failed call must not hand out a buffer");
@@ -46,8 +49,11 @@ fn every_data_call(handle: u64) -> Vec<(&'static str, i32)> {
 }
 
 fn database_only_calls(handle: u64, tmp: &Tmp) -> Vec<(&'static str, i32)> {
-    let (mut buf, mut n, mut txn) = (empty_buf(), 0u64, 0u64);
+    let (mut buf, mut n, mut txn, mut flag) = (empty_buf(), 0u64, 0u64, 0);
     let dest = tmp.file("never-written.drip");
+    let source = tmp.file("rows.jsonl");
+    std::fs::write(&source, "{\"id\":\"a\"}\n").unwrap();
+    let import = serde_json::json!({"source": source, "collection": "c"}).to_string();
     // SAFETY: every pointer is valid for the length of its call.
     let codes = unsafe {
         vec![
@@ -55,6 +61,11 @@ fn database_only_calls(handle: u64, tmp: &Tmp) -> Vec<(&'static str, i32)> {
             ("backup", driply_backup(handle, s(&dest), &mut n)),
             ("backup_with_key", driply_backup_with_key(handle, s(&dest), DRIPLY_KEY_NONE, NONE, &mut n)),
             ("txn_begin", driply_txn_begin(handle, 0, &mut txn)),
+            ("index_create", driply_index_create(handle, s("c"), s("i"), s("f"), NONE)),
+            ("index_build", driply_index_build(handle, s("c"), s("i"))),
+            ("index_drop", driply_index_drop(handle, s("c"), s("i"), &mut flag)),
+            ("import", driply_import(handle, s(&import), None, std::ptr::null_mut(), &mut buf)),
+            ("import_dry_run", driply_import_dry_run(handle, s(&import), &mut buf)),
             ("close", driply_close(handle)),
         ]
     };
@@ -359,4 +370,132 @@ fn closing_while_other_threads_are_calling_is_safe() {
         let db = open(&tmp.file(&format!("{round}.drip")));
         ok(driply_close(db));
     }
+}
+
+/// The functions added in ABI minor version 1: null pointers, bad text, bad JSON,
+/// oversized input and the mistakes particular to indexes and import.
+#[test]
+fn index_explain_and_import_refuse_bad_arguments() {
+    let tmp = Tmp::new("minor1");
+    let db = open(&tmp.file("a.drip"));
+    put(db, "c", "a", r#"{"n":1}"#);
+    let source = tmp.file("rows.jsonl");
+    std::fs::write(&source, "{\"id\":\"x\",\"n\":1}\n").unwrap();
+    let import = serde_json::json!({"source": source, "collection": "imported"}).to_string();
+    let null_with_len = DriplyStr { ptr: std::ptr::null(), len: 5 };
+    let (bad, cut) = (b(&[b'a', 0xFF, b'z']), b(&"é".as_bytes()[..1]));
+    let small = b"12345678";
+    let huge = DriplyStr { ptr: small.as_ptr(), len: usize::MAX };
+    let mut buf = empty_buf();
+    // SAFETY: the wrong pointers and lengths are the point of the test; the
+    // library must refuse them without reading through them.
+    unsafe {
+        // Required outputs missing.
+        expect_err(driply_index_list(db, NONE, NULL_BUF), DRIPLY_INVALID_INPUT);
+        expect_err(driply_index_verify(db, NONE, NULL_BUF), DRIPLY_INVALID_INPUT);
+        expect_err(driply_explain(db, s("from c"), NONE, NONE, NULL_BUF), DRIPLY_INVALID_INPUT);
+        expect_err(driply_import(db, s(&import), None, std::ptr::null_mut(), NULL_BUF), DRIPLY_INVALID_INPUT);
+        expect_err(driply_import_dry_run(db, s(&import), NULL_BUF), DRIPLY_INVALID_INPUT);
+        // Nothing was imported when the report could not be returned.
+        assert!(get(db, "imported", "x").is_none());
+
+        // Required text missing, or a null pointer with a length.
+        for missing in [NONE, null_with_len] {
+            expect_err(driply_index_create(db, missing, s("i"), s("n"), NONE), DRIPLY_INVALID_INPUT);
+            expect_err(driply_index_create(db, s("c"), missing, s("n"), NONE), DRIPLY_INVALID_INPUT);
+            expect_err(driply_index_create(db, s("c"), s("i"), missing, NONE), DRIPLY_INVALID_INPUT);
+            expect_err(driply_index_build(db, missing, s("i")), DRIPLY_INVALID_INPUT);
+            expect_err(driply_index_drop(db, s("c"), missing, NULL_I32), DRIPLY_INVALID_INPUT);
+            expect_err(driply_explain(db, missing, NONE, NONE, &mut buf), DRIPLY_INVALID_INPUT);
+            expect_err(driply_import(db, missing, None, std::ptr::null_mut(), &mut buf), DRIPLY_INVALID_INPUT);
+            expect_err(driply_import_dry_run(db, missing, &mut buf), DRIPLY_INVALID_INPUT);
+        }
+        expect_err(driply_index_create(db, s("c"), s("i"), s("n"), null_with_len), DRIPLY_INVALID_INPUT);
+        expect_err(driply_index_list(db, null_with_len, &mut buf), DRIPLY_INVALID_INPUT);
+
+        // Invalid UTF-8 and oversized input in every text argument.
+        for wrong in [bad, cut, huge] {
+            expect_err(driply_index_create(db, wrong, s("i"), s("n"), NONE), DRIPLY_INVALID_INPUT);
+            expect_err(driply_index_create(db, s("c"), wrong, s("n"), NONE), DRIPLY_INVALID_INPUT);
+            expect_err(driply_index_create(db, s("c"), s("i"), wrong, NONE), DRIPLY_INVALID_INPUT);
+            expect_err(driply_index_create(db, s("c"), s("i"), s("n"), wrong), DRIPLY_INVALID_INPUT);
+            expect_err(driply_index_build(db, s("c"), wrong), DRIPLY_INVALID_INPUT);
+            expect_err(driply_index_drop(db, wrong, s("i"), NULL_I32), DRIPLY_INVALID_INPUT);
+            expect_err(driply_index_list(db, wrong, &mut buf), DRIPLY_INVALID_INPUT);
+            expect_err(driply_index_verify(db, wrong, &mut buf), DRIPLY_INVALID_INPUT);
+            expect_err(driply_explain(db, wrong, NONE, NONE, &mut buf), DRIPLY_INVALID_INPUT);
+            expect_err(driply_explain(db, s("from c"), wrong, NONE, &mut buf), DRIPLY_INVALID_INPUT);
+            expect_err(driply_explain(db, s("from c"), NONE, wrong, &mut buf), DRIPLY_INVALID_INPUT);
+            expect_err(driply_import(db, wrong, None, std::ptr::null_mut(), &mut buf), DRIPLY_INVALID_INPUT);
+            expect_err(driply_import_dry_run(db, wrong, &mut buf), DRIPLY_INVALID_INPUT);
+        }
+
+        // Invalid or misspelt JSON options.
+        for options in ["", "{", "[1]", "5", r#"{"bild":false}"#, r#"{"build":"no"}"#] {
+            expect_err(driply_index_create(db, s("c"), s("i"), s("n"), s(options)), DRIPLY_INVALID_INPUT);
+        }
+        expect_err(driply_explain(db, s("from c"), s("[1]"), NONE, &mut buf), DRIPLY_INVALID_INPUT);
+        expect_err(driply_explain(db, s("from c"), NONE, s(r#"{"colour":1}"#), &mut buf), DRIPLY_INVALID_INPUT);
+        expect_err(driply_explain(db, s("from c | nonsense"), NONE, NONE, &mut buf), DRIPLY_INVALID_INPUT);
+        for options in [
+            "{",
+            "[]",
+            r#"{"collection":"imported"}"#,
+            r#"{"source":"x"}"#,
+            r#"{"source":"x","collection":"imported","conflict":"maybe"}"#,
+            r#"{"source":"x","collection":"imported","speed":"fast"}"#,
+        ] {
+            let message =
+                expect_err(driply_import(db, s(options), None, std::ptr::null_mut(), &mut buf), DRIPLY_INVALID_INPUT);
+            assert!(!message.is_empty());
+            assert!(buf.ptr.is_null(), "no report for options that could not be read");
+            expect_err(driply_import_dry_run(db, s(options), &mut buf), DRIPLY_INVALID_INPUT);
+        }
+
+        // Engine refusals keep the engine's codes.
+        expect_err(driply_index_create(db, s("c"), s("bad name!"), s("n"), NONE), DRIPLY_INVALID_INPUT);
+        expect_err(driply_index_create(db, s("c"), s("by_id"), s("id"), NONE), DRIPLY_INVALID_INPUT);
+        expect_err(driply_index_build(db, s("c"), s("no_such_index")), DRIPLY_INVALID_INPUT);
+        let missing_file =
+            serde_json::json!({"source": tmp.file("absent.jsonl"), "collection": "imported"}).to_string();
+        let code = driply_import(db, s(&missing_file), None, std::ptr::null_mut(), &mut buf);
+        assert_ne!(code, DRIPLY_OK);
+        driply_buf_free(&mut buf);
+        let bad_collection = serde_json::json!({"source": source, "collection": "bad name!"}).to_string();
+        let code = driply_import(db, s(&bad_collection), None, std::ptr::null_mut(), &mut buf);
+        expect_err(code, DRIPLY_INVALID_INPUT);
+        driply_buf_free(&mut buf);
+    }
+    // None of the refused calls declared an index or imported a row.
+    let mut buf = empty_buf();
+    // SAFETY: as above.
+    ok(unsafe { driply_index_list(db, NONE, &mut buf) });
+    assert_eq!(take(&mut buf), serde_json::json!({"indexes": []}));
+    assert!(get(db, "imported", "x").is_none());
+    ok(driply_close(db));
+}
+
+/// An import (or index build) waits for the single writer like any write. When the
+/// same thread holds a transaction, the wait ends at that transaction's idle
+/// timeout instead of hanging forever.
+#[test]
+fn an_import_behind_a_forgotten_transaction_waits_for_its_timeout_not_forever() {
+    let tmp = Tmp::new("import-behind-txn");
+    let db = open(&tmp.file("a.drip"));
+    let source = tmp.file("rows.jsonl");
+    std::fs::write(&source, "{\"id\":\"x\"}\n").unwrap();
+    let import = serde_json::json!({"source": source, "collection": "c"}).to_string();
+    let mut txn = 0;
+    // SAFETY: valid arguments.
+    ok(unsafe { driply_txn_begin(db, 300, &mut txn) });
+    put(txn, "c", "from_txn", "1");
+    let mut buf = empty_buf();
+    let started = std::time::Instant::now();
+    // SAFETY: valid arguments.
+    ok(unsafe { driply_import(db, s(&import), None, std::ptr::null_mut(), &mut buf) });
+    assert!(started.elapsed() >= std::time::Duration::from_millis(250));
+    assert_eq!(take(&mut buf)["inserted"], 1);
+    expect_err(driply_txn_commit(txn), DRIPLY_CANCELLED);
+    assert!(get(db, "c", "from_txn").is_none() && get(db, "c", "x").is_some());
+    ok(driply_close(db));
 }

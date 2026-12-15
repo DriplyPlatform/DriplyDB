@@ -10,11 +10,21 @@
             tx.append("audit", "evt-1", {"added": "bob"})
         for row in db.query("from people | filter age > $min", {"min": 30}).rows:
             print(row.id, row.fields)
+        db.create_index("people", "by_age", "age")   # queries on age use it
+        db.import_file("more_people.jsonl", "people")  # restartable, verified
 
 This package is a thin layer over the DriplyDB C library (``driply_ffi``), loaded
 with ctypes. See ``sdk/python/README.md`` for how the library is found.
 """
 
+from ._admin import (
+    ImportProgress,
+    ImportReport,
+    IndexCheck,
+    IndexInfo,
+    IndexReport,
+    RejectedRow,
+)
 from ._db import (
     Appended,
     Checkpoint,
@@ -31,7 +41,7 @@ from ._db import (
     Transaction,
     open,
 )
-from ._native import ABI_VERSION, library_version
+from ._native import ABI_MINOR, ABI_VERSION, library_abi, library_version
 from ._values import Value
 from .errors import (
     CancelledError,
@@ -46,9 +56,16 @@ from .errors import (
     UnauthorizedError,
 )
 
-__version__ = "0.2.0a0"
+try:
+    from importlib.metadata import PackageNotFoundError as _NotInstalled
+    from importlib.metadata import version as _installed_version
+
+    __version__ = _installed_version("driply")
+except _NotInstalled:  # imported straight from a source folder, without installing
+    __version__ = "0+unknown"
 
 __all__ = [
+    "ABI_MINOR",
     "ABI_VERSION",
     "Appended",
     "CancelledError",
@@ -59,6 +76,11 @@ __all__ = [
     "DriplyError",
     "Event",
     "Hit",
+    "ImportProgress",
+    "ImportReport",
+    "IndexCheck",
+    "IndexInfo",
+    "IndexReport",
     "Info",
     "InternalError",
     "InvalidInputError",
@@ -68,12 +90,14 @@ __all__ = [
     "QuotaExhaustedError",
     "Recall",
     "Record",
+    "RejectedRow",
     "Row",
     "StorageIOError",
     "Task",
     "Transaction",
     "UnauthorizedError",
     "Value",
+    "library_abi",
     "library_version",
     "open",
 ]

@@ -159,7 +159,7 @@ footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--li
   <h2>Where we are</h2>
   <div class="tiles">
     <div class="tile"><b>7</b><span>crates built, release build clean</span></div>
-    <div class="tile"><b>473</b><span>automated tests, all passing (every backend)</span></div>
+    <div class="tile"><b>484</b><span>automated tests, all passing (every backend)</span></div>
     <div class="tile"><b>5 of 18</b><span>specs with working code (DRIP-001 to 005)</span></div>
     <div class="tile"><b>0 of 6</b><span>phases with every exit gate met</span></div>
   </div>
@@ -233,7 +233,7 @@ footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--li
       <ul>
         <li class="y">Token-budgeted context with provenance</li>
         <li class="n">Subscriptions</li>
-        <li class="n">Python SDK</li>
+        <li class="h">Python SDK <code>driply</code> with indexes, explain and import; wheels bundling the library built (Windows verified, Linux and macOS in CI, not yet run); not published</li>
         <li class="n">Public benchmark beta with published scripts and raw results</li>
         <li class="n">Mobile packaging, encryption review, device benchmarks</li>
       </ul>
@@ -288,8 +288,8 @@ footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--li
           <td>Alpha scope from the v1.2 sequencing.</td>
           <td>ADRs for every open decision. Owners. License audit. Pilots with PromptX, Spike and Grephi.</td></tr>
         <tr><td class="id">DRIP-011<br>Mobile and edge</td><td><span class="pill part">started</span></td>
-          <td><code>driply-ffi</code>: a versioned C ABI (34 functions, generated header, shared and static library; ADR 0007) with 44 tests, misuse included, also run under the address sanitizer. A Python SDK over it (<code>sdk/python</code>, 40 tests). All verified on Windows only. The engine and the ABI pass <code>cargo check</code> for Android and iOS ARM64; that is a type-check, not a build.</td>
-          <td>Linked Android and iOS libraries (NDK, Xcode). Linux and macOS runs of the ABI and Python tests (CI job written, not yet run). Flutter, Kotlin and Swift SDKs. Lifecycle, memory-pressure and battery tests on real devices. OS keystore integration.</td></tr>
+          <td><code>driply-ffi</code>: a versioned C ABI, version 1.1 (43 functions: records, queries and <code>explain</code>, transactions, streams, memory, agent state, secondary indexes, data import with progress; generated header, shared and static library; ADR 0007) with 55 tests, misuse included for every function; the 1.0 tests also ran under the address sanitizer. A Python SDK over it (<code>sdk/python</code>, package <code>driply</code>, 62 tests) and wheels that bundle the library (Windows x86_64, manylinux_2_28 x86_64, macOS arm64 and x86_64), each tested after installing it into a clean environment. Verified on Windows only; nothing published. The engine and the ABI pass <code>cargo check</code> for Android and iOS ARM64; that is a type-check, not a build.</td>
+          <td>Linked Android and iOS libraries (NDK, Xcode). Linux and macOS runs of the ABI, Python tests and wheel builds (CI jobs written, not yet run). Search in the C ABI (waits for the search API to settle). Publishing the wheels (owner decision). Flutter, Kotlin and Swift SDKs. Lifecycle, memory-pressure and battery tests on real devices. OS keystore integration.</td></tr>
         <tr><td class="id">DRIP-012<br>Compatibility</td><td><span class="pill none">not started</span></td><td>Nothing.</td><td>SQL subset. Read-only MCP tools. Later Redis and PostgreSQL wire protocols.</td></tr>
         <tr><td class="id">DRIP-011<br>Mobile and edge</td><td><span class="pill none">not started</span></td>
           <td>Nothing. The core is pure Rust with no C dependency, which should help cross-compilation, but that is untested.</td>
@@ -342,7 +342,7 @@ footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--li
     <li><h3>Search</h3><span class="tag">DRIP-005, 006 · P3</span>
       <p><strong>Done so far:</strong> optional <code>driply-search</code> crate with Tantivy and USearch, outbox-driven index worker with watermark and lag reporting, hybrid queries with a database re-check, 100k document measurements (ADR 0008). <strong>Left:</strong> wire the <code>search</code> stage into DriplyQL and vector candidates into recall, a real embedding model, the Grephi adapter, the 1M document milestone.</p></li>
     <li><h3>SDKs and mobile</h3><span class="tag">DRIP-011 · P1–P4 mobile track</span>
-      <p><strong>Done:</strong> <code>driply-ffi</code> with a versioned C ABI and a Python SDK (ADR 0007), tested on Windows; Android and iOS ARM64 type-checks in CI. <strong>Left:</strong> real Android and iOS library builds, Flutter SDK, then Kotlin and Swift. Device tests need physical hardware and an iOS signing setup.</p></li>
+      <p><strong>Done:</strong> <code>driply-ffi</code> with a versioned C ABI (1.1: indexes, explain, import) and a Python SDK with installable wheels (ADR 0007), tested on Windows; Android and iOS ARM64 type-checks in CI. <strong>Left:</strong> real Android and iOS library builds, Flutter SDK, then Kotlin and Swift. Device tests need physical hardware and an iOS signing setup.</p></li>
     <li><h3>Security baseline, import, read-only Studio</h3><span class="tag">DRIP-008, 016, 017, 018</span>
       <p>Encryption at rest is built (needs an independent review). JSON, CSV and SQLite import. A read-only local Studio is built (<code>driply-studio</code>, redb files only); it uses the Rust core directly rather than an SDK. This is the set the v1.2 sequencing places right after the core gates.</p></li>
     <li><h3>Server</h3><span class="tag">DRIP-007, 012 · P5</span>

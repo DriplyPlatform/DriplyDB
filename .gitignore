@@ -7,3 +7,8 @@ bench-results.json
 /fuzz/target
 /fuzz/corpus
 /fuzz/artifacts
+
+# Python: wheels built by sdk/python/scripts/build_wheel.py, virtual environments, caches
+/dist
+.venv/
+__pycache__/

@@ -21,6 +21,8 @@ pub(crate) struct DbShared {
     state: Mutex<DbState>,
     /// Key-derivation cost this database was opened with; reused for backups.
     pub kdf: KdfParams,
+    /// Storage quota this database was opened with; an import dry run checks against it.
+    pub quota_bytes: Option<u64>,
 }
 
 #[derive(Default)]
@@ -40,8 +42,8 @@ fn closed() -> Fail {
 }
 
 impl DbShared {
-    pub fn new(db: Db, kdf: KdfParams) -> DbShared {
-        DbShared { db: RwLock::new(Some(db)), state: Mutex::new(DbState::default()), kdf }
+    pub fn new(db: Db, kdf: KdfParams, quota_bytes: Option<u64>) -> DbShared {
+        DbShared { db: RwLock::new(Some(db)), state: Mutex::new(DbState::default()), kdf, quota_bytes }
     }
 
     /// Run `f` with the open database.

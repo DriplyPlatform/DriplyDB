@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 
 class DriplyError(Exception):
     """Base class. ``code`` is the stable name of the error ("conflict", ...)."""
 
     code: str = "unknown"
+    #: Set by ``Database.import_file`` and ``import_dry_run``: the ``ImportReport`` of
+    #: what was done before the error (None when nothing was reported).
+    report: Any = None
 
     def __init__(self, message: str, code: str | None = None) -> None:
         super().__init__(message)

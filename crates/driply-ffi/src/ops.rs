@@ -8,7 +8,7 @@ use crate::txn::{Out, ReadJob, Txn, WriteJob};
 use driply_core::{
     now_ms, BackendKind, Db, Durability, Encryption, KdfParams, KeySource, Options, StateRead, StreamRead, TaskStatus,
 };
-use driply_ql::ExecOptions;
+use driply_ql::{ExecOptions, Params};
 use driply_types::{Error, Value};
 use serde_json::json;
 use std::sync::Arc;
@@ -32,7 +32,7 @@ impl Target {
         })
     }
 
-    fn read(&self, job: ReadJob) -> Result<Out, Fail> {
+    pub(crate) fn read(&self, job: ReadJob) -> Result<Out, Fail> {
         match self {
             Target::Db(shared) => shared.with_db(|db| Ok(job(&db.read()?)?)),
             // Inside a transaction, reads see its own uncommitted writes.
@@ -118,8 +118,9 @@ fn parse_options(text: Option<&str>) -> Result<(Options, KdfParams), Error> {
 pub(crate) fn open(path: &str, options: Option<&str>, key: Option<KeySource>) -> Result<u64, Fail> {
     let (mut options, kdf) = parse_options(options)?;
     options.encryption = key.map(|key| Encryption { key, kdf });
+    let quota = options.quota_bytes;
     let db = Db::open(path, options)?;
-    Ok(registry::insert(Entry::Db(Arc::new(DbShared::new(db, kdf)))))
+    Ok(registry::insert(Entry::Db(Arc::new(DbShared::new(db, kdf, quota)))))
 }
 
 pub(crate) fn close(handle: u64) -> Result<(), Fail> {
@@ -200,7 +201,8 @@ pub(crate) fn scan(target: &Target, collection: String, after: Option<String>, l
     }))
 }
 
-pub(crate) fn query(target: &Target, text: String, params: Option<&str>, options: Option<&str>) -> Result<Out, Fail> {
+/// Query parameters and options, shared by `query` and `explain`.
+pub(crate) fn query_inputs(params: Option<&str>, options: Option<&str>) -> Result<(Params, ExecOptions), Fail> {
     let params = Fields::parse("query parameters", params)?.into_values()?;
     let mut f = Fields::parse("query options", options)?;
     let mut opts = ExecOptions::default();
@@ -212,6 +214,11 @@ pub(crate) fn query(target: &Target, text: String, params: Option<&str>, options
     }
     opts.allowed_collections = f.strings("allowed_collections")?;
     f.finish()?;
+    Ok((params, opts))
+}
+
+pub(crate) fn query(target: &Target, text: String, params: Option<&str>, options: Option<&str>) -> Result<Out, Fail> {
+    let (params, opts) = query_inputs(params, options)?;
     target.read(Box::new(move |r| {
         let out = driply_ql::run(r, &text, &params, &opts)?;
         Ok(Out::data(json::to_bytes(&json::query_output(&out))))

@@ -81,7 +81,11 @@ fn the_header_declares_every_exported_function_and_no_other() {
         function_names(&header, " ").into_iter().chain(function_names(&header, "*")).collect();
     assert!(exported.len() >= 30, "found only {} exported functions; the scan is broken", exported.len());
     assert_eq!(exported, declared);
-    assert!(source.matches("extern \"C\" fn").count() == exported.len(), "an extern \"C\" fn lacks #[no_mangle]");
+    // Every function defined `extern "C"` is exported (a callback type such as
+    // `driply_progress_fn` names `extern "C" fn` too, but is not a definition).
+    let defined =
+        source.lines().filter(|l| l.trim_start().starts_with("pub ") && l.contains("extern \"C\" fn ")).count();
+    assert_eq!(defined, exported.len(), "an extern \"C\" fn lacks #[no_mangle]");
 }
 
 #[test]
@@ -89,6 +93,7 @@ fn the_header_states_the_abi_version_and_the_seven_error_codes() {
     let header = std::fs::read_to_string(crate_dir().join("include").join("driply.h")).unwrap();
     for (name, value) in [
         ("DRIPLY_ABI_VERSION", i64::from(driply_ffi::DRIPLY_ABI_VERSION)),
+        ("DRIPLY_ABI_MINOR", i64::from(driply_ffi::DRIPLY_ABI_MINOR)),
         ("DRIPLY_OK", 0),
         ("DRIPLY_CONFLICT", 1),
         ("DRIPLY_INVALID_INPUT", 2),
@@ -102,4 +107,5 @@ fn the_header_states_the_abi_version_and_the_seven_error_codes() {
         assert!(header.contains(&format!("#define {name} {value}\n")), "{name} must be {value} in the header");
     }
     assert_eq!(driply_ffi::driply_abi_version(), driply_ffi::DRIPLY_ABI_VERSION);
+    assert_eq!(driply_ffi::driply_abi_minor(), driply_ffi::DRIPLY_ABI_MINOR);
 }

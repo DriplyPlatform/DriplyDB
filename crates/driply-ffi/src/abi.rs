@@ -13,10 +13,11 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub use crate::error::{
-    DRIPLY_ABI_VERSION, DRIPLY_CANCELLED, DRIPLY_CONFLICT, DRIPLY_CORRUPTION, DRIPLY_INTERNAL, DRIPLY_INVALID_INPUT,
-    DRIPLY_IO, DRIPLY_OK, DRIPLY_QUOTA_EXHAUSTED, DRIPLY_UNAUTHORIZED,
+    DRIPLY_ABI_MINOR, DRIPLY_ABI_VERSION, DRIPLY_CANCELLED, DRIPLY_CONFLICT, DRIPLY_CORRUPTION, DRIPLY_INTERNAL,
+    DRIPLY_INVALID_INPUT, DRIPLY_IO, DRIPLY_OK, DRIPLY_QUOTA_EXHAUSTED, DRIPLY_UNAUTHORIZED,
 };
 
+use crate::admin;
 use crate::error::{code_name, Fail};
 use crate::json::parse_value;
 use crate::ops::{self, BackupKey, Target};
@@ -24,7 +25,7 @@ use crate::txn::Out;
 use driply_core::{KeySource, Secret};
 use driply_types::Value;
 use std::cell::RefCell;
-use std::ffi::{c_char, CString};
+use std::ffi::{c_char, c_void, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// Longest single input (a path, name, JSON text or key), in bytes. Longer inputs
@@ -203,6 +204,15 @@ unsafe fn key_source(kind: i32, key: DriplyStr) -> Result<Option<KeySource>, Fai
 #[no_mangle]
 pub extern "C" fn driply_abi_version() -> u32 {
     DRIPLY_ABI_VERSION
+}
+
+/// The minor ABI version this library implements (`DRIPLY_ABI_MINOR` at build
+/// time). It grows when functions are added; a caller that needs a function from
+/// minor version N checks that this is at least N. Added in minor version 1: a
+/// library without this function is minor version 0.
+#[no_mangle]
+pub extern "C" fn driply_abi_minor() -> u32 {
+    DRIPLY_ABI_MINOR
 }
 
 /// The DriplyDB version, for example "0.2.0-alpha". A static zero-terminated
@@ -837,6 +847,225 @@ pub unsafe extern "C" fn driply_task_reconcile(
         let out = ops::task_finish(&Target::of(target)?, id, None, status, outcome)?;
         unsafe { give(out, out_json, std::ptr::null_mut()) };
         Ok(())
+    })
+}
+
+// --- secondary indexes (ABI minor version 1) --------------------------------
+//
+// Creating, building and dropping an index take a database handle, not a
+// transaction: they work in batches, each its own transaction, so other writers
+// get their turn and an interruption loses at most one batch (ADR 0006).
+
+/// Declare an index called `name` on `field` of `collection` and build it over the
+/// records already there; returns when queries can use it. `DRIPLY_CONFLICT` if the
+/// name is taken or the field already has an index.
+///
+/// `options_json` is optional: `build` (bool, default true; false only declares the
+/// index, which writes then maintain but queries do not use until
+/// `driply_index_build` finishes it) and `reveal_values_in_encrypted_file`.
+///
+/// On an ENCRYPTED database the call is refused unless `options_json` holds
+/// `"reveal_values_in_encrypted_file": true`. An index stores the indexed values (the
+/// first 64 bytes of long strings) in storage keys, which encryption does not cover:
+/// anyone who can read the file can read them. Set it only for fields where that is
+/// acceptable.
+#[no_mangle]
+pub unsafe extern "C" fn driply_index_create(
+    db: DriplyHandle,
+    collection: DriplyStr,
+    name: DriplyStr,
+    field: DriplyStr,
+    options_json: DriplyStr,
+) -> i32 {
+    call(|| {
+        let collection = unsafe { text(collection, "collection") }?;
+        let name = unsafe { text(name, "name") }?;
+        let field = unsafe { text(field, "field") }?;
+        let options = unsafe { opt_text(options_json, "options_json") }?;
+        admin::index_create(db, collection, name, field, options)
+    })
+}
+
+/// Finish building an index, from wherever an earlier build stopped (a crash, or
+/// `"build": false`). Does nothing for an index that is already ready.
+#[no_mangle]
+pub unsafe extern "C" fn driply_index_build(db: DriplyHandle, collection: DriplyStr, name: DriplyStr) -> i32 {
+    call(|| {
+        let collection = unsafe { text(collection, "collection") }?;
+        let name = unsafe { text(name, "name") }?;
+        admin::index_build(db, collection, name)
+    })
+}
+
+/// Remove an index and all its entries. Writes 1 to `out_existed` (which may be
+/// null) if it existed. If interrupted, the index stays in the "dropping" state,
+/// unused, and calling this again finishes the job.
+#[no_mangle]
+pub unsafe extern "C" fn driply_index_drop(
+    db: DriplyHandle,
+    collection: DriplyStr,
+    name: DriplyStr,
+    out_existed: *mut i32,
+) -> i32 {
+    call(|| {
+        let collection = unsafe { text(collection, "collection") }?;
+        let name = unsafe { text(name, "name") }?;
+        let existed = admin::index_drop(db, collection, name)?;
+        if !out_existed.is_null() {
+            // SAFETY: not null; the caller promises it is writable.
+            unsafe { out_existed.write(i32::from(existed)) };
+        }
+        Ok(())
+    })
+}
+
+/// List indexes: `{"indexes": [{"collection", "name", "field", "state"}, ...]}`,
+/// where `state` is "building", "ready" or "dropping". `collection` is optional:
+/// without it, the indexes of every collection.
+#[no_mangle]
+pub unsafe extern "C" fn driply_index_list(
+    target: DriplyHandle,
+    collection: DriplyStr,
+    out_json: *mut DriplyBuf,
+) -> i32 {
+    call(|| {
+        unsafe { init(out_json, EMPTY, "out_json") }?;
+        let collection = unsafe { opt_text(collection, "collection") }?.map(str::to_string);
+        let out = admin::index_list(&Target::of(target)?, collection)?;
+        unsafe { give(out, out_json, std::ptr::null_mut()) };
+        Ok(())
+    })
+}
+
+/// Check indexes against their records, in one snapshot: `{"ok": true when every
+/// index is consistent, "indexes": [{"collection", "name", "state", "consistent",
+/// "records", "entries", "missing", "stale", "examples"}, ...]}`. An inconsistent
+/// index is reported, not an error. `collection` is optional: without it, every
+/// collection. Reads every record of the collections checked.
+#[no_mangle]
+pub unsafe extern "C" fn driply_index_verify(
+    target: DriplyHandle,
+    collection: DriplyStr,
+    out_json: *mut DriplyBuf,
+) -> i32 {
+    call(|| {
+        unsafe { init(out_json, EMPTY, "out_json") }?;
+        let collection = unsafe { opt_text(collection, "collection") }?.map(str::to_string);
+        let out = admin::index_verify(&Target::of(target)?, collection)?;
+        unsafe { give(out, out_json, std::ptr::null_mut()) };
+        Ok(())
+    })
+}
+
+// --- explain (ABI minor version 1) -------------------------------------------
+
+/// Describe how a DriplyQL query would run, without running it: `{"plan": "<text>"}`.
+/// The text names the access path (point lookup, ordered scan or an index) and a
+/// worst-case read bound; it is meant for people and its wording may change.
+/// Arguments as for `driply_query`.
+#[no_mangle]
+pub unsafe extern "C" fn driply_explain(
+    target: DriplyHandle,
+    query: DriplyStr,
+    params_json: DriplyStr,
+    options_json: DriplyStr,
+    out_json: *mut DriplyBuf,
+) -> i32 {
+    call(|| {
+        unsafe { init(out_json, EMPTY, "out_json") }?;
+        let query = unsafe { owned(query, "query") }?;
+        let params = unsafe { opt_text(params_json, "params_json") }?;
+        let options = unsafe { opt_text(options_json, "options_json") }?;
+        let out = admin::explain(&Target::of(target)?, query, params, options)?;
+        unsafe { give(out, out_json, std::ptr::null_mut()) };
+        Ok(())
+    })
+}
+
+// --- data import (ABI minor version 1) ---------------------------------------
+
+/// Called by `driply_import` after every committed batch, on the thread that
+/// called `driply_import`. `progress_json` is `len` bytes of UTF-8 JSON
+/// `{"rows_read", "inserted", "overwritten", "skipped", "rejected", "batches"}`
+/// followed by a zero byte; it is valid only during the call, so copy what you
+/// need. `user_data` is the pointer given to `driply_import`, passed through
+/// untouched. The callback must return normally (no exception, longjmp or unwind
+/// across it) and must not close the database being imported into. It cannot stop
+/// the import.
+pub type DriplyProgressFn = Option<unsafe extern "C" fn(user_data: *mut c_void, progress_json: *const u8, len: usize)>;
+
+/// Import a file into a collection (JSON Lines, a JSON array, CSV, or a SQLite
+/// table when the library was built with the `sqlite` feature).
+///
+/// `options_json` is required: `source` (file path) and `collection`; optional:
+/// `format` ("auto" (default), "jsonl", "json", "csv", "sqlite"), `id` ("field:NAME",
+/// "row", "pk", "rowid"; default: the field `id`, or a SQLite primary key),
+/// `conflict` ("fail" (default), "skip", "overwrite"), `job` (name of the import's
+/// checkpoint; default the collection), `max_errors` (rejected rows tolerated,
+/// default 0), `batch_rows`, `batch_bytes`, `max_record_bytes`, `verify` (default
+/// true), `restart`, `rejects_file`, `table` (SQLite), `csv` (`delimiter`,
+/// `header`, `infer_rows`, `null_token`) and `types` (column name to "string",
+/// "int", "float", "bool" or "json").
+///
+/// Rows are written in batches; each batch and the job's checkpoint are committed
+/// together. If the import stops (error, crash, kill), calling it again with the
+/// same options continues after the last committed batch, with no duplicates;
+/// `"restart": true` starts over instead. After the last batch the source and the
+/// collection are read again and compared (`verify`).
+///
+/// `progress` may be null. `out_json` receives the report (`status`, `rows_read`,
+/// `inserted`, `skipped`, `rejected`, `rejects`, `verification`, ...). Unlike other
+/// functions, `out_json` may hold a report ALSO when an error is returned (what was
+/// committed before the import stopped), so free it either way.
+#[no_mangle]
+pub unsafe extern "C" fn driply_import(
+    db: DriplyHandle,
+    options_json: DriplyStr,
+    progress: DriplyProgressFn,
+    user_data: *mut c_void,
+    out_json: *mut DriplyBuf,
+) -> i32 {
+    call(|| {
+        unsafe { init(out_json, EMPTY, "out_json") }?;
+        let options = unsafe { text(options_json, "options_json") }?;
+        let mut report = |json: &[u8]| {
+            if let Some(callback) = progress {
+                let mut data = json.to_vec();
+                data.push(0);
+                // SAFETY: the caller supplied this function for exactly this use and
+                // promises it returns normally; `data` lives until it returns.
+                unsafe { callback(user_data, data.as_ptr(), json.len()) };
+            }
+        };
+        let imported = admin::import(db, options, &mut report);
+        if let Some(data) = imported.report {
+            // SAFETY: checked by `init` above.
+            unsafe { out_json.write(lend(data)) };
+        }
+        imported.result
+    })
+}
+
+/// Read the whole source and report what `driply_import` would do with the same
+/// options, writing nothing: rows that would be rejected, IDs already taken, the
+/// estimated size against the quota the database was opened with. The report's
+/// `would_fail` lists the reasons the real import would stop (empty: it would not).
+/// As with `driply_import`, `out_json` may hold a report also when an error is returned.
+#[no_mangle]
+pub unsafe extern "C" fn driply_import_dry_run(
+    db: DriplyHandle,
+    options_json: DriplyStr,
+    out_json: *mut DriplyBuf,
+) -> i32 {
+    call(|| {
+        unsafe { init(out_json, EMPTY, "out_json") }?;
+        let options = unsafe { text(options_json, "options_json") }?;
+        let imported = admin::import_dry_run(db, options);
+        if let Some(data) = imported.report {
+            // SAFETY: checked by `init` above.
+            unsafe { out_json.write(lend(data)) };
+        }
+        imported.result
     })
 }
 
