@@ -119,7 +119,7 @@ and T50 to T57 in `docs/threat-model.md`):
 
 ### What the tests cover
 
-473 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
+488 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.
