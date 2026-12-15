@@ -1,0 +1,30 @@
+[package]
+name = "driply-ffi"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Versioned C ABI for DriplyDB (docs/adr/0007-c-abi.md)"
+
+[lib]
+name = "driply_ffi"
+# cdylib: the shared library SDKs load (driply_ffi.dll / libdriply_ffi.so / .dylib).
+# staticlib: for linking into an iOS app or any C program.
+# rlib: so the Rust tests in tests/ can call the exported functions.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+# Optional storage engines; both need a C compiler. redb is always built.
+sqlite = ["driply-core/sqlite"]
+lmdb = ["driply-core/lmdb"]
+
+[dependencies]
+driply-types.workspace = true
+driply-core.workspace = true
+driply-memory.workspace = true
+driply-ql.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# Generates the C header from the source, so tests/header.rs can fail when the
+# checked-in include/driply.h no longer matches the exported functions.
+cbindgen = { version = "0.29", default-features = false }

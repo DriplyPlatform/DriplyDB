@@ -22,6 +22,7 @@
 | [0004](adr/0004-format-migrations.md) | Format changes ship as ordered one-transaction steps; newer files refused, older ones migrate only on opt-in (experimental API) | Proposed 13 Dec 2026 |
 | [0005](adr/0005-server-architecture.md) | Server: replicated from the first release on OpenRaft, several workspaces per group, interactive optimistic transactions, gRPC, tokens and TLS 1.3, internet-facing, Linux and Windows | Accepted 13 Dec 2026 |
 | [0006](adr/0006-secondary-indexes.md) | Secondary indexes: one entry per record written in the record's transaction, gated by a feature flag (format stays v1), used by the planner only when the answer is certain to equal the scan's; refused on encrypted databases unless accepted | Proposed 15 Dec 2026, owner to confirm two points |
+| [0007](adr/0007-c-abi.md) | C ABI for other languages: numeric handles, JSON values, per-thread error message, transactions on a worker thread, generated header; Python SDK over ctypes | Proposed 15 Dec 2026 (0006 is taken by the secondary-indexes branch) |
 
 ## Reproducing the benchmark files
 
