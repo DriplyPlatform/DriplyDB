@@ -81,6 +81,7 @@ tested. The Unix code has not been run yet. See T31 in `docs/threat-model.md`.
 305 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 324 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 329 tests (44 of them in the C ABI crate, 84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
+300 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.
@@ -119,7 +120,7 @@ file always opens with the engine that wrote it, detected from its header. Files
 are not interchangeable between engines. The comparison and the proposed decision
 are in [docs/adr/0001-storage-backend.md](docs/adr/0001-storage-backend.md); all project records are indexed in [docs/README.md](docs/README.md).
 
-Binaries land in `target/release/`: `driply` (CLI) and `driply-bench`.
+Binaries land in `target/release/`: `driply` (CLI), `driply-studio` and `driply-bench`.
 
 ## Try it
 
@@ -230,6 +231,41 @@ database write, not the parsing. Into the other engines, JSON Lines, busy machin
 SQLite 25,000 rows per second, LMDB 9,000. The 1.1 GB file (8 million rows) took
 12 minutes on the busy machine including verification, peak memory 60 MiB (working
 set; 55 MiB private), and left a 2.8 GB redb file.
+## Looking inside a database: Driply Studio
+
+`driply-studio` shows one database file in your web browser, read-only (DRIP-017):
+
+```
+driply-studio demo.drip                        # or: driply-studio --demo
+driply-studio --key-file my.key secret.drip    # encrypted: --key-file or --passphrase-env VAR
+```
+
+It prints a link such as `http://127.0.0.1:53817/#token=...`; open it. Screens:
+workspaces and collections with counts; a collection browser with paging and a
+record viewer that shows each value's type (long values are cut, with "show all");
+a DriplyQL editor with results and the `explain` plan; memory records with their
+provenance and a recall box; streams with offsets and consumer positions; agent
+checkpoints and tasks with lease holder and fencing token; database info. Light and
+dark themes. `--demo` creates a temporary database with sample data.
+
+What keeps it safe (details in `docs/threat-model.md`, T42 to T44):
+
+- **It cannot change the file.** The file is opened through redb's read-only mode
+  (the operating system gives Studio read access only), behind a storage layer that
+  refuses every write, and the web server has only `GET`. A test browses every
+  screen and checks the file is byte-for-byte unchanged.
+- **Only you can read it.** It listens on 127.0.0.1 only, and every data request
+  needs the random token from the link (new on every start). Other web pages cannot
+  read the data: no CORS, foreign `Origin` and `Host` headers are refused, and a
+  strict Content-Security-Policy is sent. Stored text is always shown as text,
+  never as HTML.
+- **Every request is bounded**: rows per page (500), rows shown per query (1,000),
+  records a query may read (100,000), query time (5 s), response size (8 MiB).
+
+Limits of this first version: redb files only (SQLite and LMDB files are refused);
+the file must not be open in another program while Studio runs, and while Studio
+runs no other program can open it for writing (redb's file lock), so point it at a
+copy (`driply app.drip backup copy.drip`) to look at a database that is in use.
 
 ## Using it from Rust
 
@@ -305,6 +341,7 @@ on a device.
 | `driply-import` | Import from JSON Lines, JSON arrays, CSV and SQLite files: batches with a checkpoint, resume, verification, rejected-row reports. SQLite source behind the optional `sqlite` feature. |
 | `driply-cli` | The `driply` binary. |
 | `driply-ffi` | The C ABI: handles, error codes, JSON values, generated `driply.h`. The only way in for non-Rust languages. |
+| `driply-studio` | The `driply-studio` binary: read-only web page for one database file, on 127.0.0.1 (DRIP-017). |
 | `driply-bench` | DriplyBench workloads. Not linked into the runtime. |
 | `driply-server` | **S0 spike, not a server.** An OpenRaft 0.10.2 group of three in-process nodes whose state machine applies replicated commands to `driply-core` databases on redb. No network, TLS, tokens or roles. See `docs/server-design.md`. |
 
@@ -482,6 +519,10 @@ reserved the space. Same caveat as above: one uncontrolled Windows workstation.
 - Indexes over several fields, nested fields or list elements; unique indexes; index
   statistics (the planner picks by rule, not by cost). A filter on a field without an
   index is still a bounded scan.
+- Compression, adaptive tuning, import/export (DRIP-014, 015, 018). Studio
+  (DRIP-017) is read-only, local and redb-only: no editing, no remote databases,
+  no query cancel button (a query stops at its time limit).
+- Secondary indexes: every non-ID filter is a bounded scan.
 - Dead-letter and retry policy for consumers; subscriptions.
 - A real format migration (there is only one format version; the framework of ADR 0004
   exists but has no step yet).

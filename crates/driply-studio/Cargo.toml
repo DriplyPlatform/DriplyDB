@@ -1,0 +1,23 @@
+[package]
+name = "driply-studio"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Read-only local web browser for one Driply database file (DRIP-017)"
+
+[[bin]]
+name = "driply-studio"
+path = "src/main.rs"
+
+[dependencies]
+driply-types.workspace = true
+driply-storage.workspace = true
+driply-core.workspace = true
+driply-memory.workspace = true
+driply-ql.workspace = true
+redb.workspace = true
+serde_json.workspace = true
+getrandom = "0.4.4"
+# HTTP: axum on a small tokio runtime. Only the pieces needed: one listener, GET routes.
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "query"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
