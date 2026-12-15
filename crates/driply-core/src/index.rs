@@ -671,15 +671,7 @@ impl WriteTxn<'_> {
         if let Some(defs) = self.index_defs.get(&collection) {
             return Ok(defs.clone());
         }
-        let any = match self.index_flag {
-            Some(any) => any,
-            None => {
-                let flags = read_u64(&*self.kv, &meta_key("feature_flags"))?.unwrap_or(0);
-                let any = flags & FEATURE_SECONDARY_INDEXES != 0;
-                self.index_flag = Some(any);
-                any
-            }
-        };
+        let any = self.feature_flags()? & FEATURE_SECONDARY_INDEXES != 0;
         let defs = Rc::new(if any { load_defs(&*self.kv, self.ws, collection)? } else { Vec::new() });
         self.index_defs.insert(collection, defs.clone());
         Ok(defs)
@@ -736,7 +728,7 @@ impl WriteTxn<'_> {
         if next != flags {
             write_u64(&mut *self.kv, &key, next)?;
         }
-        self.index_flag = Some(on);
+        self.flags = Some(next);
         Ok(())
     }
 

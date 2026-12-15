@@ -20,10 +20,10 @@ mod redb_backend;
 #[cfg(feature = "sqlite")]
 mod sqlite_backend;
 
+pub use crypto::{random, Encryption, KdfParams, KeySource, Secret};
 /// The value opener and header parser, exposed so fuzz targets and tests can feed them raw bytes.
 #[doc(hidden)]
 pub use crypto::{DataKey, HEADER_KEY};
-pub use crypto::{Encryption, KdfParams, KeySource, Secret};
 /// Layer encryption over an engine that was opened some other way (power-loss tests).
 #[doc(hidden)]
 pub use encrypted_backend::open as wrap_with_encryption;
@@ -220,6 +220,15 @@ pub trait KvWrite: KvRead {
     fn commit(self: Box<Self>) -> Result<()>;
 }
 
+/// A point-in-time view that does not borrow its backend, so it can be kept across calls
+/// and moved to another thread (ADR 0011). One thread uses it at a time: a caller that
+/// shares it between threads puts it behind a lock.
+///
+/// Holding one open costs something on every engine (old pages, WAL or freed pages are
+/// kept for it); see ADR 0011. Drop every snapshot before the backend itself: LMDB waits
+/// for them when it closes.
+pub type OwnedRead = Box<dyn KvRead + Send + 'static>;
+
 pub trait Backend: Send + Sync {
     fn kind(&self) -> BackendKind;
     /// Short stable identifier recorded in the catalog.
@@ -227,6 +236,11 @@ pub trait Backend: Send + Sync {
         self.kind().as_str()
     }
     fn read(&self) -> Result<Box<dyn KvRead + '_>>;
+    /// Like [`Backend::read`], but the view owns what it needs (see [`OwnedRead`]).
+    /// Adapters outside this crate may not support it.
+    fn snapshot(&self) -> Result<OwnedRead> {
+        Err(Error::invalid("this storage adapter cannot hold a long-lived snapshot"))
+    }
     /// Blocks until the writer slot is free, subject to bounded admission.
     fn write(&self) -> Result<Box<dyn KvWrite + '_>>;
     /// Bytes the database occupies on disk right now, sidecar files included.
@@ -470,6 +484,37 @@ mod tests {
             }
             for r in readers {
                 r.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn owned_snapshots_see_one_point_in_time_and_move_between_threads() {
+        for kind in BackendKind::available() {
+            for enc in [None, Some(Encryption::raw_key([7; 32]))] {
+                let t = temp(kind, if enc.is_some() { "snap-enc" } else { "snap" });
+                let b = open(&t, BackendOptions { encryption: enc.clone(), ..Default::default() });
+                let mut w = b.write().unwrap();
+                w.put(b"k", b"old").unwrap();
+                w.commit().unwrap();
+                let snap = b.snapshot().unwrap();
+                let mut w = b.write().unwrap();
+                w.put(b"k", b"new").unwrap();
+                w.put(b"k2", b"x").unwrap();
+                w.commit().unwrap();
+                // The snapshot moves to another thread and still sees the old state.
+                let snap = std::thread::spawn(move || {
+                    assert_eq!(snap.get(b"k").unwrap().as_deref(), Some(&b"old"[..]), "{kind:?}");
+                    assert_eq!(snap.scan(b"k", b"l", 10, false).unwrap().len(), 1, "{kind:?}");
+                    snap
+                })
+                .join()
+                .unwrap();
+                assert_eq!(b.read().unwrap().get(b"k").unwrap().as_deref(), Some(&b"new"[..]));
+                drop(snap);
+                let mut w = b.write().unwrap();
+                w.put(b"k3", b"y").unwrap();
+                w.commit().unwrap();
             }
         }
     }

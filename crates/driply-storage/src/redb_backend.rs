@@ -1,6 +1,6 @@
 //! redb adapter: pure Rust, copy-on-write B-tree, no C dependency.
 
-use crate::{file_bytes, Backend, BackendKind, BackendOptions, Durability, KvRead, KvWrite, WriterSlot};
+use crate::{file_bytes, Backend, BackendKind, BackendOptions, Durability, KvRead, KvWrite, OwnedRead, WriterSlot};
 use driply_types::{Error, Result};
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use std::ops::Bound;
@@ -66,6 +66,14 @@ impl Backend for RedbBackend {
     }
 
     fn read(&self) -> Result<Box<dyn KvRead + '_>> {
+        let txn = self.db.begin_read().map_err(map_err)?;
+        let table = txn.open_table(KV).map_err(map_err)?;
+        Ok(Box::new(RedbRead { table, _txn: txn }))
+    }
+
+    /// redb's read transaction already owns what it needs. It keeps the pages of its
+    /// version from being reused until it is dropped.
+    fn snapshot(&self) -> Result<OwnedRead> {
         let txn = self.db.begin_read().map_err(map_err)?;
         let table = txn.open_table(KV).map_err(map_err)?;
         Ok(Box::new(RedbRead { table, _txn: txn }))

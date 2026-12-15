@@ -9,7 +9,7 @@
 //! made through this layer never return that entry.
 
 use crate::crypto::{DataKey, Encryption, HEADER_KEY};
-use crate::{Backend, BackendKind, KvRead, KvWrite};
+use crate::{Backend, BackendKind, KvRead, KvWrite, OwnedRead};
 use driply_types::{Error, Result};
 use std::sync::Arc;
 
@@ -84,6 +84,24 @@ struct EncryptedRead<'a> {
     dek: &'a DataKey,
 }
 
+/// A snapshot through the encryption layer; it holds its own handle on the data key.
+struct EncryptedSnapshot {
+    inner: OwnedRead,
+    dek: Arc<DataKey>,
+}
+
+impl KvRead for EncryptedSnapshot {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if reserved(key) {
+            return Ok(None);
+        }
+        self.inner.get(key)?.map(|sealed| self.dek.open(key, &sealed)).transpose()
+    }
+    fn scan(&self, start: &[u8], end: &[u8], limit: usize, reverse: bool) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        scan_through(&*self.inner, &self.dek, start, end, limit, reverse)
+    }
+}
+
 impl KvRead for EncryptedRead<'_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         if reserved(key) {
@@ -141,6 +159,9 @@ impl Backend for EncryptedBackend {
     }
     fn read(&self) -> Result<Box<dyn KvRead + '_>> {
         Ok(Box::new(EncryptedRead { inner: self.inner.read()?, dek: &self.dek }))
+    }
+    fn snapshot(&self) -> Result<OwnedRead> {
+        Ok(Box::new(EncryptedSnapshot { inner: self.inner.snapshot()?, dek: self.dek.clone() }))
     }
     fn write(&self) -> Result<Box<dyn KvWrite + '_>> {
         Ok(Box::new(EncryptedWrite { inner: self.inner.write()?, dek: &self.dek }))
