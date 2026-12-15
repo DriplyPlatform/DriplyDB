@@ -1,0 +1,13 @@
+{
+  "name": "@driply/node-linux-x64-gnu",
+  "version": "0.2.0-alpha",
+  "description": "The DriplyDB native addon for linux-x64-gnu. Installed automatically by @driply/node; do not depend on it directly.",
+  "private": true,
+  "license": "UNLICENSED",
+  "main": "driply.linux-x64-gnu.node",
+  "files": ["driply.linux-x64-gnu.node"],
+  "os": ["linux"],
+  "cpu": ["x64"],
+  "libc": ["glibc"],
+  "engines": { "node": ">=18.17" }
+}

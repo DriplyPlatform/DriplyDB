@@ -1,0 +1,12 @@
+{
+  "name": "@driply/node-darwin-arm64",
+  "version": "0.2.0-alpha",
+  "description": "The DriplyDB native addon for darwin-arm64. Installed automatically by @driply/node; do not depend on it directly.",
+  "private": true,
+  "license": "UNLICENSED",
+  "main": "driply.darwin-arm64.node",
+  "files": ["driply.darwin-arm64.node"],
+  "os": ["darwin"],
+  "cpu": ["arm64"],
+  "engines": { "node": ">=18.17" }
+}
