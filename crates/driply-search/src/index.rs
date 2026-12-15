@@ -1,0 +1,913 @@
+//! [`SearchIndex`]: the index worker (follow the outbox, keep watermarks, rebuild) and
+//! the query path (candidates, rank fusion, re-check against the database).
+
+use crate::doc::{Access, Document, META_COLLECTION, OUTBOX_STREAM};
+use crate::fusion::reciprocal_rank_fusion;
+use crate::keyword::BasicKeywordIndex;
+use crate::part::{Candidate, DocInput, Filter, IndexPart, KeywordIndex, PartStats, VectorIndex, Watermark};
+use crate::snapshot::{IndexKey, Storage};
+use crate::vector::ExactVectorIndex;
+use driply_core::{Db, Read, StreamRead};
+use driply_types::{validate_id, validate_name, Error, Result, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Which keyword index to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeywordEngine {
+    /// No keyword search.
+    None,
+    /// The built-in in-memory index. Refilled from the database on every start.
+    Basic,
+    /// Tantivy. Needs the `tantivy` feature.
+    Tantivy,
+}
+
+/// Which nearest-neighbour algorithm to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorEngine {
+    /// Compare with every vector. Exact, pure Rust.
+    Exact,
+    /// USearch (approximate). Needs the `usearch` feature.
+    Usearch,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorConfig {
+    pub engine: VectorEngine,
+    /// Only chunks embedded with this model are indexed. Others are left out of
+    /// vector search (they stay in keyword search).
+    pub model: String,
+    pub dimensions: usize,
+}
+
+/// What may be written to disk about an encrypted database (ADR 0008).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protection {
+    /// Plaintext database: ordinary index files. Encrypted database: the index is held
+    /// in memory and saved only as sealed snapshots.
+    Auto,
+    /// Keep nothing on disk even when a directory is configured.
+    MemoryOnly,
+    /// Ordinary, readable index files even though the database is encrypted. This
+    /// leaks the indexed text to anyone who can read the index directory; it exists
+    /// for deployments that protect the directory by other means.
+    PlaintextEvenIfEncrypted,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchConfig {
+    /// Names this index inside the database (its meta record and its outbox consumer),
+    /// so several indexes can follow one database.
+    pub name: String,
+    /// Collections whose documents are indexed.
+    pub collections: Vec<String>,
+    /// Directory for the index files. `None` keeps everything in memory.
+    pub dir: Option<PathBuf>,
+    pub protection: Protection,
+    pub keyword: KeywordEngine,
+    pub vector: Option<VectorConfig>,
+    /// Outbox events applied per step.
+    pub batch_size: usize,
+    /// While catching up, an index whose save rewrites everything (vector snapshots,
+    /// sealed keyword snapshots) is saved once per this many events.
+    pub snapshot_every_events: u64,
+    /// Once caught up, such an index is saved at most this often. [`SearchIndex::flush`]
+    /// saves at once.
+    pub snapshot_min_interval: Duration,
+    /// Delete outbox events every index of this database has durably applied.
+    pub trim_outbox: bool,
+    /// Memory Tantivy may use while indexing.
+    pub writer_heap_bytes: usize,
+    /// Create snapshot files readable by their owner only (threat model T31).
+    pub owner_only: bool,
+    /// Check the checksums of plain Tantivy files when opening (the crate's own
+    /// snapshot files are always checked). Reads the whole keyword index once; a
+    /// damaged index is discarded and refilled instead of being trusted.
+    pub verify_on_open: bool,
+}
+
+impl SearchConfig {
+    /// Keyword search (Tantivy when compiled in, otherwise the built-in index) over
+    /// the given collections, in memory. Set `dir` to keep the index on disk.
+    pub fn new<I, S>(collections: I) -> SearchConfig
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        SearchConfig {
+            name: "default".to_string(),
+            collections: collections.into_iter().map(Into::into).collect(),
+            dir: None,
+            protection: Protection::Auto,
+            keyword: if cfg!(feature = "tantivy") { KeywordEngine::Tantivy } else { KeywordEngine::Basic },
+            vector: None,
+            batch_size: 1000,
+            snapshot_every_events: 100_000,
+            snapshot_min_interval: Duration::from_secs(30),
+            trim_outbox: true,
+            writer_heap_bytes: 128 * 1024 * 1024,
+            owner_only: true,
+            verify_on_open: true,
+        }
+    }
+
+    /// Text that changes whenever data indexed under the old configuration would be
+    /// wrong for the new one.
+    fn fingerprint(&self) -> String {
+        let mut collections = self.collections.clone();
+        collections.sort();
+        let vector = self.vector.as_ref().map_or(String::new(), |v| format!("{}:{}", v.model, v.dimensions));
+        format!("v1|{}|{}", collections.join(","), vector)
+    }
+}
+
+/// How far behind the database the searchable index is. Returned with every search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Lag {
+    /// Committed document changes not yet searchable. While `rebuilding`, the number
+    /// of changes ever made, which says little; rely on `rebuilding` then.
+    pub events_behind: u64,
+    /// An index is being refilled from the database: results are incomplete.
+    pub rebuilding: bool,
+    /// When the oldest change not yet searchable was written (the `now_ms` given to
+    /// `put_document`). `None` when nothing is pending or the event is gone.
+    pub oldest_pending_ms: Option<u64>,
+}
+
+impl Lag {
+    pub fn is_caught_up(&self) -> bool {
+        self.events_behind == 0 && !self.rebuilding
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartStatus {
+    pub engine: &'static str,
+    pub searchable: Watermark,
+    pub durable: Watermark,
+    pub stats: PartStats,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    /// Sequence number of the newest document change in the database.
+    pub head: u64,
+    pub keyword: Option<PartStatus>,
+    pub vector: Option<PartStatus>,
+    pub lag: Lag,
+    /// What is on disk: "memory", "plain" or "sealed".
+    pub storage: &'static str,
+}
+
+/// What one [`SearchIndex::sync`] or [`SearchIndex::rebuild`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SyncReport {
+    /// Outbox events read.
+    pub events: u64,
+    pub upserts: u64,
+    pub deletes: u64,
+    /// Records in an indexed collection that are not documents; left out.
+    pub skipped: u64,
+    /// Index parts refilled from the records (0, 1 or 2).
+    pub rebuilt_parts: u32,
+    pub lag: Lag,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchRequest {
+    /// Words to look for. Plain words, not a query language.
+    pub text: Option<String>,
+    /// Query embedding, from the same model as the index.
+    pub vector: Option<Vec<f32>>,
+    pub limit: usize,
+    /// Restrict to these collections (must be among the indexed ones).
+    pub collections: Option<Vec<String>>,
+    /// Candidates fetched from each index per requested hit, to leave room for the
+    /// ones the re-check drops.
+    pub oversample: usize,
+    /// The constant in reciprocal rank fusion. 60 is the usual value.
+    pub rrf_k: f32,
+    /// Catch the index up before searching, in this call.
+    pub strict: bool,
+}
+
+impl SearchRequest {
+    fn base(limit: usize) -> SearchRequest {
+        SearchRequest { text: None, vector: None, limit, collections: None, oversample: 3, rrf_k: 60.0, strict: false }
+    }
+    pub fn keyword(text: &str, limit: usize) -> SearchRequest {
+        SearchRequest { text: Some(text.to_string()), ..Self::base(limit) }
+    }
+    pub fn vector(vector: Vec<f32>, limit: usize) -> SearchRequest {
+        SearchRequest { vector: Some(vector), ..Self::base(limit) }
+    }
+    /// Keyword and vector results combined by reciprocal rank fusion.
+    pub fn hybrid(text: &str, vector: Vec<f32>, limit: usize) -> SearchRequest {
+        SearchRequest { text: Some(text.to_string()), vector: Some(vector), ..Self::base(limit) }
+    }
+    pub fn strict(mut self) -> SearchRequest {
+        self.strict = true;
+        self
+    }
+    pub fn in_collections<I, S>(mut self, collections: I) -> SearchRequest
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.collections = Some(collections.into_iter().map(Into::into).collect());
+        self
+    }
+}
+
+/// The chunk that matched, as byte offsets into the document's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkRef {
+    pub index: u32,
+    pub start: u32,
+    pub end: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    pub collection: String,
+    /// The document as it is in the database now, not as it was indexed.
+    pub document: Document,
+    /// BM25 for a keyword search, cosine similarity for a vector search, the fused
+    /// score for a hybrid one. Comparable only within one response.
+    pub score: f32,
+    /// Position (from 1) among the keyword candidates, when the keyword index found it.
+    pub keyword_rank: Option<usize>,
+    pub vector_rank: Option<usize>,
+    /// Best-matching chunk, when the vector index found the document.
+    pub chunk: Option<ChunkRef>,
+}
+
+/// Counts for the operator. They describe documents the caller was NOT given,
+/// so do not pass them on to an end user: a non-zero `dropped_forbidden` tells them
+/// that something they may not read matched their query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Diagnostics {
+    pub keyword_candidates: usize,
+    pub vector_candidates: usize,
+    /// Indexed, but no longer in the database.
+    pub dropped_deleted: usize,
+    /// Changed in the database since it was indexed.
+    pub dropped_stale: usize,
+    /// The caller may not read it (the index-side filter already removes most).
+    pub dropped_forbidden: usize,
+    /// Times the candidate lists were fetched (more than 1 when too many were dropped).
+    pub rounds: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchResponse {
+    pub hits: Vec<Hit>,
+    pub lag: Lag,
+    pub diagnostics: Diagnostics,
+}
+
+struct SyncState {
+    last_persist: Instant,
+    events_since_persist: u64,
+    acked: Option<u64>,
+}
+
+/// A keyword index, a vector index, or both, kept in step with one database.
+///
+/// All methods take `&self`: searches run while the worker indexes. Only one
+/// `sync`/`rebuild`/`flush` runs at a time.
+pub struct SearchIndex {
+    config: SearchConfig,
+    storage_kind: &'static str,
+    keyword: Option<Box<dyn KeywordIndex>>,
+    vector: Option<Box<dyn VectorIndex>>,
+    sync: Mutex<SyncState>,
+}
+
+fn poisoned<T>(_: T) -> Error {
+    Error::Io("the search index worker lock was poisoned by a panic in another thread".into())
+}
+
+/// The identity and sealing key of the index called `name`, created on first use.
+fn meta_record(db: &Db, name: &str) -> Result<(String, IndexKey)> {
+    let parse = |v: &Value| -> Option<(String, IndexKey)> {
+        let id = v.get("id")?.as_str()?.to_string();
+        let Value::Bytes(key) = v.get("key")? else { return None };
+        Some((id, IndexKey::new(key.as_slice().try_into().ok()?)))
+    };
+    if let Some(found) = db.get(META_COLLECTION, name)?.and_then(|r| parse(&r.value)) {
+        return Ok(found);
+    }
+    db.update(|tx| {
+        if let Some(found) = tx.get(META_COLLECTION, name)?.and_then(|r| parse(&r.value)) {
+            return Ok(found);
+        }
+        let mut id = [0u8; 16];
+        getrandom::fill(&mut id).map_err(|e| Error::Io(format!("operating system random source failed: {e}")))?;
+        let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        let key = IndexKey::generate()?;
+        let value = Value::map([("id", Value::Str(id.clone())), ("key", Value::Bytes(key.expose().to_vec()))]);
+        tx.put(META_COLLECTION, name, &value)?;
+        Ok((id, key))
+    })
+}
+
+impl SearchIndex {
+    /// Open the index described by `config` for `db`, creating it if needed. Index
+    /// data that is missing, damaged or belongs to another database or configuration
+    /// is not an error: the next [`SearchIndex::sync`] refills it.
+    pub fn open(db: &Db, config: SearchConfig) -> Result<SearchIndex> {
+        let (storage, identity) = Self::prepare(db, &config)?;
+        let keyword: Option<Box<dyn KeywordIndex>> = match config.keyword {
+            KeywordEngine::None => None,
+            KeywordEngine::Basic => Some(Box::new(BasicKeywordIndex::new())),
+            KeywordEngine::Tantivy => {
+                #[cfg(feature = "tantivy")]
+                {
+                    Some(Box::new(crate::tantivy_index::TantivyKeywordIndex::open(
+                        storage.clone(),
+                        &identity,
+                        config.writer_heap_bytes,
+                        config.verify_on_open,
+                    )?))
+                }
+                #[cfg(not(feature = "tantivy"))]
+                {
+                    return Err(Error::invalid("this build has no Tantivy support (cargo feature `tantivy`)"));
+                }
+            }
+        };
+        let vector: Option<Box<dyn VectorIndex>> = match &config.vector {
+            None => None,
+            Some(v) => match v.engine {
+                VectorEngine::Exact => {
+                    Some(Box::new(ExactVectorIndex::open(storage.clone(), &identity, v.dimensions)?))
+                }
+                VectorEngine::Usearch => {
+                    #[cfg(feature = "usearch")]
+                    {
+                        Some(Box::new(crate::vector::UsearchVectorIndex::open(
+                            storage.clone(),
+                            &identity,
+                            v.dimensions,
+                        )?))
+                    }
+                    #[cfg(not(feature = "usearch"))]
+                    {
+                        return Err(Error::invalid("this build has no USearch support (cargo feature `usearch`)"));
+                    }
+                }
+            },
+        };
+        Self::assemble(config, &storage, keyword, vector)
+    }
+
+    /// Like [`SearchIndex::open`], with index implementations supplied by the caller.
+    /// `make` receives where to keep data and the identity to store with it; an
+    /// implementation must come back empty at `Watermark::At(0)` when what it finds was
+    /// stored under another identity.
+    pub fn open_with(
+        db: &Db,
+        config: SearchConfig,
+        make: impl FnOnce(&Storage, &str) -> Result<(Option<Box<dyn KeywordIndex>>, Option<Box<dyn VectorIndex>>)>,
+    ) -> Result<SearchIndex> {
+        let (storage, identity) = Self::prepare(db, &config)?;
+        let (keyword, vector) = make(&storage, &identity)?;
+        Self::assemble(config, &storage, keyword, vector)
+    }
+
+    fn prepare(db: &Db, config: &SearchConfig) -> Result<(Storage, String)> {
+        validate_id("search index name", &config.name)?;
+        if config.collections.is_empty() {
+            return Err(Error::invalid("a search index needs at least one collection"));
+        }
+        for c in &config.collections {
+            validate_name("collection", c)?;
+            if c.starts_with("_search") {
+                return Err(Error::invalid("collections starting with _search cannot be indexed"));
+            }
+        }
+        if config.batch_size == 0 {
+            return Err(Error::invalid("batch_size must be at least 1"));
+        }
+        if let Some(v) = &config.vector {
+            if v.model.is_empty() {
+                return Err(Error::invalid("the vector index needs the name of its embedding model"));
+            }
+        }
+        let (id, key) = meta_record(db, &config.name)?;
+        let encrypted = db.info()?.encrypted;
+        let storage = match (&config.dir, config.protection) {
+            (None, _) | (_, Protection::MemoryOnly) => Storage::Memory,
+            (Some(dir), Protection::Auto) if encrypted => {
+                Storage::Sealed { dir: dir.clone(), key, owner_only: config.owner_only }
+            }
+            (Some(dir), _) => Storage::Plain { dir: dir.clone(), owner_only: config.owner_only },
+        };
+        if let Some(dir) = storage.dir() {
+            std::fs::create_dir_all(dir)?;
+        }
+        Ok((storage, format!("{id}|{}", config.fingerprint())))
+    }
+
+    fn assemble(
+        config: SearchConfig,
+        storage: &Storage,
+        keyword: Option<Box<dyn KeywordIndex>>,
+        vector: Option<Box<dyn VectorIndex>>,
+    ) -> Result<SearchIndex> {
+        if keyword.is_none() && vector.is_none() {
+            return Err(Error::invalid("a search index needs a keyword index, a vector index, or both"));
+        }
+        if let (Some(v), Some(cfg)) = (&vector, &config.vector) {
+            if v.dimensions() != cfg.dimensions {
+                return Err(Error::invalid("the vector index does not have the configured dimensions"));
+            }
+        }
+        Ok(SearchIndex {
+            storage_kind: match storage {
+                Storage::Memory => "memory",
+                Storage::Plain { .. } => "plain",
+                Storage::Sealed { .. } => "sealed",
+            },
+            config,
+            keyword,
+            vector,
+            sync: Mutex::new(SyncState { last_persist: Instant::now(), events_since_persist: 0, acked: None }),
+        })
+    }
+
+    pub fn config(&self) -> &SearchConfig {
+        &self.config
+    }
+
+    fn parts(&self) -> Vec<&dyn IndexPart> {
+        let mut parts: Vec<&dyn IndexPart> = Vec::with_capacity(2);
+        if let Some(k) = &self.keyword {
+            parts.push(k.as_ref());
+        }
+        if let Some(v) = &self.vector {
+            parts.push(v.as_ref());
+        }
+        parts
+    }
+
+    fn lag_in<T: Read + ?Sized>(&self, tx: &T) -> Result<(u64, Lag)> {
+        let head = tx.stream_head(OUTBOX_STREAM)?;
+        let mut lowest = head;
+        let mut rebuilding = false;
+        for part in self.parts() {
+            match part.state() {
+                Watermark::Rebuilding => rebuilding = true,
+                // An index ahead of the database (the database was replaced by an older
+                // copy) is as good as empty until it is rebuilt.
+                Watermark::At(w) if w > head => rebuilding = true,
+                Watermark::At(w) => lowest = lowest.min(w),
+            }
+        }
+        if rebuilding {
+            return Ok((head, Lag { events_behind: head, rebuilding: true, oldest_pending_ms: None }));
+        }
+        let oldest_pending_ms = if lowest < head {
+            tx.events(OUTBOX_STREAM, lowest, 1)?
+                .first()
+                .and_then(|e| e.payload.get("t").and_then(Value::as_int))
+                .map(|t| t.max(0) as u64)
+        } else {
+            None
+        };
+        Ok((head, Lag { events_behind: head - lowest, rebuilding: false, oldest_pending_ms }))
+    }
+
+    /// Where the index stands against the database right now.
+    pub fn status(&self, db: &Db) -> Result<Status> {
+        let (head, lag) = self.lag_in(&db.read()?)?;
+        let describe = |p: &dyn IndexPart| PartStatus {
+            engine: p.engine(),
+            searchable: p.state(),
+            durable: p.durable_state(),
+            stats: p.stats(),
+        };
+        Ok(Status {
+            head,
+            keyword: self.keyword.as_ref().map(|k| describe(k.as_ref())),
+            vector: self.vector.as_ref().map(|v| describe(v.as_ref())),
+            lag,
+            storage: self.storage_kind,
+        })
+    }
+
+    fn input<'a>(&self, collection: &'a str, doc: &'a Document) -> DocInput<'a> {
+        let model_matches = self.config.vector.as_ref().is_some_and(|v| {
+            doc.embedding_model.as_deref() == Some(v.model.as_str()) && doc.dimensions() == v.dimensions
+        });
+        DocInput {
+            collection,
+            id: &doc.id,
+            revision: doc.revision,
+            acl: &doc.acl,
+            text: &doc.text,
+            chunks: if model_matches { &doc.chunks } else { &[] },
+        }
+    }
+
+    /// True when the events after `watermark` cannot all be read any more (they were
+    /// trimmed), so replaying would miss changes.
+    fn has_gap(db: &Db, watermark: u64, head: u64) -> Result<bool> {
+        if watermark >= head {
+            return Ok(false);
+        }
+        let next = db.read()?.events(OUTBOX_STREAM, watermark, 1)?;
+        Ok(next.first().is_none_or(|e| e.seq != watermark + 1))
+    }
+
+    /// Apply every committed document change the indexes have not seen yet. Parts that
+    /// cannot be brought up to date by replaying (lost, damaged, emptied, ahead of the
+    /// database, or behind a trimmed outbox) are refilled from the records first.
+    ///
+    /// Safe to call at any time and after any interruption.
+    pub fn sync(&self, db: &Db) -> Result<SyncReport> {
+        let mut state = self.sync.lock().map_err(poisoned)?;
+        let mut report = SyncReport::default();
+        let parts = self.parts();
+
+        let head = db.read()?.stream_head(OUTBOX_STREAM)?;
+        let mut to_rebuild: Vec<&dyn IndexPart> = Vec::new();
+        for part in &parts {
+            let needs = match part.state() {
+                Watermark::Rebuilding => true,
+                Watermark::At(w) => w > head || Self::has_gap(db, w, head)?,
+            };
+            if needs {
+                to_rebuild.push(*part);
+            }
+        }
+        if !to_rebuild.is_empty() {
+            self.rebuild_parts(db, &to_rebuild, &mut report)?;
+        }
+
+        loop {
+            let tx = db.read()?;
+            let head = tx.stream_head(OUTBOX_STREAM)?;
+            let lowest = parts.iter().filter_map(|p| p.state().seq()).min().unwrap_or(head);
+            if lowest >= head {
+                break;
+            }
+            let events = tx.events(OUTBOX_STREAM, lowest, self.config.batch_size)?;
+            if events.first().is_none_or(|e| e.seq != lowest + 1) {
+                // Trimmed underneath us (another process, or a forced trim).
+                drop(tx);
+                self.rebuild_parts(db, &parts, &mut report)?;
+                continue;
+            }
+            let last = events.last().map_or(lowest, |e| e.seq);
+            // Several changes to one document in a batch need only its final state,
+            // which is read from the same snapshot as the events.
+            let mut changed: BTreeMap<(String, String), u64> = BTreeMap::new();
+            for event in &events {
+                let field = |f: &str| event.payload.get(f).and_then(Value::as_str).map(str::to_string);
+                match (field("c"), field("i")) {
+                    (Some(c), Some(i)) => {
+                        changed.insert((c, i), event.seq);
+                    }
+                    _ => return Err(Error::corrupt("a search outbox event is malformed")),
+                }
+            }
+            report.events += events.len() as u64;
+            for ((collection, id), seq) in &changed {
+                if !self.config.collections.contains(collection) {
+                    continue;
+                }
+                let current = match tx.get(collection, id)? {
+                    None => None,
+                    Some(rec) => match Document::from_value(id, &rec.value) {
+                        Ok(doc) => Some(doc),
+                        Err(_) => {
+                            report.skipped += 1;
+                            None
+                        }
+                    },
+                };
+                match &current {
+                    Some(_) => report.upserts += 1,
+                    None => report.deletes += 1,
+                }
+                for part in &parts {
+                    if part.state().seq().is_some_and(|w| w >= *seq) {
+                        continue; // this part already has the change
+                    }
+                    match &current {
+                        Some(doc) => part.upsert(&self.input(collection, doc))?,
+                        None => part.delete(collection, id)?,
+                    }
+                }
+            }
+            drop(tx);
+            state.events_since_persist += events.len() as u64;
+            let snapshot_due = state.events_since_persist >= self.config.snapshot_every_events;
+            for part in &parts {
+                if part.state().seq().is_some_and(|w| w < last) {
+                    part.commit(Watermark::At(last), snapshot_due || part.persist_is_cheap())?;
+                }
+            }
+            if snapshot_due {
+                state.events_since_persist = 0;
+                state.last_persist = Instant::now();
+            }
+        }
+
+        if state.last_persist.elapsed() >= self.config.snapshot_min_interval {
+            self.persist_parts(&mut state)?;
+        }
+        self.acknowledge(db, &mut state)?;
+        report.lag = self.lag_in(&db.read()?)?.1;
+        Ok(report)
+    }
+
+    /// Save every part whose latest state is not on disk yet.
+    fn persist_parts(&self, state: &mut SyncState) -> Result<()> {
+        for part in self.parts() {
+            if part.durable_state() != part.state() {
+                part.commit(part.state(), true)?;
+            }
+        }
+        state.events_since_persist = 0;
+        state.last_persist = Instant::now();
+        Ok(())
+    }
+
+    /// Record in the database how far this index has durably got, and delete the
+    /// outbox events no index needs any more.
+    fn acknowledge(&self, db: &Db, state: &mut SyncState) -> Result<()> {
+        let Some(durable) = self.parts().iter().map(|p| p.durable_state().seq()).min().flatten() else {
+            return Ok(());
+        };
+        if state.acked.is_some_and(|a| a >= durable) {
+            return Ok(());
+        }
+        let trim = self.config.trim_outbox;
+        db.update(|tx| {
+            let head = tx.stream_head(OUTBOX_STREAM)?;
+            if durable > head || head == 0 {
+                return Ok(()); // nothing to acknowledge in this database
+            }
+            tx.ack(OUTBOX_STREAM, &self.config.name, durable)?;
+            if trim {
+                loop {
+                    match tx.trim(OUTBOX_STREAM, durable, false) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        // Another index of this database still needs these events.
+                        Err(Error::Conflict(_)) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        state.acked = Some(durable);
+        Ok(())
+    }
+
+    /// Save everything now, whatever the snapshot interval says, and acknowledge it.
+    pub fn flush(&self, db: &Db) -> Result<()> {
+        let mut state = self.sync.lock().map_err(poisoned)?;
+        self.persist_parts(&mut state)?;
+        self.acknowledge(db, &mut state)
+    }
+
+    /// Throw the index contents away and refill them from the records.
+    pub fn rebuild(&self, db: &Db) -> Result<SyncReport> {
+        let mut report = SyncReport::default();
+        {
+            let _state = self.sync.lock().map_err(poisoned)?;
+            self.rebuild_parts(db, &self.parts(), &mut report)?;
+        }
+        let after = self.sync(db)?;
+        report.events = after.events;
+        report.lag = after.lag;
+        Ok(report)
+    }
+
+    fn rebuild_parts(&self, db: &Db, parts: &[&dyn IndexPart], report: &mut SyncReport) -> Result<()> {
+        // The watermark is read BEFORE the records. A change committed while the scan
+        // runs is either seen by the scan, or has an event after this watermark that
+        // is replayed afterwards, or both; applying it twice is harmless.
+        let head = db.read()?.stream_head(OUTBOX_STREAM)?;
+        for part in parts {
+            part.clear()?;
+        }
+        for collection in &self.config.collections {
+            let mut after: Option<String> = None;
+            loop {
+                // A fresh snapshot per page, so a long rebuild does not pin old pages
+                // of the database.
+                let page = db.read()?.scan(collection, after.as_deref(), self.config.batch_size.min(1000))?;
+                let Some(last) = page.last() else { break };
+                after = Some(last.id.clone());
+                for rec in &page {
+                    match Document::from_value(&rec.id, &rec.value) {
+                        Ok(doc) => {
+                            report.upserts += 1;
+                            for part in parts {
+                                part.upsert(&self.input(collection, &doc))?;
+                            }
+                        }
+                        Err(_) => report.skipped += 1,
+                    }
+                }
+            }
+        }
+        for part in parts {
+            part.commit(Watermark::At(head), true)?;
+        }
+        report.rebuilt_parts += parts.len() as u32;
+        Ok(())
+    }
+
+    /// Search, then re-check every candidate against the database.
+    ///
+    /// A hit is returned only if, in one snapshot of the database taken for this call,
+    /// the document exists, has the revision that was indexed, and `access` permits
+    /// it. The returned document is the one read from that snapshot.
+    pub fn search(&self, db: &Db, request: &SearchRequest, access: &Access) -> Result<SearchResponse> {
+        if request.strict {
+            self.sync(db)?;
+        }
+        let text = request.text.as_deref().filter(|t| !t.trim().is_empty());
+        let keyword = match (text, &self.keyword) {
+            (Some(text), Some(index)) => Some((text, index)),
+            (Some(_), None) => return Err(Error::invalid("this search index has no keyword index")),
+            (None, _) => None,
+        };
+        let vector = match (&request.vector, &self.vector) {
+            (Some(v), Some(index)) => Some((v, index)),
+            (Some(_), None) => return Err(Error::invalid("this search index has no vector index")),
+            (None, _) => None,
+        };
+        if keyword.is_none() && vector.is_none() {
+            return Err(Error::invalid("a search needs some text, a vector, or both"));
+        }
+        if !request.rrf_k.is_finite() || request.rrf_k < 0.0 {
+            return Err(Error::invalid("rrf_k must be zero or more"));
+        }
+        if let Some(wanted) = &request.collections {
+            if let Some(unknown) = wanted.iter().find(|c| !self.config.collections.contains(c)) {
+                return Err(Error::invalid(format!("collection {unknown:?} is not covered by this search index")));
+            }
+        }
+        let collections: Vec<String> = self
+            .config
+            .collections
+            .iter()
+            .filter(|c| request.collections.as_ref().is_none_or(|wanted| wanted.contains(c)))
+            .filter(|c| access.permits_collection(c))
+            .cloned()
+            .collect();
+
+        // The snapshot comes first: anything indexed after it has a revision the
+        // snapshot does not know and is dropped by the re-check.
+        let tx = db.read()?;
+        let (_, lag) = self.lag_in(&tx)?;
+        let mut diagnostics = Diagnostics::default();
+        if collections.is_empty() || request.limit == 0 {
+            return Ok(SearchResponse { hits: Vec::new(), lag, diagnostics });
+        }
+        let filter = Filter { collections: &collections, principals: access.principals.as_deref() };
+
+        type Key = (String, String);
+        let mut verdicts: HashMap<(Key, u64), Option<Document>> = HashMap::new();
+        let mut fetch = request.limit.saturating_mul(request.oversample.max(1)).max(10);
+        let ceiling = request.limit.saturating_mul(64).clamp(1000, 100_000);
+        let mut vector_seen_before: Option<usize> = None;
+        loop {
+            diagnostics.rounds += 1;
+            let keyword_hits = match &keyword {
+                Some((text, index)) => index.search(text, &filter, fetch)?,
+                None => Vec::new(),
+            };
+            let vector_chunks = match &vector {
+                Some((v, index)) => index.search(v, &filter, fetch)?,
+                None => Vec::new(),
+            };
+            diagnostics.keyword_candidates = keyword_hits.len();
+            diagnostics.vector_candidates = vector_chunks.len();
+            // A short list means the index has nothing more, except that an
+            // approximate vector index can come up short by itself: believe it only
+            // once asking for more did not produce more.
+            let vector_done = match &vector {
+                Some((_, index)) if !index.is_exact() => {
+                    vector_chunks.len() < fetch && vector_seen_before == Some(vector_chunks.len())
+                }
+                _ => vector_chunks.len() < fetch,
+            };
+            vector_seen_before = Some(vector_chunks.len());
+            let exhausted = keyword_hits.len() < fetch && vector_done;
+            // Several chunks of one document may match: keep the best (the first).
+            let mut vector_hits: Vec<Candidate> = Vec::with_capacity(vector_chunks.len());
+            for c in vector_chunks {
+                if !vector_hits.iter().any(|h| h.collection == c.collection && h.id == c.id) {
+                    vector_hits.push(c);
+                }
+            }
+
+            let key_of = |c: &Candidate| (c.collection.clone(), c.id.clone());
+            // If an index returns a document twice, its best-ranked entry counts.
+            let by_key = |list: &[Candidate]| -> HashMap<Key, Candidate> {
+                let mut map = HashMap::new();
+                for c in list {
+                    map.entry(key_of(c)).or_insert_with(|| c.clone());
+                }
+                map
+            };
+            let (from_keyword, from_vector) = (by_key(&keyword_hits), by_key(&vector_hits));
+            let mut lists: Vec<Vec<Key>> = Vec::new();
+            if keyword.is_some() {
+                lists.push(keyword_hits.iter().map(key_of).collect());
+            }
+            if vector.is_some() {
+                lists.push(vector_hits.iter().map(key_of).collect());
+            }
+            let fused = reciprocal_rank_fusion(&lists, request.rrf_k);
+            let single_list = lists.len() == 1;
+
+            let mut hits = Vec::new();
+            let (mut deleted, mut stale, mut forbidden) = (0, 0, 0);
+            for f in fused {
+                let k = from_keyword.get(&f.key);
+                let v = from_vector.get(&f.key);
+                let (collection, id) = &f.key;
+                // Both indexes must have seen the same revision, and it must be the
+                // current one.
+                let revision = match (k, v) {
+                    (Some(a), Some(b)) if a.revision != b.revision => {
+                        stale += 1;
+                        continue;
+                    }
+                    (Some(a), _) => a.revision,
+                    (None, Some(b)) => b.revision,
+                    (None, None) => continue,
+                };
+                let verdict = match verdicts.get(&(f.key.clone(), revision)) {
+                    Some(seen) => seen.clone(),
+                    None => {
+                        let checked = match tx.get(collection, id)? {
+                            None => {
+                                deleted += 1;
+                                None
+                            }
+                            Some(rec) => match Document::from_value(id, &rec.value) {
+                                Err(_) => {
+                                    deleted += 1; // no longer a document
+                                    None
+                                }
+                                Ok(doc) if doc.revision != revision => {
+                                    stale += 1;
+                                    None
+                                }
+                                Ok(doc) if !access.permits(collection, &doc.acl) => {
+                                    forbidden += 1;
+                                    None
+                                }
+                                Ok(doc) => Some(doc),
+                            },
+                        };
+                        verdicts.insert((f.key.clone(), revision), checked.clone());
+                        checked
+                    }
+                };
+                let Some(document) = verdict else { continue };
+                let chunk = v.and_then(|c| c.chunk).and_then(|n| {
+                    document.chunks.get(n as usize).map(|c| ChunkRef { index: n, start: c.start, end: c.end })
+                });
+                let (mut keyword_rank, mut vector_rank) = (None, None);
+                let mut ranks = f.ranks.iter();
+                if keyword.is_some() {
+                    keyword_rank = ranks.next().copied().flatten();
+                }
+                if vector.is_some() {
+                    vector_rank = ranks.next().copied().flatten();
+                }
+                let score = match (single_list, k, v) {
+                    (true, Some(c), _) | (true, None, Some(c)) => c.score,
+                    _ => f.score,
+                };
+                hits.push(Hit { collection: collection.clone(), document, score, keyword_rank, vector_rank, chunk });
+                if hits.len() == request.limit {
+                    break;
+                }
+            }
+            diagnostics.dropped_deleted += deleted;
+            diagnostics.dropped_stale += stale;
+            diagnostics.dropped_forbidden += forbidden;
+            if hits.len() == request.limit || exhausted || fetch >= ceiling {
+                return Ok(SearchResponse { hits, lag, diagnostics });
+            }
+            // Too many candidates were dropped: ask the indexes for more.
+            fetch = fetch.saturating_mul(4).min(ceiling);
+        }
+    }
+}

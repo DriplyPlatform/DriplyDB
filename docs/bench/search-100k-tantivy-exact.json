@@ -1,0 +1,11 @@
+{
+  "docs": 100000, "words_per_doc": 120, "dimensions": 384, "chunks": 199998, "keyword": "Tantivy", "vector": "Some(Exact)", "encrypted": false,
+  "storage": "plain",
+  "load_seconds": 8.00, "database_bytes": 570429440, "text_bytes": 56650259,
+  "index_seconds": 108.76, "index_docs_per_second": 919, "save_seconds": 0.00,
+  "index_bytes": 343494551, "keyword_index_bytes": 27397525, "vector_index_bytes": 316097026, "index_bytes_per_doc": 3435,
+  "memory_before_index_bytes": 52146176, "memory_with_index_bytes": 419663872, "memory_highest_seen_bytes": 460353536,
+  "latency": {"keyword": {"p50_ms": 3.052, "p95_ms": 5.685, "p99_ms": 16.698, "max_ms": 39.316}, "vector": {"p50_ms": 35.933, "p95_ms": 72.757, "p99_ms": 101.688, "max_ms": 124.567}, "hybrid": {"p50_ms": 30.284, "p95_ms": 41.592, "p99_ms": 47.347, "max_ms": 57.857}},
+  "recall_at_10": null,
+  "reopen_seconds": 0.93, "rebuild_seconds": 5.15
+}

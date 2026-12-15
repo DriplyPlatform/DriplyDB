@@ -1,0 +1,23 @@
+[package]
+name = "driply-search"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+# Nothing optional is built by default: the crate then has a small in-memory keyword
+# index and an exact vector index, pure Rust, no C or C++ compiler needed.
+default = []
+# Keyword index on disk (Tantivy, MIT, pure Rust with the features chosen below).
+tantivy = ["dep:tantivy"]
+# Approximate vector index (USearch, Apache-2.0). Compiles C++: needs a C++ compiler.
+usearch = ["dep:usearch"]
+
+[dependencies]
+driply-types.workspace = true
+driply-core.workspace = true
+chacha20poly1305 = "0.11.0"
+getrandom = "0.4.4"
+zeroize = "1.9.2"
+tantivy = { version = "0.27.0", default-features = false, features = ["mmap", "lz4-compression"], optional = true }
+usearch = { version = "2.26.6", optional = true }
