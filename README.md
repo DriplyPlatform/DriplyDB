@@ -86,6 +86,7 @@ Keyring, KWallet).
 driply-vault store orders --generate          # a new random key, kept under the name "orders"
 driply-vault store orders --from-key-file my.key   # or copy an existing key file into the keystore
 driply-vault check orders --db orders.drip    # is it there, and does it open this database?
+driply-vault export orders --to-key-file E:\orders-backup.key   # a backup copy (see the warning below)
 driply-vault remove orders --yes
 ```
 
@@ -93,7 +94,31 @@ A key is never taken from the command line and never printed: `store` reads it
 from a prompt (without echo), from standard input (`--stdin`), or from a key file.
 `store` will not overwrite a key unless you add `--replace`.
 
-In Rust, every key source (keystore, key file, passphrase) implements
+**Back up a keystore key with `export`.** It writes the key into a new key file (the
+`driply keygen` format), readable by you only, and never overwrites an existing file.
+
+> **Warning: an exported key file holds the key in clear.** Anyone who can read it can
+> open every database that key encrypts. Write it straight to a removable drive (or put
+> its contents in a password manager), keep that offline and somewhere safe, and do not
+> leave a copy on the computer or next to the database. To use it again:
+> `driply-vault store orders --from-key-file E:\orders-backup.key`.
+
+**On Windows, a key file encrypted for your account (DPAPI).** Instead of Credential
+Manager, the key can live in a file that Windows encrypts for the current Windows user:
+
+```
+driply-vault store --to-dpapi-file orders.dpapi --generate
+driply-vault check --dpapi-file orders.dpapi --db orders.drip
+driply-vault export --dpapi-file orders.dpapi --to-key-file E:\orders-backup.key
+```
+
+A copy of that file is useless on another machine or to another Windows user, so it is
+safe against a stolen disk or a copied folder. It is **not** safe against programs you
+run yourself: any program running as you can decrypt it, without a prompt. It is also
+lost if your Windows profile is lost, or if an administrator resets your password (a
+password you change yourself is fine), so export a backup too.
+
+In Rust, every key source (keystore, DPAPI key file, key file, passphrase) implements
 `driply_vault::KeyProvider`, whose `encryption()` gives the value for
 `Options::encryption`:
 
@@ -103,19 +128,21 @@ let db = Db::open("orders.drip", Options { encryption: Some(key.encryption()?), 
 ```
 
 What you must know (details in [ADR 0009](docs/adr/0009-vault-keys-rotation-identities.md)
-and T50 to T57 in `docs/threat-model.md`):
-- The keystore protects a key from **other** users and from a copied disk, not from
-  programs you run yourself.
+and T50 to T59 in `docs/threat-model.md`):
+- The keystore (and a DPAPI key file) protects a key from **other** users and from a
+  copied disk, not from programs you run yourself.
 - **A key kept only in the keystore is lost with it** (reinstall, new machine,
-  `remove`). `--generate` warns about this. Keep a copy: make the key with `driply
-  keygen` into a file you store offline, then `store --from-key-file`.
+  `remove`). `--generate` warns about this. Keep a copy with `export`, offline.
 - A headless Linux server usually has no Secret Service; `driply-vault` says so,
   and you use a key file there (the server's choice too, ADR 0005).
-- Tested on Windows (create, read, open an encrypted database, remove). On Linux
-  only the "no Secret Service" path was run; macOS has not been run. CI skips the
-  round trip where no keystore works.
-- Key rotation, agent identities and audited key access are designed (ADR 0009),
-  not built.
+- Tested on Windows (keystore and DPAPI key file: create, read, open an encrypted
+  database, remove; export). On Linux only the "no Secret Service" path has been run
+  so far; a CI job that starts a Secret Service (gnome-keyring) is written but has not
+  run yet. macOS has not been run.
+- Keys are changed offline in v1 (owner decision, ADR 0009 O1): `driply rekey` replaces
+  the key that unlocks a file; copying it to a new file under a new key (`backup_with`)
+  also replaces the inner data key. Online rotation, agent identities and audited key
+  access are designed (ADR 0009), not built.
 
 ### What the tests cover
 

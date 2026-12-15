@@ -73,6 +73,18 @@ impl DbKey {
         Encryption { key: KeySource::Raw(Secret::new(self.0.to_vec())), kdf: KdfParams::default() }
     }
 
+    /// The key as 64 lowercase hexadecimal characters (the `driply keygen` format). Wiped when
+    /// dropped.
+    pub(crate) fn to_hex(&self) -> Zeroizing<String> {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut out = Zeroizing::new(String::with_capacity(2 * KEY_LEN));
+        for b in self.0.iter() {
+            out.push(char::from(DIGITS[usize::from(b >> 4)]));
+            out.push(char::from(DIGITS[usize::from(b & 0x0f)]));
+        }
+        out
+    }
+
     /// The keystore form: magic, then the key. Wiped when dropped.
     pub(crate) fn to_envelope(&self) -> Zeroizing<Vec<u8>> {
         let mut out = Zeroizing::new(Vec::with_capacity(ENVELOPE_LEN));
@@ -133,6 +145,8 @@ mod tests {
         let err = DbKey::from_hex(&bad).unwrap_err();
         assert!(!err.to_string().contains("zz"), "error must not echo key text: {err}");
         assert!(DbKey::from_bytes(&[1u8; 31]).is_err());
+        assert_eq!(key.to_hex().as_str(), hex.to_ascii_lowercase());
+        assert!(DbKey::from_hex(&key.to_hex()).unwrap().same_as(&key));
     }
 
     #[test]

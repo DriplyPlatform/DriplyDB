@@ -3,13 +3,14 @@
 
 use crate::{DbKey, KeyProvider, Result, VaultError};
 use driply_core::{Encryption, KdfParams, KeySource, Secret};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 /// A key file: 32 raw bytes, or 64 hexadecimal characters (what `driply keygen` writes).
 ///
-/// The file should be readable by its owner only; `driply keygen` creates it that way
-/// (threat model T31). This type does not check the file's permissions.
+/// The file should be readable by its owner only; `driply keygen` and [`KeyFile::create`]
+/// create it that way (threat model T31). Loading does not check the file's permissions.
 #[derive(Debug, Clone)]
 pub struct KeyFile {
     path: PathBuf,
@@ -18,6 +19,33 @@ pub struct KeyFile {
 impl KeyFile {
     pub fn new(path: impl AsRef<Path>) -> KeyFile {
         KeyFile { path: path.as_ref().to_path_buf() }
+    }
+
+    /// Write `key` to a new key file at `path` as 64 hexadecimal characters (the `driply keygen`
+    /// format), readable and writable by its owner only. Refuses to overwrite an existing file
+    /// ([`VaultError::AlreadyExists`]). The file is read back and compared before this returns.
+    ///
+    /// The file holds the key **in clear**: anyone who can read it can open the database. Keep
+    /// it offline (a removable drive in a safe, a password manager), not next to the database.
+    pub fn create(path: impl AsRef<Path>, key: &DbKey) -> Result<KeyFile> {
+        let file = KeyFile::new(path);
+        write_new_owner_only(&file.path, key.to_hex().as_bytes())?;
+        let check = file.load().and_then(|back| {
+            if back.same_as(key) {
+                Ok(())
+            } else {
+                Err(VaultError::Io(format!("key file {} reads back differently", file.path.display())))
+            }
+        });
+        if let Err(e) = check {
+            let _ = std::fs::remove_file(&file.path);
+            return Err(e);
+        }
+        Ok(file)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Read and parse the file.
@@ -45,6 +73,26 @@ impl KeyProvider for KeyFile {
     fn encryption(&self) -> Result<Encryption> {
         Ok(self.load()?.encryption())
     }
+}
+
+/// Create a new file at `path` that only its owner can read or write (Unix 0600; Windows: the
+/// current user and SYSTEM, nothing inherited from the folder), write `content` and flush it to
+/// disk. Refuses to overwrite. If writing fails, the partial file is removed.
+pub(crate) fn write_new_owner_only(path: &Path, content: &[u8]) -> Result<()> {
+    let shown = path.display();
+    let mut file = driply_core::owner_only::create_new(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            VaultError::AlreadyExists(format!("{shown} already exists; it was not changed"))
+        } else {
+            VaultError::Io(format!("cannot create {shown}: {e}"))
+        }
+    })?;
+    if let Err(e) = file.write_all(content).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(VaultError::Io(format!("cannot write {shown}: {e}")));
+    }
+    Ok(())
 }
 
 /// A passphrase. The database stretches it with Argon2id (ADR 0003), using the cost parameters

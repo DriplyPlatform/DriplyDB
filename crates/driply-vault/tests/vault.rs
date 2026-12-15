@@ -1,12 +1,15 @@
 //! Vault tests: the OS keystore round trip (Windows here; macOS and Linux in CI when a keystore
-//! is available, skipped with a message when it is not), key files and passphrases, opening a
-//! real encrypted database through the public API, and the `driply-vault` command.
+//! is available, skipped with a message when it is not, unless DRIPLY_VAULT_REQUIRE_KEYSTORE=1),
+//! key files, DPAPI key files (Windows), `export`, passphrases, opening a real encrypted
+//! database through the public API, and the `driply-vault` command.
 //!
 //! Every keystore entry these tests create is named `driply-vault-test-<pid>-<n>` and removed
 //! by a guard, also when an assertion fails. The keys are random and thrown away.
 
 use driply_core::{Db, Encryption, Error, KdfParams, Options, Value};
-use driply_vault::{DbKey, KeyFile, KeyName, KeyProvider, KeystoreKey, OsKeystore, Passphrase, VaultError};
+use driply_vault::{
+    DbKey, DpapiKeyFile, KeyFile, KeyName, KeyProvider, KeystoreKey, OsKeystore, Passphrase, VaultError,
+};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -50,12 +53,17 @@ impl Drop for Entry {
 }
 
 /// The keystore, or `None` (with a message) when this machine has none that works, such as a
-/// Linux CI runner without a Secret Service. On Windows a missing keystore is a failure;
-/// on macOS and Linux the test is skipped (a CI runner may have a locked or no keychain).
+/// Linux machine without a Secret Service. On Windows a missing keystore is a failure; on macOS
+/// and Linux the test is skipped, unless the environment variable
+/// `DRIPLY_VAULT_REQUIRE_KEYSTORE=1` is set: the Linux CI job starts a Secret Service and sets
+/// it, so there a missing keystore fails the build instead of silently skipping.
 fn keystore_or_skip(test: &str) -> Option<OsKeystore> {
     let unavailable = |e: VaultError| {
         if cfg!(windows) {
             panic!("Windows Credential Manager must be available: {e}");
+        }
+        if std::env::var("DRIPLY_VAULT_REQUIRE_KEYSTORE").is_ok_and(|v| v == "1") {
+            panic!("DRIPLY_VAULT_REQUIRE_KEYSTORE=1 but the OS keystore is not usable: {e}");
         }
         assert_eq!(e.code(), "keystore_unavailable", "{e}");
         eprintln!("SKIPPED {test}: no usable OS keystore here: {e}");
@@ -284,4 +292,172 @@ fn command_never_takes_or_prints_keys() {
     assert_eq!(code, 1);
     assert!(err.contains("not_found"), "{err}");
     assert_eq!(vault(&["remove", &name, "--yes"], "").0, 1);
+}
+
+/// Fixed, throwaway key bytes, so a test can look for them in a file.
+fn known_key() -> (DbKey, [u8; 32], String) {
+    let bytes: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(53).wrapping_add(7));
+    let hex = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    (DbKey::from_bytes(&bytes).unwrap(), bytes, hex)
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn key_file_create_is_owner_only_and_never_overwrites() {
+    let mut files = Files::default();
+    let (key, _, hex) = known_key();
+    let path = files.path("created.key");
+    let file = KeyFile::create(&path, &key).unwrap();
+    assert!(file.load().unwrap().same_as(&key));
+    // The `driply keygen` format: 64 hex characters, nothing else.
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), hex);
+    driply_core::owner_only::check(&path).unwrap();
+
+    let other = DbKey::generate().unwrap();
+    assert_eq!(KeyFile::create(&path, &other).unwrap_err().code(), "already_exists");
+    assert!(KeyFile::new(&path).load().unwrap().same_as(&key), "a refused create must not change the file");
+}
+
+#[test]
+fn export_copies_a_keystore_key_to_an_owner_only_file() {
+    let mut files = Files::default();
+    // Usage errors need no keystore.
+    assert_eq!(vault(&["export", "x"], "").0, 2, "export without --to-key-file must be refused");
+    assert_eq!(vault(&["export", "--to-key-file", "f"], "").0, 2, "export without a key must be refused");
+    assert_eq!(vault(&["export", "x", "--db", "d", "--to-key-file", "f"], "").0, 2);
+
+    let Some(ks) = keystore_or_skip("export_copies_a_keystore_key_to_an_owner_only_file") else { return };
+    let e = entry(&ks, "export");
+    let name = e.name.as_str().to_string();
+    let (key, _, hex) = known_key();
+    ks.store(&e.name, &key, false).unwrap();
+
+    let target = files.path("exported.key");
+    let target_s = target.to_str().unwrap();
+    let (code, out, err) = vault(&["export", &name, "--to-key-file", target_s], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains(&hex) && !err.contains(&hex), "export must not print the key");
+    assert!(out.contains("IN CLEAR") && out.contains("\"owner_only\":true"), "{out}");
+    assert!(KeyFile::new(&target).load().unwrap().same_as(&key));
+    driply_core::owner_only::check(&target).unwrap();
+
+    // The exported file opens a database made with the keystore key, and `check` reports it.
+    let db_path = files.path("export.drip");
+    create_db(&db_path, KeystoreKey::in_keystore(ks.clone(), e.name.clone()).encryption().unwrap());
+    let (code, out, err) = vault(&["check", "--key-file", target_s, "--db", db_path.to_str().unwrap()], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("\"opens\":true") && out.contains("\"owner_only\":true"), "{out}");
+
+    // Never overwrites, even with the same key; the file is left as it was.
+    let before = std::fs::read(&target).unwrap();
+    let (code, _, err) = vault(&["export", &name, "--to-key-file", target_s], "");
+    assert_eq!(code, 1);
+    assert!(err.contains("already_exists"), "{err}");
+    assert_eq!(std::fs::read(&target).unwrap(), before);
+
+    // A missing key creates no file.
+    ks.remove(&e.name).unwrap();
+    let missing = files.path("missing.key");
+    let (code, _, err) = vault(&["export", &name, "--to-key-file", missing.to_str().unwrap()], "");
+    assert_eq!(code, 1);
+    assert!(err.contains("not_found"), "{err}");
+    assert!(!missing.exists(), "a failed export must not leave a file");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn dpapi_key_files_are_refused_off_windows() {
+    let mut files = Files::default();
+    let path = files.path("k.dpapi");
+    let err = DpapiKeyFile::create(&path, &DbKey::generate().unwrap()).unwrap_err();
+    assert_eq!(err.code(), "keystore_unavailable", "{err}");
+    assert!(!path.exists());
+    let (code, _, err) = vault(&["store", "--to-dpapi-file", path.to_str().unwrap(), "--generate"], "");
+    assert_eq!(code, 1);
+    assert!(err.contains("only on Windows"), "{err}");
+}
+
+#[cfg(windows)]
+#[test]
+fn dpapi_key_file_round_trip_opens_an_encrypted_database() {
+    let mut files = Files::default();
+    let (key, bytes, hex) = known_key();
+    let path = files.path("k.dpapi");
+    let file = DpapiKeyFile::create(&path, &key).unwrap();
+    assert!(file.describe().starts_with("DPAPI key file"));
+
+    // The key is not in the file, neither as bytes nor as hex text, and the file is owner-only.
+    let raw = std::fs::read(&path).unwrap();
+    assert!(raw.starts_with(b"DRIPDPA1"));
+    assert!(!contains(&raw, &bytes) && !contains(&raw, hex.as_bytes()), "key stored in clear");
+    driply_core::owner_only::check(&path).unwrap();
+
+    // Through the provider: create and reopen a real database; another key is refused.
+    let db_path = files.path("dpapi.drip");
+    create_db(&db_path, file.encryption().unwrap());
+    assert_eq!(read_db(&db_path, Some(file.encryption().unwrap())).unwrap(), Value::from(SECRET_VALUE));
+    assert_eq!(read_db(&db_path, Some(key.encryption())).unwrap(), Value::from(SECRET_VALUE));
+    let other = DbKey::generate().unwrap();
+    assert!(matches!(read_db(&db_path, Some(other.encryption())), Err(Error::Unauthorized(_))));
+
+    // Never overwritten.
+    assert_eq!(DpapiKeyFile::create(&path, &other).unwrap_err().code(), "already_exists");
+    assert_eq!(std::fs::read(&path).unwrap(), raw, "a refused create must not change the file");
+
+    // A damaged blob is refused by Windows; a file without the marker is not a DPAPI key file
+    // (for example a plain key file given by mistake).
+    let mut damaged = raw.clone();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 0x01;
+    let damaged_path = files.path("damaged.dpapi");
+    std::fs::write(&damaged_path, &damaged).unwrap();
+    let err = DpapiKeyFile::new(&damaged_path).load().unwrap_err();
+    assert_eq!(err.code(), "keystore_error", "{err}");
+    assert!(err.to_string().contains("could not decrypt"), "{err}");
+    let plain_path = files.path("plain.key");
+    std::fs::write(&plain_path, &hex).unwrap();
+    assert_eq!(DpapiKeyFile::new(&plain_path).load().unwrap_err().code(), "invalid_input");
+    assert_eq!(DpapiKeyFile::new(files.path("absent.dpapi")).load().unwrap_err().code(), "io");
+}
+
+#[cfg(windows)]
+#[test]
+fn dpapi_commands_store_check_and_export() {
+    let mut files = Files::default();
+    let (key, _, hex) = known_key();
+    let path = files.path("cli.dpapi");
+    let p = path.to_str().unwrap();
+
+    assert_eq!(vault(&["store", "--to-dpapi-file", p, "--generate", "--replace"], "").0, 2, "--replace refused");
+    assert_eq!(vault(&["store", "--to-dpapi-file"], "").0, 2);
+    assert!(!path.exists());
+
+    let (code, out, err) = vault(&["store", "--to-dpapi-file", p, "--stdin"], &format!("{hex}\n"));
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains(&hex) && !err.contains(&hex), "store must not print the key");
+    assert!(out.contains("\"owner_only\":true") && out.contains("current Windows user"), "{out}");
+    assert!(DpapiKeyFile::new(&path).load().unwrap().same_as(&key));
+
+    let (code, _, err) = vault(&["store", "--to-dpapi-file", p, "--generate"], "");
+    assert_eq!(code, 1);
+    assert!(err.contains("already_exists"), "{err}");
+    assert!(DpapiKeyFile::new(&path).load().unwrap().same_as(&key), "the file must be unchanged");
+
+    let db_path = files.path("cli-dpapi.drip");
+    create_db(&db_path, key.encryption());
+    let db = db_path.to_str().unwrap();
+    let (code, out, err) = vault(&["check", "--dpapi-file", p, "--db", db], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("\"opens\":true") && !out.contains(&hex), "{out}");
+
+    // Back up the DPAPI-protected key as a plain key file (a DPAPI file is lost with the
+    // Windows profile).
+    let backup = files.path("cli-backup.key");
+    let (code, out, err) = vault(&["export", "--dpapi-file", p, "--to-key-file", backup.to_str().unwrap()], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains(&hex), "{out}");
+    assert!(KeyFile::new(&backup).load().unwrap().same_as(&key));
 }

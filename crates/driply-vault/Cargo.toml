@@ -34,6 +34,9 @@ keyring-core = "1.1.0"
 # The default `search` feature pulls in regex and is not needed.
 [target."cfg(windows)".dependencies]
 windows-native-keyring-store = { version = "1.1.0", default-features = false }
+# DPAPI key files (src/dpapi/windows.rs): CryptProtectData / CryptUnprotectData. Microsoft's raw
+# bindings, already used by driply-storage; no maintained safe wrapper for user-scope DPAPI exists.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 # macOS login Keychain (links Apple's Security framework; no C compiler needed).
 [target."cfg(target_os = \"macos\")".dependencies]
