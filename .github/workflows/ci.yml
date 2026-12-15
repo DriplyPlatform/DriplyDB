@@ -49,8 +49,9 @@ jobs:
   # The optional search crate, without anything that needs a C or C++ compiler: first
   # with no engine at all (built-in keyword index and exact vector index), then with
   # Tantivy, which is pure Rust in the configuration used here. USearch (C++) is only
-  # built by the "all backends" job above. The crate is not a dependency of the CLI,
-  # so the redb-only job is unaffected by it.
+  # built by the "all backends" job above. The CLI uses the crate through driply-memory
+  # with no optional engine (Thai word segmentation is ICU4X, pure Rust), so the
+  # redb-only job above also proves that path needs no C compiler.
   search-no-c:
     name: search crate (no C compiler features)
     runs-on: ubuntu-latest
@@ -60,8 +61,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test with no optional engine
         run: cargo test -p driply-search
-      - name: Test with Tantivy only
-        run: cargo test -p driply-search --features tantivy
+      - name: Test with Tantivy and the DriplyQL search stage
+        run: cargo test -p driply-search --features tantivy,ql
+      - name: Test memory recall (keyword and hybrid)
+        run: cargo test -p driply-memory
 
   lint:
     runs-on: ubuntu-latest

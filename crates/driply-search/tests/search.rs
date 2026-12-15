@@ -290,12 +290,13 @@ fn the_background_worker_keeps_the_index_current_and_saves_it_on_stop() {
             put(&db, &doc(&format!("d{i}"), &unique_text(&format!("d{i}"), 1), &["*"]));
         }
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !index.status(&db).unwrap().lag.is_caught_up() {
+        // The index can be caught up a moment before the worker counts its pass.
+        while !index.status(&db).unwrap().lag.is_caught_up() || worker.passes() == 0 {
             assert!(Instant::now() < deadline, "worker did not catch up: {:?}", worker.last_error());
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(keyword_ids(&index, &db, "uniqd7v1", &Access::all()), ["d7"]);
-        assert!(worker.passes() > 0 && worker.last_error().is_none());
+        assert!(worker.passes() > 0 && worker.last_error().is_none(), "{:?}", worker.last_error());
         worker.stop();
         let status = index.status(&db).unwrap();
         assert_eq!(status.vector.unwrap().durable, Watermark::At(50), "stopping the worker saves the index");

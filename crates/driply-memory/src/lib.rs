@@ -286,10 +286,15 @@ pub struct Hit {
     /// [`recall_hybrid`]: the fused score (higher is better, comparable only within
     /// one answer).
     pub score: f64,
-    /// [`recall_hybrid`] only: position (from 1) in the keyword ranking.
-    pub keyword_rank: Option<usize>,
-    /// [`recall_hybrid`] only: position (from 1) among the vector index's nearest memories.
-    pub vector_rank: Option<usize>,
+}
+
+/// Where a [`recall_hybrid`] hit came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ranks {
+    /// Position (from 1) in the keyword ranking, if the words matched.
+    pub keyword: Option<usize>,
+    /// Position (from 1) among the vector index's nearest memories, if it was one.
+    pub vector: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -303,6 +308,8 @@ pub struct Recall {
     /// [`recall_hybrid`] only: how far the vector index was behind the database.
     /// Memories it has not indexed yet can still be found by their words.
     pub index_lag: Option<driply_search::Lag>,
+    /// [`recall_hybrid`] only: one entry per hit, in the same order. Empty for [`recall`].
+    pub ranks: Vec<Ranks>,
 }
 
 /// The search index's word cutting ([`driply_search::tokenize`]).
@@ -318,7 +325,7 @@ fn tokenize(text: &str) -> Vec<String> {
 pub fn recall<T: Read + ?Sized>(tx: &T, query: &str, scope: &str, limit: usize, now_ms: u64) -> Result<Recall> {
     let (mut hits, scanned, scan_truncated) = keyword_ranked(tx, query, scope, now_ms)?;
     hits.truncate(limit);
-    Ok(Recall { hits, scanned, scan_truncated, index_lag: None })
+    Ok(Recall { hits, scanned, scan_truncated, index_lag: None, ranks: Vec::new() })
 }
 
 /// Every live memory of `scope` matching `query`, ranked as [`recall`] ranks them, with
@@ -372,7 +379,7 @@ fn keyword_ranked<T: Read + ?Sized>(tx: &T, query: &str, scope: &str, now_ms: u6
                     score += idf * tf * (K1 + 1.0) / (tf + K1 * norm);
                 }
             }
-            (terms.is_empty() || score > 0.0).then_some(Hit { record, score, keyword_rank: None, vector_rank: None })
+            (terms.is_empty() || score > 0.0).then_some(Hit { record, score })
         })
         .collect();
     hits.sort_by(|a, b| {
@@ -441,21 +448,22 @@ pub fn recall_hybrid<T: Read + ?Sized>(
     for h in keyword {
         records.entry(h.record.memory_id.clone()).or_insert(h.record);
     }
-    let mut hits: Vec<Hit> = reciprocal_rank_fusion(&[keyword_ids, vector_ids], 60.0)
+    let mut fused: Vec<(Hit, Ranks)> = reciprocal_rank_fusion(&[keyword_ids, vector_ids], 60.0)
         .into_iter()
         .filter_map(|f| {
             let record = records.remove(&f.key)?;
-            Some(Hit { record, score: f64::from(f.score), keyword_rank: f.ranks[0], vector_rank: f.ranks[1] })
+            Some((Hit { record, score: f64::from(f.score) }, Ranks { keyword: f.ranks[0], vector: f.ranks[1] }))
         })
         .collect();
-    hits.sort_by(|a, b| {
+    fused.sort_by(|(a, _), (b, _)| {
         b.score
             .total_cmp(&a.score)
             .then(b.record.observed_at.cmp(&a.record.observed_at))
             .then(a.record.memory_id.cmp(&b.record.memory_id))
     });
-    hits.truncate(limit);
-    Ok(Recall { hits, scanned, scan_truncated, index_lag: Some(found.lag) })
+    fused.truncate(limit);
+    let (hits, ranks) = fused.into_iter().unzip();
+    Ok(Recall { hits, scanned, scan_truncated, index_lag: Some(found.lag), ranks })
 }
 
 /// Token estimate used for budgeting: one token per four characters, rounded up.
@@ -750,7 +758,7 @@ mod tests {
         // Words and meaning together: "renewal" (keyword) and the DATES direction agree.
         let both = recall_hybrid(&r, &index, "renewal", &DATES, "team-a", 10, 2_000).unwrap();
         assert_eq!(both.hits[0].record.memory_id, "m2");
-        assert_eq!((both.hits[0].keyword_rank, both.hits[0].vector_rank), (Some(1), Some(1)));
+        assert_eq!(both.ranks[0], Ranks { keyword: Some(1), vector: Some(1) });
         assert_eq!(both.index_lag.map(|l| l.events_behind), Some(0));
         drop(r);
 

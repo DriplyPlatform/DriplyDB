@@ -26,3 +26,7 @@ tantivy = { version = "0.27.0", default-features = false, features = ["mmap", "l
 usearch = { version = "2.26.6", optional = true }
 # Word boundaries, with a dictionary for Thai (and Lao, Khmer, Burmese). Unicode-3.0 license, pure Rust.
 icu_segmenter = { version = "2.4.0", default-features = false, features = ["compiled_data", "auto"] }
+
+[[example]]
+name = "real_recall"
+required-features = ["usearch"]
