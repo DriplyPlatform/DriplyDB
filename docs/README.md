@@ -8,7 +8,9 @@
 | `bench/` | Raw benchmark output: `.json` (every run, all backends) and `.txt` (summary table). `.progress` files are the harness's run log. |
 | `threat-model.md` | What is protected, trust assumptions, and each threat with its status and the test that checks it. First draft, with open questions for the owner. |
 | `plan.html` | The build plan: phases, spec-by-spec status, targets versus measured, proposed order, decisions, risks. Open it in a browser. |
-| `server-plan.html` | The server plan (DRIP-007): architecture, transactions under Raft, security for internet exposure, tests on Linux and Windows, milestones S0 to S3, decisions made and new questions. Open it in a browser. |
+| `server-plan.html` | The server plan (DRIP-007): architecture, transactions under Raft, security for internet exposure, tests on Linux and Windows, milestones S0 to S3, the twelve decisions and the answers to N1–N5. Open it in a browser. |
+| `server-design.md` | The S0 server design: replicated command format, state machine and snapshots, interactive transactions, gRPC surface, tokens, audit, key file, listeners, what S1 includes; then the OpenRaft fit check (what the spike proved and did not), the verdict, and open questions for the owner. |
+| `server-api-draft.proto` | Draft gRPC schema for the client and operator APIs. Not compiled, not implemented. |
 
 ## Decisions so far
 
