@@ -54,6 +54,72 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+
+  # The C ABI (crates/driply-ffi) and the Python SDK (sdk/python), docs/adr/0007-c-abi.md.
+  # The Rust tests of the ABI already run in the `test` job above. This job builds the
+  # real shared library the way SDKs ship it, uses it from a C program and from Python.
+  # NOT YET RUN on Linux or macOS: the same steps were run by hand on Windows only
+  # (the C example with MSVC, which this job does not use).
+  ffi-python:
+    name: C ABI + Python SDK (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the shared library (redb only; panics unwind so the ABI can catch them)
+        run: cargo build -p driply-ffi --profile ffi
+      - name: Compile the C example against the checked-in header and run it (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          cc -Wall -Wextra -Werror crates/driply-ffi/examples/c/smoke.c -Icrates/driply-ffi/include \
+            -Ltarget/ffi -ldriply_ffi -o target/ffi/smoke
+          LD_LIBRARY_PATH=target/ffi DYLD_LIBRARY_PATH=target/ffi target/ffi/smoke target/ffi/smoke.drip
+      - uses: astral-sh/setup-uv@v5
+      - name: Python SDK tests against that library
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Windows) lib=driply_ffi.dll ;;
+            macOS) lib=libdriply_ffi.dylib ;;
+            *) lib=libdriply_ffi.so ;;
+          esac
+          export DRIPLY_LIBRARY="${{ github.workspace }}/target/ffi/$lib"
+          uv run --project sdk/python --python 3.11 pytest sdk/python/tests
+
+  # Memory-safety check of the C ABI: its tests, misuse included, under the address
+  # sanitizer. Run by hand on Windows (40 tests, no finding); NOT YET RUN on Linux.
+  ffi-sanitizer:
+    name: C ABI under the address sanitizer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - name: ABI tests with -Zsanitizer=address
+        env:
+          RUSTFLAGS: -D warnings -Zsanitizer=address
+        run: cargo test -p driply-ffi --target x86_64-unknown-linux-gnu --lib --test abi --test misuse
+
+  # DRIP-011 P0: the engine and the C ABI must keep type-checking for the two mobile
+  # targets. This is `cargo check` only: nothing is linked (that needs the Android NDK
+  # and, for iOS, macOS with Xcode) and nothing runs on a device.
+  mobile-check:
+    name: Android and iOS ARM64 type-check (redb only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p driply-ffi --target aarch64-linux-android
+      - run: cargo check -p driply-ffi --target aarch64-apple-ios
+
   # Golden fixtures are frozen: a change to an existing one means the on-disk format
   # changed without a migration. Fail the build on that, whatever the tests say.
   fixtures-frozen:

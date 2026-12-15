@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+.pytest_cache/
+dist/
+uv.lock
+# A copy of the native library placed here for packaging is a build product.
+src/driply/_lib/

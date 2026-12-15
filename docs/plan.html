@@ -199,7 +199,7 @@ footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--li
         <li class="y">Recovery after process kill (tested)</li>
         <li class="n">Power-loss validation</li>
         <li class="h">Golden fixtures done for format v1 (all three backends); migration framework not built</li>
-        <li class="n">Mobile FFI smoke test and offline CRUD</li>
+        <li class="h">FFI layer and offline CRUD through it done on desktop (Windows); no mobile build or device test</li>
       </ul>
     </div>
     <div class="phase part">
@@ -287,9 +287,9 @@ footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--li
         <tr><td class="id">DRIP-010<br>Delivery</td><td><span class="pill part">partly built</span></td>
           <td>Alpha scope from the v1.2 sequencing.</td>
           <td>ADRs for every open decision. Owners. License audit. Pilots with PromptX, Spike and Grephi.</td></tr>
-        <tr><td class="id">DRIP-011<br>Mobile and edge</td><td><span class="pill none">not started</span></td>
-          <td>Nothing. The core is pure Rust with no C dependency, which should help cross-compilation, but that is untested.</td>
-          <td>Android and iOS ARM64 builds. FFI layer. Flutter SDK. Lifecycle, memory-pressure and battery tests on real devices.</td></tr>
+        <tr><td class="id">DRIP-011<br>Mobile and edge</td><td><span class="pill part">started</span></td>
+          <td><code>driply-ffi</code>: a versioned C ABI (34 functions, generated header, shared and static library; ADR 0007) with 44 tests, misuse included, also run under the address sanitizer. A Python SDK over it (<code>sdk/python</code>, 40 tests). All verified on Windows only. The engine and the ABI pass <code>cargo check</code> for Android and iOS ARM64; that is a type-check, not a build.</td>
+          <td>Linked Android and iOS libraries (NDK, Xcode). Linux and macOS runs of the ABI and Python tests (CI job written, not yet run). Flutter, Kotlin and Swift SDKs. Lifecycle, memory-pressure and battery tests on real devices. OS keystore integration.</td></tr>
         <tr><td class="id">DRIP-012<br>Compatibility</td><td><span class="pill none">not started</span></td><td>Nothing.</td><td>SQL subset. Read-only MCP tools. Later Redis and PostgreSQL wire protocols.</td></tr>
         <tr><td class="id">DRIP-013<br>Sync</td><td><span class="pill none">not started</span></td><td>Nothing.</td><td>Per-workspace change log, device identity, tombstones, conflict policies.</td></tr>
         <tr><td class="id">DRIP-014<br>Compression</td><td><span class="pill none">not started</span></td><td>Nothing.</td><td>Scoped content hashing, delta chains, optional vector quantization.</td></tr>
@@ -336,7 +336,7 @@ footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--li
     <li><h3>Search</h3><span class="tag">DRIP-005, 006 · P3</span>
       <p>Optional <code>driply-search</code> crate with Tantivy and USearch. Outbox-driven index worker with watermark and lag reporting. Wire the <code>search</code> stage into DriplyQL and vector candidates into recall. Grephi adapter. 100k then 1M document milestones.</p></li>
     <li><h3>SDKs and mobile</h3><span class="tag">DRIP-011 · P1–P4 mobile track</span>
-      <p><code>driply-ffi</code> with a versioned C ABI. Android and iOS ARM64 builds in CI. Python SDK, then Flutter. Device tests need physical hardware and an iOS signing setup.</p></li>
+      <p><strong>Done:</strong> <code>driply-ffi</code> with a versioned C ABI and a Python SDK (ADR 0007), tested on Windows; Android and iOS ARM64 type-checks in CI. <strong>Left:</strong> real Android and iOS library builds, Flutter SDK, then Kotlin and Swift. Device tests need physical hardware and an iOS signing setup.</p></li>
     <li><h3>Security baseline, import, read-only Studio</h3><span class="tag">DRIP-008, 016, 017, 018</span>
       <p>Encryption at rest is built (needs an independent review). JSON, CSV and SQLite import. A read-only Studio on top of the SDK. This is the set the v1.2 sequencing places right after the core gates.</p></li>
     <li><h3>Server</h3><span class="tag">DRIP-007, 012 · P5</span>

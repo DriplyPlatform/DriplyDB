@@ -1,6 +1,6 @@
 //! driply-ffi: a versioned C ABI over the DriplyDB engine (DRIP-011).
 //!
-//! The design and its reasons are in `docs/adr/0006-c-abi.md`; the C view of it is
+//! The design and its reasons are in `docs/adr/0007-c-abi.md`; the C view of it is
 //! `include/driply.h`, generated from this source. In short:
 //!
 //! * Handles are 64-bit numbers looked up in a table, never pointers, so a closed,

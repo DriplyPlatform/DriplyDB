@@ -3,7 +3,7 @@ name = "driply-ffi"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "Versioned C ABI for DriplyDB (docs/adr/0006-c-abi.md)"
+description = "Versioned C ABI for DriplyDB (docs/adr/0007-c-abi.md)"
 
 [lib]
 name = "driply_ffi"

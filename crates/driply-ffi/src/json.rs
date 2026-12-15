@@ -54,7 +54,7 @@ fn hex_digit(c: u8) -> Option<u8> {
 fn from_hex(text: &str) -> Result<Vec<u8>> {
     let bad = || Error::invalid("\"$bytes\" must hold an even number of hexadecimal digits");
     let raw = text.as_bytes();
-    if raw.len() % 2 != 0 {
+    if !raw.len().is_multiple_of(2) {
         return Err(bad());
     }
     raw.chunks(2)

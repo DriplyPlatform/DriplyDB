@@ -3,7 +3,7 @@
 //! Rust values, calls `ops`, and writes results back.
 //!
 //! The safety contract is the same for every function and is stated once, in the
-//! header's opening comment (`cbindgen.toml`) and in docs/adr/0006-c-abi.md:
+//! header's opening comment (`cbindgen.toml`) and in docs/adr/0007-c-abi.md:
 //! every `driply_str` must point at `len` readable bytes (or be absent where the
 //! function allows it), every `out_` pointer must be null or point at writable
 //! memory of its type, and a `driply_buf` passed to `driply_buf_free` must be one

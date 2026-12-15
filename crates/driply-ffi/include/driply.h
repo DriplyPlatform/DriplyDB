@@ -2,7 +2,7 @@
  * driply.h - the C ABI of DriplyDB, version 1.
  *
  * GENERATED from crates/driply-ffi/src by cbindgen. Do not edit by hand; see
- * crates/driply-ffi/cbindgen.toml. The design is in docs/adr/0006-c-abi.md.
+ * crates/driply-ffi/cbindgen.toml. The design is in docs/adr/0007-c-abi.md.
  *
  * Rules that hold for every function:
  *

@@ -73,7 +73,7 @@ tested. The Unix code has not been run yet. See T31 in `docs/threat-model.md`.
 
 ### What the tests cover
 
-285 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
+329 tests (44 of them in the C ABI crate, 84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.
@@ -155,6 +155,46 @@ let out = driply_ql::run(&r, "from people | filter age > $min | count",
                          &[("min".to_string(), Value::Int(20))].into(), &Default::default())?;
 ```
 
+## Using it from other languages (C ABI and Python)
+
+`crates/driply-ffi` is a C interface to the engine (ADR 0007): 34 functions, a
+generated header (`crates/driply-ffi/include/driply.h`), a shared and a static
+library. A closed or wrong handle, a null pointer or bad text returns an error
+code; it does not crash. Values and results are JSON. Build it with
+
+```
+cargo build -p driply-ffi --profile ffi
+```
+
+which writes `driply_ffi.dll` (or `libdriply_ffi.so` / `.dylib`) to `target/ffi`.
+Use that profile, not `--release`: it lets the library catch an internal error and
+report it instead of stopping the host program. A C example is in
+`crates/driply-ffi/examples/c/smoke.c`.
+
+`sdk/python` is a Python package on top of that library (plain `ctypes`, nothing
+to compile, Python 3.9+). It is not published; see `sdk/python/README.md`.
+
+```python
+import driply
+
+with driply.open("app.drip") as db:
+    db.put("people", "ada", {"name": "Ada", "age": 36})
+    with db.transaction() as tx:              # saved together, or not at all
+        tx.put("people", "bob", {"name": "Bob", "age": 25})
+        tx.append("audit", "evt-1", {"added": "bob"})
+    rows = db.query("from people | filter age > $min", {"min": 30}).rows
+    try:
+        db.put("people", "ada", {"age": 37}, expected_version=7)
+    except driply.ConflictError:
+        pass                                  # someone else changed it first
+```
+
+Run its tests with `uv run --project sdk/python pytest sdk/python/tests` (after
+the build above). Verified on Windows only; Linux and macOS are in CI but that job
+has not run yet. Android and iOS: the engine and the C ABI pass `cargo check` for
+`aarch64-linux-android` and `aarch64-apple-ios`; nothing has been linked or run
+on a device.
+
 ## Layout
 
 | Crate | Role |
@@ -165,9 +205,11 @@ let out = driply_ql::run(&r, "from people | filter age > $min | count",
 | `driply-memory` | Memory records, scoped BM25 recall, token-budgeted context with provenance. |
 | `driply-ql` | DriplyQL parser, planner, bounded executor, `explain`. |
 | `driply-cli` | The `driply` binary. |
+| `driply-ffi` | The C ABI: handles, error codes, JSON values, generated `driply.h`. The only way in for non-Rust languages. |
 | `driply-bench` | DriplyBench workloads. Not linked into the runtime. |
 
-Dependencies point toward core; core imports nothing from memory, query or CLI.
+Dependencies point toward core; core imports nothing from memory, query, CLI or FFI.
+`sdk/python` is the Python package over `driply-ffi`.
 
 ## Behaviour you can rely on
 
@@ -253,8 +295,9 @@ been done.
   redb is the accepted default (ADR 0001); SQLite is untuned.
 - Vector or full-text search, embeddings, Grephi adapter (DRIP-006).
 - Server, replication, sync (DRIP-007, DRIP-013).
-- FFI, Flutter/Kotlin/Swift SDKs, Android/iOS builds (DRIP-011). Python and
-  TypeScript SDKs.
+- Flutter, Kotlin, Swift and TypeScript SDKs; linked Android/iOS libraries and any
+  test on a device (DRIP-011). The C ABI and a Python SDK exist (ADR 0007) and are
+  verified on Windows only.
 - SQL, MCP, Redis and PostgreSQL adapters (DRIP-012).
 - Authentication and an audit log (DRIP-008, DRIP-016). The host process is fully
   trusted. Encryption at rest exists with limits, see below and ADR 0003: IDs and
