@@ -18,6 +18,7 @@
 | [0002](adr/0002-build-toolchain.md) | MSVC toolchain with Build Tools; SQLite and LMDB are optional features | Accepted 12 Dec 2026 |
 | [0003](adr/0003-encryption-at-rest.md) | Values are encrypted at rest in v1, as a layer over every backend (XChaCha20-Poly1305, wrapped data key) | Requirement accepted 12 Dec 2026; design awaiting review |
 | [0004](adr/0004-format-migrations.md) | Format changes ship as ordered one-transaction steps; newer files refused, older ones migrate only on opt-in (experimental API) | Proposed 13 Dec 2026 |
+| [0008](adr/0008-search.md) | Search is an optional crate: documents are ordinary records, the index is rebuildable derived data fed by an outbox stream, every result is re-checked against the database, and the index of an encrypted database is sealed | Proposed 15 Dec 2026 |
 | [0005](adr/0005-server-architecture.md) | Server: replicated from the first release on OpenRaft, several workspaces per group, interactive optimistic transactions, gRPC, tokens and TLS 1.3, internet-facing, Linux and Windows | Accepted 13 Dec 2026 |
 
 ## Reproducing the benchmark files

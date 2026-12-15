@@ -221,9 +221,9 @@ footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--li
       <ul>
         <li class="y">DriplyQL subset: filter, select, sort, limit, count</li>
         <li class="y">Parameters, bounded scans, explain</li>
-        <li class="n">Full-text search (Tantivy)</li>
-        <li class="n">Vector search (USearch)</li>
-        <li class="n">Index worker with outbox and watermark</li>
+        <li class="y">Full-text search (Tantivy)</li>
+        <li class="y">Vector search (USearch)</li>
+        <li class="y">Index worker with outbox and watermark</li>
         <li class="n">Grephi adapter</li>
       </ul>
     </div>
@@ -272,9 +272,9 @@ footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--li
         <tr><td class="id">DRIP-005<br>Memory and context</td><td><span class="pill part">partly built</span></td>
           <td>Memory record with every specified field. Scoped keyword recall with expiry and deterministic ranking. Context pipeline with dedup, token budget, truncation flags and provenance.</td>
           <td>Vector and recent-candidate retrieval. Real tokenizer option. Consolidation that keeps evidence links. Index-lag reporting (there is no index yet).</td></tr>
-        <tr><td class="id">DRIP-006<br>Search and Grephi</td><td><span class="pill none">not started</span></td>
-          <td>Nothing.</td>
-          <td>Document and chunk schema. Tantivy and USearch adapters. Outbox-driven index worker. ACL re-check before disclosure. Rank fusion. 100k then 1M document milestones.</td></tr>
+        <tr><td class="id">DRIP-006<br>Search and Grephi</td><td><span class="pill part">partly built</span></td>
+          <td>Optional <code>driply-search</code> crate (ADR 0008). Document and chunk schema. Tantivy and USearch adapters behind features, with pure-Rust fallbacks. Outbox-driven index worker with durable watermark, lag reporting and rebuild. Keyword, vector and hybrid queries with rank fusion. Every result re-checked against the database (deleted, changed, ACL). Sealed index for encrypted databases. Kill and fault-injection tests. 100k document measurements.</td>
+          <td><code>search</code> stage in DriplyQL. Vector candidates in memory recall. A real embedding model. Grephi adapter. 1M document milestone. USearch build on Linux and macOS. Review of the index sealing.</td></tr>
         <tr><td class="id">DRIP-007<br>Distribution</td><td><span class="pill none">not started</span></td>
           <td>Nothing.</td>
           <td>Server with workspace routing. Replicated shards (evaluate OpenRaft). Fenced ownership transfer. Offline mesh.</td></tr>
@@ -334,7 +334,7 @@ footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--li
     <li><h3>Secondary indexes and stream delivery</h3><span class="tag">DRIP-003, 004 · closes P2 core</span>
       <p>Declared indexes with index selection in the planner, so filters stop being scans. Consumer retry, dead-letter policy and subscriptions. Prepared-plan cache.</p></li>
     <li><h3>Search</h3><span class="tag">DRIP-005, 006 · P3</span>
-      <p>Optional <code>driply-search</code> crate with Tantivy and USearch. Outbox-driven index worker with watermark and lag reporting. Wire the <code>search</code> stage into DriplyQL and vector candidates into recall. Grephi adapter. 100k then 1M document milestones.</p></li>
+      <p><strong>Done so far:</strong> optional <code>driply-search</code> crate with Tantivy and USearch, outbox-driven index worker with watermark and lag reporting, hybrid queries with a database re-check, 100k document measurements (ADR 0008). <strong>Left:</strong> wire the <code>search</code> stage into DriplyQL and vector candidates into recall, a real embedding model, the Grephi adapter, the 1M document milestone.</p></li>
     <li><h3>SDKs and mobile</h3><span class="tag">DRIP-011 · P1–P4 mobile track</span>
       <p><code>driply-ffi</code> with a versioned C ABI. Android and iOS ARM64 builds in CI. Python SDK, then Flutter. Device tests need physical hardware and an iOS signing setup.</p></li>
     <li><h3>Security baseline, import, read-only Studio</h3><span class="tag">DRIP-008, 016, 017, 018</span>

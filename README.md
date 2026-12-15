@@ -164,6 +164,7 @@ let out = driply_ql::run(&r, "from people | filter age > $min | count",
 | `driply-core` | Catalog and format checks, records with compare-and-set, event streams, checkpoints, leased tasks with fencing tokens, logical quota, snapshot backup. |
 | `driply-memory` | Memory records, scoped BM25 recall, token-budgeted context with provenance. |
 | `driply-ql` | DriplyQL parser, planner, bounded executor, `explain`. |
+| `driply-search` | Optional. Keyword, vector and hybrid search over documents kept as ordinary records. The index is derived data that can always be rebuilt. Nothing else depends on it. |
 | `driply-cli` | The `driply` binary. |
 | `driply-bench` | DriplyBench workloads. Not linked into the runtime. |
 
@@ -193,6 +194,38 @@ Dependencies point toward core; core imports nothing from memory, query or CLI.
   produce an error, not a panic (tested).
 - **Format.** The catalog records format version, backend, feature flags and
   migration state; files with unknown versions or flags are refused.
+
+### Search (optional crate)
+
+`driply-search` indexes documents for keyword search (BM25), vector search and a
+hybrid of both (reciprocal rank fusion). Design and decisions: `docs/adr/0008-search.md`.
+Measurements: `docs/bench/search-100k.md`.
+
+- A document is an ordinary record, with its chunks and their embeddings inside it.
+  Write it with `driply_search::put_document`, which also appends one event to the
+  stream `_search_outbox` in the same transaction. A record written any other way is
+  not searchable until the index is rebuilt.
+- The index follows that stream and remembers how far it got. `status()` reports the
+  lag; `rebuild()` refills it from the records. Deleting the index directory loses
+  nothing: it is refilled at the next open (tested, including a process killed while
+  indexing).
+- Every result is read back from the database before it is returned. A document that
+  was deleted, changed since it was indexed, or that the caller's `Access` does not
+  permit is never returned, even when the index is stale or wrong (tested).
+- Engines are cargo features. With none, the crate uses a built-in in-memory keyword
+  index and an exact (compare with every vector) vector index, in pure Rust.
+  `tantivy` adds an on-disk keyword index (pure Rust as configured). `usearch` adds an
+  approximate vector index (C++, needs a C++17 compiler; built and tested on Windows
+  only so far).
+- With an encrypted database the index is kept in memory and saved only as encrypted
+  snapshots; see T40 in `docs/threat-model.md` for what that does and does not cover.
+
+```
+cargo test -p driply-search                       # no optional engine, no C compiler
+cargo test -p driply-search --features tantivy    # still no C compiler
+cargo test -p driply-search --all-features        # adds USearch (C++)
+cargo run --release -p driply-search --all-features --example search_bench -- --docs 100000 --recall
+```
 
 ### DriplyQL
 
@@ -251,7 +284,9 @@ been done.
 
 - Follow-ups to the backend decision. All three engines work and pass the same tests;
   redb is the accepted default (ADR 0001); SQLite is untuned.
-- Vector or full-text search, embeddings, Grephi adapter (DRIP-006).
+- Search (DRIP-006) is a first version in `driply-search` (see [Search](#search-optional-crate)). Not built:
+  the `search` stage in DriplyQL, vector candidates in memory recall, a real embedding model
+  (the caller supplies vectors), the Grephi adapter, and the 1M-document milestone.
 - Server, replication, sync (DRIP-007, DRIP-013).
 - FFI, Flutter/Kotlin/Swift SDKs, Android/iOS builds (DRIP-011). Python and
   TypeScript SDKs.
