@@ -1,4 +1,4 @@
-# DriplyDB server design (milestone S0)
+# DriplyDB server design (milestones S0 and S1)
 
 Status: draft for S1, written 14–15 December 2026. Decisions it rests on: ADR 0005 (twelve decisions of
 13 December, answers N1–N5 of 14 December). Plan and milestones: `docs/server-plan.html`. Wire draft:
@@ -319,6 +319,10 @@ the public side, exposure limits, the audit chains, the private listener; backup
 services; rolling upgrades; real-process and Jepsen-style runs; the mesh prototype; Python. All of that is
 S2. Online moves and parallel apply are S3.
 
+Update: the first part of S1 (section 15) has already built several of the S2 items above because the
+owner decisions asked for them from the first networked build: tokens, roles, TLS 1.3 on every listener,
+mutual TLS between nodes, both audit chains and the private listener.
+
 ---
 
 ## 12. OpenRaft fit check
@@ -501,3 +505,114 @@ in this task), and a demonstrated simulation run.
   with peers that have not heard of the revocation. Is that acceptable for the prototype?
 - **Q7. Command-ID retention of 24 hours** bounds how long a client may retry an unknown commit. Long
   enough for PromptX and Spike?
+
+## 15. S1, first part: what is built (branch `claude/server-s1-ef3528`)
+
+This branch builds the parts of S1 that do not wait for core changes, plus some S2 items the owner
+decisions pulled forward (tokens, roles, TLS on every listener, the audit chains, the private listener).
+Everything is in `crates/driply-server`; no other crate was changed. Every build says
+"unsupported pilot build".
+
+**What exists now**
+
+| Piece | Where | In one sentence |
+|---|---|---|
+| Runtime-generic Raft types | `src/types.rs` | The same log store and state machine run on tokio and on OpenRaft's simulated runtime. |
+| File layer | `src/vfs.rs` | Every file operation of the log, state, snapshots and audit goes through one trait, so tests can cut the power at any of them. |
+| Crash-safe file creation | `state_machine.rs`, `log_store.rs` | A new database file is made under `<name>.new`, then renamed and its folder synced; leftovers are removed at open. (The crash test found the bug this fixes: a power cut while creating a workspace left a half-made file under the real name, and the node could not restart.) |
+| Snapshot files with a checksum | `state_machine.rs` | A snapshot ends with SHA-256 over everything before it; it is checked before anything is unpacked, and install switches a whole directory at once. |
+| Command IDs for 24 hours | `state_machine.rs`, `command.rs` | A retry with the same ID returns the first result; IDs expire after 24 hours, and a retry whose first attempt is older than that is refused, never applied twice. |
+| System operations | `command.rs`, `system.rs` | Token issue and revoke and audit anchors are replicated commands in workspace 0, each written with its audit entry in one transaction. |
+| gRPC API | `proto/driply.proto`, `src/service.rs` | `Execute`, `Begin`/`Commit`/`Rollback` with read-set validation, `Get`, `Scan`, `CheckpointGet`, `Info`; `Admin` for tokens, cluster status, audit export and metrics. |
+| Node-to-node transport | `proto/raft.proto`, `src/transport.rs` | Raft messages and streamed snapshots over gRPC with mutual TLS; each request is checked against the sender's certificate. |
+| TLS | `src/tls.rs` | rustls on ring, TLS 1.3 only, no OpenSSL anywhere in the build. |
+| Tokens and roles | `src/auth.rs` | Server-issued tokens stored as keyed hashes; reader, writer, admin, operator; agent-scoped tokens; default deny on every call. |
+| Audit | `src/audit.rs`, `src/system.rs` | A replicated chain for changes and a per-node chain for login failures and denials, linked by anchors. |
+| Node startup | `src/node.rs` | Three listeners, each serving one service; refuses an open key file, a missing pilot acknowledgement and a wildcard private address. |
+
+**Tests and what they showed** (Windows 11, debug build)
+
+| Test | Result |
+|---|---|
+| `tests/simulation.rs` — 3 nodes on the simulated runtime, simulated network (drops, lost replies, delays, duplicates, partitions) and simulated disks (crashes lose unsynced data), clients retrying with the same command ID; checker: every acknowledged write present at its reported position on every replica, replicas identical, nothing invented or applied twice. | SIM_RESULTS |
+| `tests/crash.rs` — power cut before every file operation of the log store, of apply (new workspaces included), of snapshot build and of snapshot install, each with up to six different surviving disks. | Full run: log store 129 cuts / 774 disks, apply 195 / 1,170, install 127 / 762, build 18 / 108, all correct (261 s). Before the `.new` fix, apply failed with 18 violations. Default run is a lighter version (every third cut, three disks). |
+| `tests/network.rs` — a real 3-node cluster over localhost with throwaway certificates. | 6 tests pass: data and transactions (including a conflict and a stale read-only transaction), follower answers `not_leader` naming the leader, idempotent retry, token/role/scope refusals (no token, bad secret, reader write, other workspace, agent scope, operator on public, client on private, revoked, expired), listener split, cluster listener refuses wrong node/CA/no certificate, both audit chains verify. |
+| Unit tests | retention window, system ops and chain, token round trip, role matrix, audit rate limit, listener split. |
+
+**What this part does not cover** (honestly):
+
+- Everything that needs core changes (section 17): consistent reads within a transaction, a transaction
+  seeing its own writes, non-blocking snapshots, the encrypted Raft log, a reserved keyspace.
+- Membership changes, routing between several groups, the system group as a separate group (workspace 0
+  of the one group plays that role here), moves, backups, rolling upgrades. Membership is fixed at start.
+- The simulation runs one group of three with OpenRaft's own simulated runtime; it does not simulate
+  gRPC, TLS or real sockets (those are covered only by the localhost tests), clock skew between nodes, or
+  a disk that lies about sync. The crash tests model a journaling filesystem (directory changes kept in
+  order). Windows has no directory sync, so the `.new`-then-rename step relies on NTFS journaling there.
+- Real processes, real network failures, load, latency numbers, Linux runs on this branch.
+- A client library, `Query`/`Recall`/`Subscribe` and the other calls of the draft API.
+- Raft messages are JSON inside protobuf (pilot choice: OpenRaft types are serde, not protobuf).
+- Static membership means a node's address and ID come from configuration (`openraft::Node` is `()`).
+
+**Decisions the owner may want to revisit**
+
+1. **ring instead of aws-lc-rs for TLS.** ring has no post-quantum key exchange; aws-lc-rs has it but needs
+   CMake (and NASM on Windows) to build. rustls marks ring's default provider deprecated for this reason.
+   Switching is a one-line feature change once the build tooling is acceptable.
+2. **Agent-scoped tokens are narrow:** checkpoints and task leases of their agents, reading their own
+   checkpoints, `Info`. No records and no transactions. Wider scopes would be a list per token.
+3. **A workspace is created by its first write** (any writer token for a workspace number). An operator-only
+   "create workspace" call would be stricter.
+4. **Clients must send `first_attempt_ms`** with every write, so the server can refuse a retry older than
+   24 hours instead of applying it twice. A client whose clock runs more than 5 minutes ahead is refused.
+5. **The audit chains use plain SHA-256**, not a keyed hash: anyone can verify an export, and anyone with
+   write access to the files could rebuild a whole chain (section 8 already says so).
+
+## 16. Threat model: the network service (S1 pilot)
+
+**Status: not to be exposed to the internet.** Decision: internet-facing only after an independent
+security review. Until then the public listener belongs on a private network or behind a VPN, and every
+build says "unsupported pilot build". This section lists what an attacker on each side can try, what the
+code does about it today, and which test shows it. Numbers N1–N5 refer to the owner decisions.
+
+| # | Who | Threat | What the S1 code does | Shown by |
+|---|---|---|---|---|
+| S1 | Anyone who can reach the public port | Read or change data without a token | Every client call authenticates a bearer token before anything else; no token, a malformed one, an unknown ID or a wrong secret all get the same `unauthorized` answer (no hint which). | `network.rs` `every_call_checks_the_token_its_role_and_its_scope` |
+| S2 | Same | Guess token IDs, or learn which exist from timing | IDs are 12 random base62 characters; secrets 32 random bytes. An unknown ID costs the same HMAC check as a known one. Comparison is constant time. | `auth.rs` unit tests (code reading for the timing claim; not measured) |
+| S3 | Same | Flood the replicated log with failed logins | Failures go to the per-node chain, never through Raft, rate-limited to 30 entries per source per minute with a count of what was dropped; at most 10,000 sources tracked. | `audit.rs` unit test |
+| S4 | Holder of a stolen database file or backup | Use the token hashes | Only HMAC-SHA256 of each secret is stored, keyed by a key derived from the server key file. Without the key file the hashes are useless for login; with it, still not reversible. | `auth.rs` unit tests |
+| S5 | Holder of a valid token | Act outside its workspace or role | The workspace comes from the token, never the request. Readers cannot write; operator tokens are refused on client calls; client tokens are refused on operator calls; system operations (token issue/revoke, audit anchors) can never be sent by a client. Default deny. | `network.rs` auth test; `auth.rs` role matrix |
+| S6 | Holder of an agent-scoped token | Touch other agents or ordinary data | Only checkpoints and task leases of the named agents, reading those agents' checkpoints, and `Info`. No records, no transactions. | `network.rs` auth test |
+| S7 | Holder of a revoked or expired token | Keep using it | Revocation is a replicated command; once applied, the next call fails on every node. Expiry is checked against the node's clock on every call. | `network.rs` auth test |
+| S8 | Anyone on the path | Read or alter traffic | TLS 1.3 only (rustls on ring, no OpenSSL), ALPN h2. The rustls build has no TLS 1.2 code compiled in. | `network.rs` (all calls run over TLS); TLS 1.2 refusal is not tested (no TLS 1.2 client can be built here) |
+| S9 | Anyone who can reach the cluster port | Pretend to be a node: vote, append entries, install a snapshot | Mutual TLS under the cluster CA. A request saying "from node 2" must arrive on a connection whose client certificate names `node-2.driply-cluster`, node 2 must be a member and not the receiving node, and the vote or append must be by that node. A dialing node checks the server certificate names the node it meant to reach. | `network.rs` `the_cluster_listener_talks_only_to_the_nodes_its_certificates_name` |
+| S10 | A member node gone bad (its key stolen) | Send a huge or malformed snapshot | Snapshots are capped at 16 GiB, checked end to end with SHA-256 before anything is unpacked, unpacked only to a fresh directory, and switched in atomically. A bad node can still send a well-formed snapshot of false data: mutual TLS proves who, not honesty. | `crash.rs` (install), code reading |
+| S11 | Anyone on the public network | Reach operator calls or metrics | Operator calls and metrics are served on the private listener only; on the public listener they do not exist (`unimplemented`). The private listener refuses a wildcard address and the public address. Whether the private address is really private is the operator's network. | `network.rs` `each_listener_serves_only_its_own_service`; `node.rs` unit test |
+| S12 | Local user on the server machine | Read the server key file | The server refuses to start if the key file is readable by anyone but its owner (Windows: DACL; Unix: mode bits). | `network.rs` `a_node_refuses_to_start_...` |
+| S13 | Local user on the server machine | Read data or the Raft log | Workspace files are owner-only. **The Raft log (`raft.redb`) and snapshots are not encrypted yet** — they hold command values in the clear. Needs core change C6 below. | not met |
+| S14 | Client with a valid token | Exhaust memory with transactions or huge requests | Limits: 8 MiB per message, 1,000 ops per command, 16 open transactions per token and 4,096 per node, 30 s lifetime and 10 s idle, 10,000 read-set entries, 1,000 rows per scan. Pilot values, not measured. | code reading; not load-tested |
+| S15 | Anyone | Slow TLS handshakes to hold connections | A handshake that takes more than 10 s is dropped. There is no per-source connection limit yet. | code reading |
+| S16 | Someone with the server's account | Rewrite an audit chain | Both chains are hash chains (SHA-256 over a canonical, length-prefixed encoding). Editing, removing or reordering an entry is detectable by anyone holding a later head. Each node writes its chain's head into the replicated chain every few seconds. Rewriting a whole chain is not detectable unless a head was exported elsewhere. | `system.rs` unit tests; `network.rs` `both_audit_chains_record_and_verify` |
+| S17 | Client | Replay a write | Command IDs are kept 24 hours; a retry returns the first result. A retry whose first attempt is older than 24 hours is refused, not applied again; a first-attempt time more than 5 minutes in the future is refused. | `state_machine.rs` unit tests; `network.rs` data test |
+
+**Not covered at all yet:** per-source connection and request rate limits on the public listener; denial of
+service in general; certificate revocation (a stolen node certificate stays valid until the CA is
+replaced); certificate rotation without restart; client certificates for clients; a fuzzed wire format
+(Raft messages are JSON inside protobuf for the pilot); the independent review.
+
+## 17. What `driply-core` must add
+
+The server is written against today's core API. These are the exact pieces it waits for. The
+`core-change-feed` branch (not merged when this was written) provides C1 and C2 as `Db::snapshot` and
+`Snapshot::backup`, and the change feed.
+
+| # | What | Why the server needs it | Where the server uses a stand-in today |
+|---|---|---|---|
+| C1 | Owned read snapshots: a read view that does not borrow the `Db`, is `Send`, and lives across `await`s with a deadline. | `Begin` should pin one snapshot so every read in a transaction sees one point in time, and a read-only transaction can commit without re-checking. | `service.rs`: reads come from the current state and are re-validated at commit; a transaction may see an inconsistent mix, which commit then refuses. |
+| C2 | Backup from an existing snapshot, while writers continue. | A group snapshot must not stop apply while it copies. | `state_machine.rs` `build_snapshot`: the group is locked while `Db::backup` copies each workspace. |
+| C3 | A reserved keyspace the public API cannot reach. | The applied position, command-ID table (`_cmd`, `_cmdexp`), clock, epoch, tokens and audit chain live in ordinary collections named with a leading underscore. | The server refuses client writes to those names, but core does not. |
+| C4 | A read overlay: snapshot plus a transaction's buffered writes, implementing `Read`. | A transaction should see its own writes, and DriplyQL/recall inside a transaction need one `Read`. | Not available: writes are buffered on the client side and sent at `Commit`. |
+| C5 | Stream and task reads that report versions. | So they can enter a read set and be validated at commit. | Only record point reads and record scans are validated. |
+| C6 | Encryption of the Raft log and of snapshot files: either an encrypting layer the server can put under its own redb file (the `driply-storage` encrypted backend opened on an arbitrary path through a public `Backend`), or core helpers to seal and open a byte stream with the workspace key. | The log and snapshots hold every value written (S13). | `log_store.rs` opens `raft.redb` unencrypted; snapshot files are packed in the clear (owner-only, with a SHA-256 check). |
+| C7 | The change feed, one commit sequence per applied entry. | Subscribe/ReadStream for clients, and a cheap way for a lagging follower or an outside index to catch up. | Not used yet. The feed's per-`WriteTxn` commits match one Raft entry per transaction, which is how apply already works. |
+| C8 | A backup that writes through a caller-supplied file layer (or returns the bytes), and a public way to open a database on a custom `StorageBackend` for every engine. | The crash tests and the simulation run the server on a simulated disk; today that works for redb only (`RedbBackend::from_database` + `Db::with_backend`), and backup goes to a real path. | `tests/common/simfs.rs` copies the view bytes itself. |

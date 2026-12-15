@@ -116,13 +116,41 @@ impl Role {
 /// A logical operation. Values are `Value::encode` bytes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Op {
-    Put { collection: String, id: String, value: Vec<u8> },
-    PutIf { collection: String, id: String, expected_version: u64, value: Vec<u8> },
-    Delete { collection: String, id: String },
-    Append { stream: String, event_id: String, payload: Vec<u8> },
-    Checkpoint { agent: String, expected_version: u64, payload: Vec<u8> },
-    TaskCreate { id: String, payload: Vec<u8> },
-    TaskLease { id: String, worker: String, ttl_ms: u64, intent: Vec<u8> },
+    Put {
+        collection: String,
+        id: String,
+        value: Vec<u8>,
+    },
+    PutIf {
+        collection: String,
+        id: String,
+        expected_version: u64,
+        value: Vec<u8>,
+    },
+    Delete {
+        collection: String,
+        id: String,
+    },
+    Append {
+        stream: String,
+        event_id: String,
+        payload: Vec<u8>,
+    },
+    Checkpoint {
+        agent: String,
+        expected_version: u64,
+        payload: Vec<u8>,
+    },
+    TaskCreate {
+        id: String,
+        payload: Vec<u8>,
+    },
+    TaskLease {
+        id: String,
+        worker: String,
+        ttl_ms: u64,
+        intent: Vec<u8>,
+    },
 
     // --- system operations: only on SYSTEM_WORKSPACE ---
     /// Record a new API token. Carries the keyed hash of the secret, never the secret.
@@ -136,9 +164,15 @@ pub enum Op {
         /// HMAC-SHA-256 of the secret under the token-hash key, lowercase hex.
         secret_hash: String,
     },
-    TokenRevoke { token_id: String },
+    TokenRevoke {
+        token_id: String,
+    },
     /// A node's local audit chain head, copied into the replicated chain.
-    AuditAnchor { node: u64, seq: u64, hash: String },
+    AuditAnchor {
+        node: u64,
+        seq: u64,
+        hash: String,
+    },
 }
 
 impl Op {

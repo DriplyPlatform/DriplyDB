@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// Reserved collection holding replication bookkeeping in every database of a group.
 /// PILOT NOTE: a real collection that a client cannot name (names starting with `_` are
 /// refused at apply), but still visible to core's own API. The server needs a keyspace
-/// in core that the public API cannot reach (design doc, section 15, C3).
+/// in core that the public API cannot reach (design doc, section 17, C3).
 const RAFT: &str = "_raft";
 /// Reserved collection: command ID -> stored result, for retries.
 const CMD: &str = "_cmd";
@@ -127,7 +127,12 @@ fn read_json_in<T: serde::de::DeserializeOwned>(
     }
 }
 
-fn write_json_in<T: serde::Serialize>(tx: &mut WriteTxn<'_>, collection: &str, id: &str, value: &T) -> Result<(), Error> {
+fn write_json_in<T: serde::Serialize>(
+    tx: &mut WriteTxn<'_>,
+    collection: &str,
+    id: &str,
+    value: &T,
+) -> Result<(), Error> {
     let s = serde_json::to_string(value).map_err(|e| Error::InvalidInput(e.to_string()))?;
     tx.put(collection, id, &Value::Str(s)).map(|_| ())
 }
@@ -235,7 +240,11 @@ fn run(tx: &mut WriteTxn<'_>, cmd: &Command, now: u64) -> Result<Vec<OpResult>, 
         let _ = op;
         return Err(reject(
             "unauthorized",
-            if system { "only system operations may target the system workspace" } else { "system operations may only target the system workspace" },
+            if system {
+                "only system operations may target the system workspace"
+            } else {
+                "system operations may only target the system workspace"
+            },
         ));
     }
     // Validate the whole read set against the state this command applies to, before
@@ -506,11 +515,15 @@ impl Inner {
         }
         let gen_dir = state.join(format!("gen-{generation}"));
         ensure_dir(&*vfs, &gen_dir)?;
-        let group_existed = vfs.exists(&gen_dir.join("group.drip"));
-        let (group, workspaces) = open_generation(&*vfs, &gen_dir)?;
-        if !group_existed {
-            vfs.sync_dir(&gen_dir)?;
+        for (name, _) in vfs.list(&gen_dir)? {
+            if name.ends_with(".new") {
+                let _ = vfs.remove_file(&gen_dir.join(&name));
+            }
         }
+        if !vfs.exists(&gen_dir.join("group.drip")) {
+            drop(create_db(&*vfs, &gen_dir.join("group.drip"), Options::default())?);
+        }
+        let (group, workspaces) = open_generation(&*vfs, &gen_dir)?;
         let mut inner = Inner {
             vfs,
             dir: dir.to_path_buf(),
@@ -545,9 +558,11 @@ impl Inner {
             // explicit, authorized `create_workspace` group command (section 4).
             let dir = self.gen_dir(self.generation);
             let path = dir.join(ws_file(id));
-            let db = self.vfs.open_db(&path, Options { workspace: Some(id), ..Options::default() }).map_err(io_err)?;
-            // The new file's name must be durable before any of its commits is reported.
-            self.vfs.sync_dir(&dir)?;
+            // Created under a temporary name and renamed into place once redb has
+            // initialized it, so a power cut can never leave a half-made file under the
+            // real name (found by tests/crash.rs). The rename is synced before any of the
+            // workspace's commits is reported.
+            let db = create_db(&*self.vfs, &path, Options { workspace: Some(id), ..Options::default() })?;
             self.workspaces.insert(id, db);
         }
         Ok(&self.workspaces[&id])
@@ -604,8 +619,13 @@ impl Inner {
     /// The newest snapshot file whose header reads back. A file a power cut damaged is
     /// removed rather than offered to OpenRaft.
     fn current_snapshot(&self) -> io::Result<Option<(SnapshotMeta, PathBuf)>> {
-        let mut names: Vec<String> =
-            self.vfs.list(&self.snapshot_dir())?.into_iter().map(|(n, _)| n).filter(|n| snapshot_name_seq(n).is_some()).collect();
+        let mut names: Vec<String> = self
+            .vfs
+            .list(&self.snapshot_dir())?
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| snapshot_name_seq(n).is_some())
+            .collect();
         names.sort();
         while let Some(name) = names.pop() {
             let path = self.snapshot_dir().join(&name);
@@ -670,6 +690,23 @@ impl Inner {
         self.keep_only_snapshot(&name);
         Ok(())
     }
+}
+
+/// Create a new database at `path` without ever exposing a half-made file there: it is
+/// made as `<path>.new`, closed, renamed, and the rename synced.
+fn create_db(vfs: &dyn Vfs, path: &Path, options: Options) -> io::Result<Db> {
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(".new");
+    let tmp = PathBuf::from(tmp_name);
+    if vfs.exists(&tmp) {
+        vfs.remove_file(&tmp)?;
+    }
+    drop(vfs.open_db(&tmp, options.clone()).map_err(io_err)?);
+    vfs.rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        vfs.sync_dir(dir)?;
+    }
+    vfs.open_db(path, Options { create: false, ..options }).map_err(io_err)
 }
 
 fn open_generation(vfs: &dyn Vfs, gen_dir: &Path) -> io::Result<(Db, BTreeMap<u64, Db>)> {
@@ -990,7 +1027,11 @@ impl<RT: AsyncRuntime> RaftSnapshotBuilder<Types<RT>> for SnapshotBuilder {
 
 impl GroupStateMachine {
     /// Apply one log entry's payload. Shared by OpenRaft's `apply` and the crash tests.
-    pub fn apply_entry(&self, log_id: LogId, payload: &EntryPayload<Command, openraft::impls::Membership<u64, ()>>) -> io::Result<CommandResult> {
+    pub fn apply_entry(
+        &self,
+        log_id: LogId,
+        payload: &EntryPayload<Command, openraft::impls::Membership<u64, ()>>,
+    ) -> io::Result<CommandResult> {
         let mut inner = self.lock();
         let response = match payload {
             // Not stored: if this is the last entry before a restart, OpenRaft

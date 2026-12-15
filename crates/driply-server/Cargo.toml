@@ -21,7 +21,7 @@ tokio = { version = "1.39", features = ["rt-multi-thread", "macros", "sync", "ti
 futures-util = "0.3"
 # gRPC. TLS is done by this crate with rustls on the `ring` provider (no OpenSSL, no aws-lc,
 # no C toolchain beyond what ring needs); tonic only sees already-encrypted streams.
-tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "router", "tls-connect-info"] }
+tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "router", "tls-ring"] }
 tonic-prost = "0.14"
 prost = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }

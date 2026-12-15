@@ -1,1 +1,456 @@
-//! placeholder
+//! gRPC plumbing: TLS listeners and dialers, and OpenRaft's network over gRPC.
+//!
+//! TLS is done here with tokio-rustls, not by tonic, so that this crate decides the
+//! protocol versions (TLS 1.3 only) and the client-certificate rules (`crate::tls`);
+//! tonic only sees already-encrypted streams.
+//!
+//! Node to node: each Raft RPC is one gRPC call on the cluster listener, carrying
+//! OpenRaft's own message as JSON (`proto/raft.proto`). A snapshot is streamed in
+//! 1 MiB chunks, written to the receiver's disk, synced, checked against the hash at the
+//! end of the file, and only then installed. The receiver refuses any request whose
+//! claimed sender does not match the sender's client certificate, and any append or
+//! vote whose leader or candidate is not that sender.
+
+use crate::proto::cluster::raft_client::RaftClient;
+use crate::proto::cluster::raft_server::Raft as RaftRpc;
+use crate::proto::cluster::{RaftMessage, SnapshotChunk};
+use crate::{tls, DriplyRaft, GroupStateMachine, SnapshotFile, TypeConfig};
+use hyper_util::rt::TokioIo;
+use openraft::alias::{SnapshotOf, VoteOf};
+use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
+use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
+use openraft::raft::{AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, VoteRequest, VoteResponse};
+use openraft::OptionalSend;
+use rustls::pki_types::ServerName;
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::io::{self, Read as _, Write as _};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::StreamExt as _;
+use tonic::transport::server::{Router, TcpConnectInfo, TlsConnectInfo};
+use tonic::transport::{Channel, Endpoint};
+use tonic::{Request, Response, Status, Streaming};
+
+/// Largest gRPC message accepted or sent on any listener.
+pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Snapshot stream chunk size.
+const CHUNK: usize = 1024 * 1024;
+/// Largest snapshot a node accepts from a peer. PILOT VALUE; S2 sets it from measured data.
+pub const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// A TLS handshake that takes longer than this is dropped.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Serve `router` on `listener`, TLS only, until `shutdown` completes.
+pub async fn serve_tls(
+    listener: TcpListener,
+    tls: Arc<rustls::ServerConfig>,
+    router: Router,
+    shutdown: impl Future<Output = ()> + Send,
+) -> Result<(), tonic::transport::Error> {
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+    let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<tokio_rustls::server::TlsStream<TcpStream>>>(64);
+    let accept = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else { continue };
+            let (acceptor, tx) = (acceptor.clone(), tx.clone());
+            tokio::spawn(async move {
+                // A failed or slow handshake (no certificate, wrong CA, TLS 1.2) is dropped here.
+                if let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
+                    let _ = tx.send(Ok(stream)).await;
+                }
+            });
+        }
+    });
+    let result = router.serve_with_incoming_shutdown(ReceiverStream::new(rx), shutdown).await;
+    accept.abort();
+    result
+}
+
+/// A lazily connected TLS channel to `addr`, which must present a certificate for `server_name`.
+pub fn tls_channel(addr: SocketAddr, server_name: String, tls: Arc<rustls::ClientConfig>) -> Channel {
+    let connector = tokio_rustls::TlsConnector::from(tls);
+    Endpoint::from_shared(format!("http://{addr}"))
+        .expect("a socket address is a valid URI")
+        .connect_timeout(Duration::from_secs(5))
+        .tcp_nodelay(true)
+        .connect_with_connector_lazy(tower::service_fn(move |_uri: tonic::transport::Uri| {
+            let (connector, name) = (connector.clone(), server_name.clone());
+            async move {
+                let tcp = TcpStream::connect(addr).await?;
+                tcp.set_nodelay(true)?;
+                let name = ServerName::try_from(name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                let stream = connector.connect(name, tcp).await?;
+                Ok::<_, io::Error>(TokioIo::new(stream))
+            }
+        }))
+}
+
+/// Peer certificates of the connection a request came in on.
+pub fn peer_certs<T>(request: &Request<T>) -> Option<Arc<Vec<rustls::pki_types::CertificateDer<'static>>>> {
+    request.extensions().get::<TlsConnectInfo<TcpConnectInfo>>().and_then(|i| i.peer_certs())
+}
+
+/// Remote address of the connection a request came in on.
+pub fn peer_addr<T>(request: &Request<T>) -> Option<SocketAddr> {
+    request.extensions().get::<TlsConnectInfo<TcpConnectInfo>>().and_then(|i| i.get_ref().remote_addr())
+}
+
+// ---------------------------------------------------------------------------
+// OpenRaft's network over gRPC (the dialing side)
+// ---------------------------------------------------------------------------
+
+/// Where each node's cluster listener is, and how to reach it.
+#[derive(Clone)]
+pub struct GrpcNetwork {
+    me: u64,
+    peers: Arc<BTreeMap<u64, SocketAddr>>,
+    tls: Arc<rustls::ClientConfig>,
+}
+
+impl GrpcNetwork {
+    /// `tls` must present this node's certificate (mutual TLS).
+    pub fn new(me: u64, peers: BTreeMap<u64, SocketAddr>, tls: Arc<rustls::ClientConfig>) -> GrpcNetwork {
+        GrpcNetwork { me, peers: Arc::new(peers), tls }
+    }
+
+    /// A client for node `id`'s cluster listener.
+    pub fn client(&self, id: u64) -> Option<RaftClient<Channel>> {
+        let addr = *self.peers.get(&id)?;
+        let channel = tls_channel(addr, tls::node_name(id), self.tls.clone());
+        Some(
+            RaftClient::new(channel)
+                .max_decoding_message_size(MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_MESSAGE_BYTES),
+        )
+    }
+}
+
+pub struct GrpcConnection {
+    me: u64,
+    target: u64,
+    client: Option<RaftClient<Channel>>,
+}
+
+/// The wire form of OpenRaft's `AppendResult`, which deliberately has no serde: the
+/// transport owns its encoding. The conflict hint is not carried (OpenRaft then probes
+/// back one entry at a time, as its docs describe for transports without hints).
+#[derive(serde::Serialize, serde::Deserialize)]
+enum WireAppend {
+    Ok(Option<crate::LogId>),
+    Conflict(crate::LogId),
+    HigherVote(VoteOf<TypeConfig>),
+}
+
+impl From<AppendResult<TypeConfig>> for WireAppend {
+    fn from(r: AppendResult<TypeConfig>) -> WireAppend {
+        match r {
+            Ok(id) => WireAppend::Ok(id),
+            Err(AppendError::Conflict { log_id, hint: _ }) => WireAppend::Conflict(log_id),
+            Err(AppendError::HigherVote(v)) => WireAppend::HigherVote(v),
+        }
+    }
+}
+
+impl From<WireAppend> for AppendResult<TypeConfig> {
+    fn from(w: WireAppend) -> AppendResult<TypeConfig> {
+        match w {
+            WireAppend::Ok(id) => Ok(id),
+            WireAppend::Conflict(log_id) => Err(AppendError::Conflict { log_id, hint: None }),
+            WireAppend::HigherVote(v) => Err(AppendError::HigherVote(v)),
+        }
+    }
+}
+
+fn unreachable(e: impl std::fmt::Display) -> Unreachable<TypeConfig> {
+    Unreachable::from_string(e.to_string())
+}
+
+impl RaftNetworkFactory<TypeConfig> for GrpcNetwork {
+    type Network = GrpcConnection;
+
+    async fn new_client(&mut self, target: u64, _node: &()) -> GrpcConnection {
+        GrpcConnection { me: self.me, target, client: self.client(target) }
+    }
+}
+
+impl GrpcConnection {
+    fn client(&self) -> Result<RaftClient<Channel>, Unreachable<TypeConfig>> {
+        self.client.clone().ok_or_else(|| unreachable(format!("node {} has no known address", self.target)))
+    }
+
+    async fn call<Req: serde::Serialize, Resp: serde::de::DeserializeOwned, F, Fut>(
+        &self,
+        req: &Req,
+        option: &RPCOption,
+        f: F,
+    ) -> Result<Resp, RPCError<TypeConfig>>
+    where
+        F: FnOnce(RaftClient<Channel>, Request<RaftMessage>) -> Fut,
+        Fut: Future<Output = Result<Response<RaftMessage>, Status>>,
+    {
+        let json = serde_json::to_vec(req).map_err(|e| RPCError::Unreachable(unreachable(e)))?;
+        let mut request = Request::new(RaftMessage { from: self.me, json });
+        request.set_timeout(option.hard_ttl());
+        let response = tokio::time::timeout(option.hard_ttl(), f(self.client()?, request))
+            .await
+            .map_err(|_| RPCError::Unreachable(unreachable("timed out")))?
+            .map_err(|s| RPCError::Unreachable(unreachable(format!("{}: {}", s.code(), s.message()))))?;
+        serde_json::from_slice(&response.into_inner().json).map_err(|e| RPCError::Unreachable(unreachable(e)))
+    }
+}
+
+impl RaftNetworkV2<TypeConfig> for GrpcConnection {
+    type SnapshotData = SnapshotFile;
+
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<TypeConfig>,
+        option: RPCOption,
+    ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
+        let wire: WireAppend = self.call(&rpc, &option, |mut c, r| async move { c.append_entries(r).await }).await?;
+        Ok(wire.into())
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<TypeConfig>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
+        self.call(&rpc, &option, |mut c, r| async move { c.vote(r).await }).await
+    }
+
+    async fn pre_vote(
+        &mut self,
+        rpc: VoteRequest<TypeConfig>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
+        self.call(&rpc, &option, |mut c, r| async move { c.pre_vote(r).await }).await
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        vote: VoteOf<TypeConfig>,
+        snapshot: SnapshotOf<TypeConfig, SnapshotFile>,
+        cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
+        _option: RPCOption,
+    ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
+        let mut client = self.client()?;
+        let head = serde_json::to_vec(&(vote, snapshot.meta.clone()))
+            .map_err(|e| StreamingError::Unreachable(unreachable(e)))?;
+        let (tx, rx) = tokio::sync::mpsc::channel::<SnapshotChunk>(4);
+        let path = snapshot.snapshot.path.clone();
+        let me = self.me;
+        // Read the file on a blocking thread and feed the stream, one chunk at a time.
+        let reader = tokio::task::spawn_blocking(move || -> io::Result<()> {
+            let mut file = std::fs::File::open(&path)?;
+            let mut first = Some(head);
+            loop {
+                let mut buf = vec![0u8; CHUNK];
+                let n = file.read(&mut buf)?;
+                buf.truncate(n);
+                let chunk = SnapshotChunk { from: me, head: first.take().unwrap_or_default(), data: buf };
+                if tx.blocking_send(chunk).is_err() {
+                    return Ok(());
+                }
+                if n == 0 {
+                    return Ok(());
+                }
+            }
+        });
+        let call = client.install_snapshot(ReceiverStream::new(rx));
+        let response = tokio::select! {
+            r = call => r,
+            closed = cancel => {
+                reader.abort();
+                return Err(StreamingError::Closed(closed));
+            }
+        };
+        let _ = reader.await;
+        let response =
+            response.map_err(|s| StreamingError::Unreachable(unreachable(format!("{}: {}", s.code(), s.message()))))?;
+        serde_json::from_slice(&response.into_inner().json).map_err(|e| StreamingError::Unreachable(unreachable(e)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The receiving side
+// ---------------------------------------------------------------------------
+
+/// Something that can put an audit anchor from another node into the replicated chain.
+pub trait AnchorSink: Send + Sync + 'static {
+    fn propose_anchor(
+        &self,
+        node: u64,
+        seq: u64,
+        hash: String,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), Status>> + Send + '_>>;
+}
+
+/// The cluster listener's service.
+pub struct RaftService {
+    me: u64,
+    raft: DriplyRaft,
+    sm: GroupStateMachine,
+    members: Arc<BTreeMap<u64, SocketAddr>>,
+    anchors: Arc<dyn AnchorSink>,
+    transfers: std::sync::atomic::AtomicU64,
+}
+
+impl RaftService {
+    pub fn new(
+        me: u64,
+        raft: DriplyRaft,
+        sm: GroupStateMachine,
+        members: BTreeMap<u64, SocketAddr>,
+        anchors: Arc<dyn AnchorSink>,
+    ) -> RaftService {
+        RaftService { me, raft, sm, members: Arc::new(members), anchors, transfers: Default::default() }
+    }
+
+    /// The request must come from a cluster member other than this node, over a
+    /// connection whose client certificate names that member.
+    fn check_sender<T>(&self, request: &Request<T>, from: u64) -> Result<(), Status> {
+        self.check_certs(peer_certs(request), from)
+    }
+
+    fn check_certs(
+        &self,
+        certs: Option<Arc<Vec<rustls::pki_types::CertificateDer<'static>>>>,
+        from: u64,
+    ) -> Result<(), Status> {
+        if from == self.me || !self.members.contains_key(&from) {
+            return Err(Status::permission_denied("unauthorized: not a peer of this node"));
+        }
+        let certs = certs.ok_or_else(|| Status::permission_denied("unauthorized: no client certificate"))?;
+        match certs.first() {
+            Some(cert) if tls::cert_names_node(cert, from) => Ok(()),
+            _ => Err(Status::permission_denied("unauthorized: the client certificate does not name the sending node")),
+        }
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Status> {
+    serde_json::from_slice(bytes).map_err(|_| Status::invalid_argument("invalid_input: undecodable Raft message"))
+}
+
+fn encode<T: serde::Serialize>(me: u64, value: &T) -> Result<Response<RaftMessage>, Status> {
+    let json = serde_json::to_vec(value).map_err(|_| Status::internal("io: cannot encode"))?;
+    Ok(Response::new(RaftMessage { from: me, json }))
+}
+
+fn fatal(e: impl std::fmt::Display) -> Status {
+    Status::unavailable(format!("unavailable: {e}"))
+}
+
+#[tonic::async_trait]
+impl RaftRpc for RaftService {
+    async fn append_entries(&self, request: Request<RaftMessage>) -> Result<Response<RaftMessage>, Status> {
+        let from = request.get_ref().from;
+        self.check_sender(&request, from)?;
+        let rpc: AppendEntriesRequest<TypeConfig> = decode(&request.get_ref().json)?;
+        if rpc.vote.leader_id.node_id != from {
+            return Err(Status::permission_denied("unauthorized: append from a node that is not its leader"));
+        }
+        let result = self.raft.append_entries(rpc).await.map_err(fatal)?;
+        encode(self.me, &WireAppend::from(result))
+    }
+
+    async fn vote(&self, request: Request<RaftMessage>) -> Result<Response<RaftMessage>, Status> {
+        let from = request.get_ref().from;
+        self.check_sender(&request, from)?;
+        let rpc: VoteRequest<TypeConfig> = decode(&request.get_ref().json)?;
+        if rpc.vote.leader_id.node_id != from {
+            return Err(Status::permission_denied("unauthorized: vote request for another candidate"));
+        }
+        let result = self.raft.vote(rpc).await.map_err(fatal)?;
+        encode(self.me, &result)
+    }
+
+    async fn pre_vote(&self, request: Request<RaftMessage>) -> Result<Response<RaftMessage>, Status> {
+        let from = request.get_ref().from;
+        self.check_sender(&request, from)?;
+        let rpc: VoteRequest<TypeConfig> = decode(&request.get_ref().json)?;
+        if rpc.vote.leader_id.node_id != from {
+            return Err(Status::permission_denied("unauthorized: vote request for another candidate"));
+        }
+        let result = self.raft.pre_vote(rpc).await.map_err(fatal)?;
+        encode(self.me, &result)
+    }
+
+    async fn install_snapshot(
+        &self,
+        request: Request<Streaming<SnapshotChunk>>,
+    ) -> Result<Response<RaftMessage>, Status> {
+        // Read the first chunk to learn the claimed sender, and check it against the
+        // connection's certificate before writing anything.
+        let certs = peer_certs(&request);
+        let mut stream = request.into_inner();
+        let first =
+            stream.next().await.ok_or_else(|| Status::invalid_argument("invalid_input: empty snapshot stream"))??;
+        let from = first.from;
+        self.check_certs(certs, from)?;
+        let (vote, meta): (VoteOf<TypeConfig>, openraft::alias::SnapshotMetaOf<TypeConfig>) = decode(&first.head)?;
+        if vote.leader_id.node_id != from {
+            return Err(Status::permission_denied("unauthorized: snapshot from a node that is not its leader"));
+        }
+        let n = self.transfers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = self.sm.incoming_snapshot_path(&format!("{from}-{n}"));
+        let vfs = self.sm.vfs();
+        let mut out = vfs.create(&path).map_err(fatal)?;
+        let mut written = 0u64;
+        let mut chunk = Some(first);
+        let result: Result<(), Status> = async {
+            loop {
+                let c = match chunk.take() {
+                    Some(c) => c,
+                    None => match stream.next().await {
+                        Some(c) => c?,
+                        None => break,
+                    },
+                };
+                if c.from != from {
+                    return Err(Status::permission_denied("unauthorized: sender changed inside a snapshot"));
+                }
+                if c.data.is_empty() {
+                    break;
+                }
+                written += c.data.len() as u64;
+                if written > MAX_SNAPSHOT_BYTES {
+                    return Err(Status::resource_exhausted("quota_exhausted: snapshot is too large"));
+                }
+                out.write_all(&c.data).map_err(fatal)?;
+            }
+            // The bytes must be durable before the install makes this file the node's state.
+            out.sync_all().map_err(fatal)
+        }
+        .await;
+        drop(out);
+        if let Err(e) = result {
+            let _ = vfs.remove_file(&path);
+            return Err(e);
+        }
+        let snapshot = SnapshotOf::<TypeConfig, SnapshotFile> { meta, snapshot: SnapshotFile { path: path.clone() } };
+        match self.raft.install_full_snapshot(vote, snapshot).await {
+            Ok(resp) => encode(self.me, &resp),
+            Err(e) => {
+                let _ = vfs.remove_file(&path);
+                Err(fatal(e))
+            }
+        }
+    }
+
+    async fn propose_anchor(&self, request: Request<RaftMessage>) -> Result<Response<RaftMessage>, Status> {
+        let from = request.get_ref().from;
+        self.check_sender(&request, from)?;
+        let (node, seq, hash): (u64, u64, String) = decode(&request.get_ref().json)?;
+        if node != from {
+            return Err(Status::permission_denied("unauthorized: a node may only anchor its own chain"));
+        }
+        self.anchors.propose_anchor(node, seq, hash).await?;
+        encode(self.me, &true)
+    }
+}

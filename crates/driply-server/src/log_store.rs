@@ -47,20 +47,31 @@ impl RedbLogStore {
         RedbLogStore::open_on(&OsFs, path.as_ref())
     }
 
-    /// Open (or create) the log through `vfs`. A new file's directory entry is synced
-    /// before this returns, so a power cut cannot make an acknowledged log disappear.
+    /// Open (or create) the log through `vfs`. A new log is made under a temporary name,
+    /// initialized, closed and renamed into place, and the rename is synced before this
+    /// returns: a power cut can neither leave a half-made file under the real name nor
+    /// make an acknowledged log disappear.
     pub fn open_on(vfs: &dyn Vfs, path: &Path) -> io::Result<RedbLogStore> {
-        let existed = vfs.exists(path);
-        let db = vfs.open_log(path)?;
-        let txn = db.begin_write().map_err(io_err)?;
-        txn.open_table(LOG).map_err(io_err)?;
-        txn.open_table(META).map_err(io_err)?;
-        txn.commit().map_err(io_err)?;
-        if !existed {
+        if !vfs.exists(path) {
+            let mut tmp_name = path.as_os_str().to_owned();
+            tmp_name.push(".new");
+            let tmp = std::path::PathBuf::from(tmp_name);
+            if vfs.exists(&tmp) {
+                vfs.remove_file(&tmp)?;
+            }
+            {
+                let db = vfs.open_log(&tmp)?;
+                let txn = db.begin_write().map_err(io_err)?;
+                txn.open_table(LOG).map_err(io_err)?;
+                txn.open_table(META).map_err(io_err)?;
+                txn.commit().map_err(io_err)?;
+            }
+            vfs.rename(&tmp, path)?;
             if let Some(dir) = path.parent() {
                 vfs.sync_dir(dir)?;
             }
         }
+        let db = vfs.open_log(path)?;
         Ok(RedbLogStore { db: Arc::new(db) })
     }
 
@@ -94,7 +105,8 @@ impl RedbLogStore {
         Ok(out)
     }
 
-    fn entries(&self, range: impl RangeBounds<u64>) -> io::Result<Vec<Entry>> {
+    /// Stored entries in `range`. Same as OpenRaft's `try_get_log_entries`, without a runtime.
+    pub fn entries(&self, range: impl RangeBounds<u64>) -> io::Result<Vec<Entry>> {
         let txn = self.db.begin_read().map_err(io_err)?;
         let table = txn.open_table(LOG).map_err(io_err)?;
         let mut out = Vec::new();
