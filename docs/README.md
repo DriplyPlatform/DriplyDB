@@ -23,6 +23,7 @@
 | [0005](adr/0005-server-architecture.md) | Server: replicated from the first release on OpenRaft, several workspaces per group, interactive optimistic transactions, gRPC, tokens and TLS 1.3, internet-facing, Linux and Windows | Accepted 13 Dec 2026 |
 | [0006](adr/0006-secondary-indexes.md) | Secondary indexes: one entry per record written in the record's transaction, gated by a feature flag (format stays v1), used by the planner only when the answer is certain to equal the scan's; refused on encrypted databases unless accepted | Proposed 15 Dec 2026, owner to confirm two points |
 | [0007](adr/0007-c-abi.md) | C ABI for other languages: numeric handles, JSON values, per-thread error message, transactions on a worker thread, generated header; Python SDK over ctypes | Proposed 15 Dec 2026 (0006 is taken by the secondary-indexes branch) |
+| [0010](adr/0010-mcp-server.md) | Read-only MCP server over stdio (`driply-mcp`, rmcp 3.14.0, MCP 2026-07-28 and 2025-11-25): redb opened read-only, closed-by-default allow-list, operator-supplied keys, bounded answers | Proposed 15 Dec 2026 |
 
 ## Reproducing the benchmark files
 

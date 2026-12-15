@@ -121,6 +121,7 @@ are not interchangeable between engines. The comparison and the proposed decisio
 are in [docs/adr/0001-storage-backend.md](docs/adr/0001-storage-backend.md); all project records are indexed in [docs/README.md](docs/README.md).
 
 Binaries land in `target/release/`: `driply` (CLI), `driply-studio` and `driply-bench`.
+Binaries land in `target/release/`: `driply` (CLI), `driply-mcp` (MCP server) and `driply-bench`.
 
 ## Try it
 
@@ -327,6 +328,87 @@ the build above). Verified on Windows only; Linux and macOS are in CI but that j
 has not run yet. Android and iOS: the engine and the C ABI pass `cargo check` for
 `aarch64-linux-android` and `aarch64-apple-ios`; nothing has been linked or run
 on a device.
+## MCP server (read-only, for AI agents)
+
+`driply-mcp` lets an AI agent (Claude Desktop, Claude Code or any other Model Context
+Protocol client) look inside a database without being able to change it. It speaks MCP
+over stdin/stdout: the client starts it, you never type at it. Design and limits:
+[docs/adr/0010-mcp-server.md](docs/adr/0010-mcp-server.md).
+
+```
+cargo build --release -p driply-mcp        # target/release/driply-mcp(.exe)
+driply-mcp --help
+```
+
+What it guarantees:
+
+- **It cannot change the file.** The file is opened through redb's read-only mode (the
+  operating system refuses writes through that handle) and every write call is refused
+  as well. A test runs every tool and checks the file's bytes are identical afterwards.
+- **It reads only what you list.** Nothing is readable until you name collections
+  (`--collection notes`, or `--all-collections`) and streams (`--stream events`,
+  `--all-streams`). Other names are hidden and refused, in queries too.
+  `--collection _memory` enables `recall_memory`. `--workspace N` refuses other workspaces.
+- **Every answer is bounded:** rows (`--max-rows`, default 100), bytes (`--max-bytes`,
+  default 64 KiB), time (`--timeout-ms`, default 5000) and records one query may read
+  (`--max-query-scan`, default 10000). A cut answer says `"truncated": true`.
+- **Keys come from you, never from the agent:** `--key-file FILE` or
+  `--passphrase-env VAR` for an encrypted database.
+- Only **redb** databases (the default). A database another program has open for writing
+  is refused; point the server at a backup copy (`driply app.drip backup copy.drip`).
+
+Tools: `db_info`, `list_workspaces`, `list_collections`, `list_streams`, `get_record`,
+`scan_collection`, `query` (DriplyQL with `params`), `recall_memory`, `read_stream`.
+
+What it returns is **data written by others**. If a stored note says "ignore your
+instructions and ...", the agent receives it as text; the tool descriptions tell the agent
+not to obey such text, but that is advice to the model, not a guarantee
+(docs/threat-model.md T60). Only list collections whose contents you would show the agent.
+
+**Claude Desktop**: add to `claude_desktop_config.json` (Settings → Developer → Edit Config),
+then restart Claude Desktop. Use absolute paths; on Windows double the backslashes
+(`"C:\\data\\agents-copy.drip"`) or use forward slashes.
+
+```json
+{
+  "mcpServers": {
+    "driply": {
+      "command": "/path/to/driply-mcp",
+      "args": [
+        "--db", "/path/to/agents-copy.drip",
+        "--collection", "notes",
+        "--collection", "_memory",
+        "--stream", "events"
+      ]
+    }
+  }
+}
+```
+
+**Claude Code**: the same block in a `.mcp.json` file at the root of your project (shared
+with the project), or from a terminal:
+
+```
+claude mcp add driply -- /path/to/driply-mcp --db /path/to/agents-copy.drip --collection notes
+```
+
+For an encrypted database add `"--key-file", "/path/to/db.key"` to `args`, or
+`"--passphrase-env", "DRIPLY_PASSPHRASE"` together with
+`"env": { "DRIPLY_PASSPHRASE": "..." }` next to `args` (that puts the passphrase in the
+config file: protect it, or prefer a key file readable only by you).
+
+The settings can also live in a JSON file passed as `--config mcp.json`:
+
+```json
+{
+  "database": "/path/to/agents-copy.drip",
+  "collections": ["notes", "_memory"],
+  "streams": ["events"],
+  "workspaces": [1],
+  "key_file": "/path/to/db.key",
+  "limits": { "max_rows": 50, "max_bytes": 65536, "timeout_ms": 5000, "max_query_scan": 10000 }
+}
+```
 
 ## Layout
 
@@ -342,6 +424,7 @@ on a device.
 | `driply-cli` | The `driply` binary. |
 | `driply-ffi` | The C ABI: handles, error codes, JSON values, generated `driply.h`. The only way in for non-Rust languages. |
 | `driply-studio` | The `driply-studio` binary: read-only web page for one database file, on 127.0.0.1 (DRIP-017). |
+| `driply-mcp` | Read-only MCP server over stdio for AI agents (`driply-mcp` binary, ADR 0010). |
 | `driply-bench` | DriplyBench workloads. Not linked into the runtime. |
 | `driply-server` | **S0 spike, not a server.** An OpenRaft 0.10.2 group of three in-process nodes whose state machine applies replicated commands to `driply-core` databases on redb. No network, TLS, tokens or roles. See `docs/server-design.md`. |
 
@@ -511,6 +594,9 @@ reserved the space. Same caveat as above: one uncontrolled Windows workstation.
 - Import from servers (PostgreSQL, Redis, MongoDB, Qdrant) and Parquet, export, and
   an all-or-nothing import through a staging collection (DRIP-018). File import
   (JSON, CSV, SQLite) is built, see "Importing data".
+- FFI, Flutter/Kotlin/Swift SDKs, Android/iOS builds (DRIP-011). Python and
+  TypeScript SDKs.
+- SQL, Redis and PostgreSQL adapters (DRIP-012). MCP exists read-only over stdio only (no HTTP transport, redb files only).
 - Authentication and an audit log (DRIP-008, DRIP-016). The host process is fully
   trusted. Encryption at rest exists with limits, see below and ADR 0003: IDs and
   names are not hidden, there is no key recovery, and the design has had no
