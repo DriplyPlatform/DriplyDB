@@ -1,0 +1,21 @@
+[package]
+name = "driply-import"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+# Reading SQLite database files as an import source. Compiles C code (bundled SQLite),
+# so it is optional: the redb-only build leaves it out and still imports JSON and CSV.
+sqlite = ["dep:rusqlite"]
+
+[dependencies]
+driply-types.workspace = true
+driply-core.workspace = true
+serde_json.workspace = true
+rusqlite = { version = "0.44.0", features = ["bundled", "limits"], optional = true }
+
+[dev-dependencies]
+driply-core = { workspace = true, features = ["sqlite", "lmdb"] }
+# The crash-point test wraps a storage backend to make it fail at chosen moments.
+driply-storage = { workspace = true, features = ["sqlite", "lmdb"] }
