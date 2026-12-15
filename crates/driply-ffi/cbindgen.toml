@@ -1,0 +1,57 @@
+# Settings for generating include/driply.h from the Rust source.
+# The header is checked in; tests/header.rs fails when it is out of date.
+# To regenerate:  DRIPLY_UPDATE_HEADER=1 cargo test -p driply-ffi --test header
+language = "C"
+include_guard = "DRIPLY_H"
+cpp_compat = true
+usize_is_size_t = true
+documentation = true
+documentation_style = "c99"
+line_length = 100
+tab_width = 4
+no_includes = true
+sys_includes = ["stddef.h", "stdint.h"]
+header = """
+/*
+ * driply.h - the C ABI of DriplyDB, version 1.
+ *
+ * GENERATED from crates/driply-ffi/src by cbindgen. Do not edit by hand; see
+ * crates/driply-ffi/cbindgen.toml. The design is in docs/adr/0006-c-abi.md.
+ *
+ * Rules that hold for every function:
+ *
+ * - Return value: DRIPLY_OK (0) or an error code. After an error, the message is
+ *   available from driply_last_error_message() on the same thread. Output
+ *   arguments are set to 0 / empty before work starts, so they are defined even
+ *   after an error.
+ * - Handles (driply_handle) are numbers, not pointers. A closed, unknown or
+ *   wrong-kind handle returns DRIPLY_INVALID_INPUT; it does not crash.
+ * - Input (driply_str): you own it; it must stay readable until the call returns.
+ *   The library copies what it needs. No terminating zero is needed. Text must be
+ *   UTF-8. At most DRIPLY_MAX_INPUT_LEN bytes each.
+ * - Output (driply_buf): the library allocates it, you own it afterwards and must
+ *   release it with driply_buf_free(), exactly once and unchanged. Never free it
+ *   with free(). It holds UTF-8 JSON followed by a zero byte.
+ * - Strings returned as `const char *` belong to the library. Never free them.
+ * - Values are JSON. Bytes are written {"$bytes": "<hex>"}; the floats JSON cannot
+ *   write are {"$float": "nan" | "inf" | "-inf"}.
+ * - Threads: any function may be called from any thread. A database handle may be
+ *   used by many threads at once. A transaction handle may be used from any
+ *   thread, one call at a time (calls made at the same time take turns).
+ * - No function lets a Rust panic escape: it is caught and returned as
+ *   DRIPLY_INTERNAL. (This needs a library built with panic=unwind, which is what
+ *   `cargo build --profile ffi` produces. With panic=abort the process stops
+ *   instead.)
+ */
+"""
+
+[export]
+include = ["DriplyStr", "DriplyBuf", "DriplyHandle"]
+
+[export.rename]
+"DriplyStr" = "driply_str"
+"DriplyBuf" = "driply_buf"
+"DriplyHandle" = "driply_handle"
+
+[parse]
+parse_deps = false

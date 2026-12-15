@@ -22,3 +22,11 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# The library SDKs load (crates/driply-ffi): `cargo build -p driply-ffi --profile ffi`.
+# Same as release except that a panic unwinds instead of stopping the process, so
+# the C ABI can catch it and return DRIPLY_INTERNAL to the host application
+# (docs/adr/0006-c-abi.md). The CLI keeps `panic = "abort"`.
+[profile.ffi]
+inherits = "release"
+panic = "unwind"

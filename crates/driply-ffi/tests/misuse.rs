@@ -1,0 +1,362 @@
+//! Misuse of the C ABI. Every case here must come back as an error code with a
+//! message. None may crash, hang, or change the database.
+
+mod common;
+
+use common::*;
+use driply_ffi::*;
+
+const NULL_U64: *mut u64 = std::ptr::null_mut();
+const NULL_I32: *mut i32 = std::ptr::null_mut();
+const NULL_BUF: *mut DriplyBuf = std::ptr::null_mut();
+
+/// Call every function that takes a handle with `handle` and return the codes, so
+/// one table covers "closed", "never existed", "zero" and "wrong kind".
+fn every_data_call(handle: u64) -> Vec<(&'static str, i32)> {
+    let (mut buf, mut found, mut n, mut flag) = (empty_buf(), 0, 0u64, 0);
+    let (c, id, v) = (s("c"), s("k"), s("1"));
+    let record = s(r#"{"memory_id":"m","owner_id":"o","scope":"s","kind":"working","content":"c"}"#);
+    // SAFETY: every pointer is valid for the length of its call.
+    let codes = unsafe {
+        vec![
+            ("put", driply_put(handle, c, id, v, &mut n)),
+            ("put_if", driply_put_if(handle, c, id, 0, v, &mut n)),
+            ("get", driply_get(handle, c, id, &mut buf, &mut found)),
+            ("delete", driply_delete(handle, c, id, &mut flag)),
+            ("scan", driply_scan(handle, c, NONE, 10, &mut buf)),
+            ("query", driply_query(handle, s("from c | count"), NONE, NONE, &mut buf)),
+            ("stream_append", driply_stream_append(handle, c, id, v, &mut n, &mut flag)),
+            ("stream_read", driply_stream_read(handle, c, NONE, 0, 10, &mut buf)),
+            ("stream_ack", driply_stream_ack(handle, c, id, 0, &mut n)),
+            ("memory_put", driply_memory_put(handle, record, &mut n)),
+            ("memory_get", driply_memory_get(handle, id, &mut buf, &mut found)),
+            ("memory_forget", driply_memory_forget(handle, id, &mut flag)),
+            ("memory_recall", driply_memory_recall(handle, s("q"), s("s"), 5, 0, &mut buf)),
+            ("checkpoint_put", driply_checkpoint_put(handle, id, 0, v, &mut n)),
+            ("checkpoint_get", driply_checkpoint_get(handle, id, &mut buf, &mut found)),
+            ("task_create", driply_task_create(handle, id, v, &mut buf)),
+            ("task_get", driply_task_get(handle, id, &mut buf, &mut found)),
+            ("task_lease", driply_task_lease(handle, id, s("w"), 10, 0, v, &mut buf)),
+            ("task_finish", driply_task_finish(handle, id, 1, s("failed"), v, &mut buf)),
+            ("task_reconcile", driply_task_reconcile(handle, id, s("failed"), v, &mut buf)),
+        ]
+    };
+    assert!(buf.ptr.is_null(), "a failed call must not hand out a buffer");
+    codes
+}
+
+fn database_only_calls(handle: u64, tmp: &Tmp) -> Vec<(&'static str, i32)> {
+    let (mut buf, mut n, mut txn) = (empty_buf(), 0u64, 0u64);
+    let dest = tmp.file("never-written.drip");
+    // SAFETY: every pointer is valid for the length of its call.
+    let codes = unsafe {
+        vec![
+            ("info", driply_info(handle, &mut buf)),
+            ("backup", driply_backup(handle, s(&dest), &mut n)),
+            ("backup_with_key", driply_backup_with_key(handle, s(&dest), DRIPLY_KEY_NONE, NONE, &mut n)),
+            ("txn_begin", driply_txn_begin(handle, 0, &mut txn)),
+            ("close", driply_close(handle)),
+        ]
+    };
+    assert!(buf.ptr.is_null() && txn == 0);
+    assert!(!std::path::Path::new(&dest).exists());
+    codes
+}
+
+#[track_caller]
+fn all_invalid(codes: Vec<(&'static str, i32)>, why: &str) {
+    for (name, code) in codes {
+        assert_eq!(code, DRIPLY_INVALID_INPUT, "driply_{name} with {why} returned {}", name_of(code));
+    }
+}
+
+#[test]
+fn zero_unknown_and_closed_handles_are_errors_everywhere() {
+    let tmp = Tmp::new("handles");
+    for (handle, why) in [(0, "handle 0"), (u64::MAX, "a made-up handle"), (0xDEAD_BEEF_0000, "a made-up handle")] {
+        all_invalid(every_data_call(handle), why);
+        all_invalid(database_only_calls(handle, &tmp), why);
+        expect_err(driply_txn_commit(handle), DRIPLY_INVALID_INPUT);
+        expect_err(driply_txn_abort(handle), DRIPLY_INVALID_INPUT);
+    }
+
+    // Use after close, and closing twice.
+    let db = open(&tmp.file("a.drip"));
+    put(db, "c", "k", "1");
+    ok(driply_close(db));
+    let message = expect_err(driply_close(db), DRIPLY_INVALID_INPUT);
+    assert!(message.contains("not open"), "{message}");
+    all_invalid(every_data_call(db), "a closed database handle");
+    all_invalid(database_only_calls(db, &tmp), "a closed database handle");
+
+    // The file itself is fine and nothing above changed it.
+    let db = open(&tmp.file("a.drip"));
+    assert_eq!(get(db, "c", "k").unwrap()["version"], 1);
+    ok(driply_close(db));
+}
+
+#[test]
+fn a_handle_of_the_wrong_kind_is_an_error() {
+    let tmp = Tmp::new("kinds");
+    let db = open(&tmp.file("a.drip"));
+    let txn = begin(db);
+
+    // A transaction handle where a database is required.
+    all_invalid(database_only_calls(txn, &tmp), "a transaction handle");
+    let message = last_error().1;
+    assert!(message.contains("is a transaction"), "{message}");
+    // A database handle where a transaction is required.
+    let message = expect_err(driply_txn_commit(db), DRIPLY_INVALID_INPUT);
+    assert!(message.contains("is a database"), "{message}");
+    expect_err(driply_txn_abort(db), DRIPLY_INVALID_INPUT);
+
+    // Both handles still work after all that.
+    put(txn, "c", "k", "1");
+    ok(driply_txn_commit(txn));
+    assert_eq!(get(db, "c", "k").unwrap()["value"], 1);
+
+    // A finished transaction handle is dead, for commit, abort and data calls alike.
+    expect_err(driply_txn_commit(txn), DRIPLY_INVALID_INPUT);
+    expect_err(driply_txn_abort(txn), DRIPLY_INVALID_INPUT);
+    all_invalid(every_data_call(txn), "a finished transaction handle");
+    ok(driply_close(db));
+}
+
+#[test]
+fn closing_with_an_open_transaction_is_refused_not_deadlocked() {
+    let tmp = Tmp::new("close-open");
+    let db = open(&tmp.file("a.drip"));
+    let txn = begin(db);
+    put(txn, "c", "k", "1");
+    let message = expect_err(driply_close(db), DRIPLY_CONFLICT);
+    assert!(message.contains("still open"), "{message}");
+    // The database is still usable and the transaction can finish.
+    ok(driply_txn_commit(txn));
+    assert_eq!(get(db, "c", "k").unwrap()["value"], 1);
+    ok(driply_close(db));
+}
+
+#[test]
+fn null_pointers_are_errors() {
+    let tmp = Tmp::new("null");
+    let path = tmp.file("a.drip");
+    let (mut db, mut buf, mut found) = (0u64, empty_buf(), 0);
+    let null_with_len = DriplyStr { ptr: std::ptr::null(), len: 5 };
+    // SAFETY: the null pointers are the point of the test; everything else is valid.
+    unsafe {
+        // Open: null output, null path, null path with a length.
+        let code = driply_open(s(&path), NONE, DRIPLY_KEY_NONE, NONE, NULL_U64);
+        assert!(expect_err(code, DRIPLY_INVALID_INPUT).contains("out_db"));
+        assert!(!std::path::Path::new(&path).exists(), "nothing may be created when the output pointer is null");
+        expect_err(driply_open(NONE, NONE, DRIPLY_KEY_NONE, NONE, &mut db), DRIPLY_INVALID_INPUT);
+        expect_err(driply_open(null_with_len, NONE, DRIPLY_KEY_NONE, NONE, &mut db), DRIPLY_INVALID_INPUT);
+        expect_err(driply_open(s(&path), null_with_len, DRIPLY_KEY_NONE, NONE, &mut db), DRIPLY_INVALID_INPUT);
+        expect_err(driply_open(s(&path), NONE, DRIPLY_KEY_RAW, NONE, &mut db), DRIPLY_INVALID_INPUT);
+        expect_err(driply_open(s(&path), NONE, DRIPLY_KEY_PASSPHRASE, null_with_len, &mut db), DRIPLY_INVALID_INPUT);
+        assert_eq!(db, 0);
+
+        let db = open(&path);
+        // Required text missing.
+        expect_err(driply_put(db, NONE, s("k"), s("1"), NULL_U64), DRIPLY_INVALID_INPUT);
+        expect_err(driply_put(db, s("c"), NONE, s("1"), NULL_U64), DRIPLY_INVALID_INPUT);
+        let code = driply_put(db, s("c"), s("k"), NONE, NULL_U64);
+        assert!(expect_err(code, DRIPLY_INVALID_INPUT).contains("value_json"));
+        expect_err(driply_put(db, s("c"), s("k"), null_with_len, NULL_U64), DRIPLY_INVALID_INPUT);
+        expect_err(driply_query(db, NONE, NONE, NONE, &mut buf), DRIPLY_INVALID_INPUT);
+        expect_err(driply_backup(db, NONE, NULL_U64), DRIPLY_INVALID_INPUT);
+        expect_err(driply_memory_put(db, NONE, NULL_U64), DRIPLY_INVALID_INPUT);
+        expect_err(driply_task_finish(db, s("t"), 1, NONE, s("1"), &mut buf), DRIPLY_INVALID_INPUT);
+
+        // Required outputs missing: refused before the operation runs.
+        expect_err(driply_get(db, s("c"), s("k"), NULL_BUF, &mut found), DRIPLY_INVALID_INPUT);
+        expect_err(driply_get(db, s("c"), s("k"), &mut buf, NULL_I32), DRIPLY_INVALID_INPUT);
+        expect_err(driply_info(db, NULL_BUF), DRIPLY_INVALID_INPUT);
+        expect_err(driply_scan(db, s("c"), NONE, 1, NULL_BUF), DRIPLY_INVALID_INPUT);
+        expect_err(driply_query(db, s("from c"), NONE, NONE, NULL_BUF), DRIPLY_INVALID_INPUT);
+        expect_err(driply_stream_read(db, s("c"), NONE, 0, 1, NULL_BUF), DRIPLY_INVALID_INPUT);
+        expect_err(driply_memory_recall(db, s("q"), s("s"), 1, 0, NULL_BUF), DRIPLY_INVALID_INPUT);
+        expect_err(driply_memory_get(db, s("m"), NULL_BUF, &mut found), DRIPLY_INVALID_INPUT);
+        expect_err(driply_checkpoint_get(db, s("a"), &mut buf, NULL_I32), DRIPLY_INVALID_INPUT);
+        expect_err(driply_task_get(db, s("t"), NULL_BUF, NULL_I32), DRIPLY_INVALID_INPUT);
+        expect_err(driply_txn_begin(db, 0, NULL_U64), DRIPLY_INVALID_INPUT);
+        // A task must not be created when its result cannot be returned.
+        expect_err(driply_task_create(db, s("t"), s("1"), NULL_BUF), DRIPLY_INVALID_INPUT);
+        ok(driply_task_get(db, s("t"), &mut buf, &mut found));
+        assert_eq!(found, 0);
+        // No transaction was left open by the refused begin.
+        ok(driply_close(db));
+
+        // Freeing nothing is fine.
+        driply_buf_free(NULL_BUF);
+        driply_buf_free(&mut buf);
+    }
+}
+
+#[test]
+fn invalid_utf8_is_an_error_in_every_text_argument() {
+    let tmp = Tmp::new("utf8");
+    let db = open(&tmp.file("a.drip"));
+    let bad = b(&[b'a', 0xFF, 0xFE, b'z']);
+    let cut = b(&"é".as_bytes()[..1]); // half of a two-byte character
+    let (mut buf, mut found, mut handle) = (empty_buf(), 0, 0u64);
+    // SAFETY: the buffers are valid; only their contents are wrong.
+    unsafe {
+        for text in [bad, cut] {
+            expect_err(driply_open(text, NONE, DRIPLY_KEY_NONE, NONE, &mut handle), DRIPLY_INVALID_INPUT);
+            expect_err(driply_open(s("x"), text, DRIPLY_KEY_NONE, NONE, &mut handle), DRIPLY_INVALID_INPUT);
+            expect_err(driply_open(s("x"), NONE, DRIPLY_KEY_PASSPHRASE, text, &mut handle), DRIPLY_INVALID_INPUT);
+            expect_err(driply_put(db, text, s("k"), s("1"), NULL_U64), DRIPLY_INVALID_INPUT);
+            expect_err(driply_put(db, s("c"), text, s("1"), NULL_U64), DRIPLY_INVALID_INPUT);
+            let message = expect_err(driply_put(db, s("c"), s("k"), text, NULL_U64), DRIPLY_INVALID_INPUT);
+            assert!(message.contains("UTF-8"), "{message}");
+            expect_err(driply_get(db, s("c"), text, &mut buf, &mut found), DRIPLY_INVALID_INPUT);
+            expect_err(driply_scan(db, s("c"), text, 1, &mut buf), DRIPLY_INVALID_INPUT);
+            expect_err(driply_query(db, text, NONE, NONE, &mut buf), DRIPLY_INVALID_INPUT);
+            expect_err(driply_query(db, s("from c"), text, NONE, &mut buf), DRIPLY_INVALID_INPUT);
+            expect_err(driply_query(db, s("from c"), NONE, text, &mut buf), DRIPLY_INVALID_INPUT);
+            expect_err(driply_stream_append(db, s("st"), text, s("1"), NULL_U64, NULL_I32), DRIPLY_INVALID_INPUT);
+            expect_err(driply_stream_read(db, s("st"), text, 0, 1, &mut buf), DRIPLY_INVALID_INPUT);
+            expect_err(driply_memory_put(db, text, NULL_U64), DRIPLY_INVALID_INPUT);
+            expect_err(driply_memory_recall(db, text, s("s"), 1, 0, &mut buf), DRIPLY_INVALID_INPUT);
+            expect_err(driply_checkpoint_put(db, text, 0, s("1"), NULL_U64), DRIPLY_INVALID_INPUT);
+            expect_err(driply_task_lease(db, s("t"), text, 1, 0, s("1"), &mut buf), DRIPLY_INVALID_INPUT);
+            expect_err(driply_backup(db, text, NULL_U64), DRIPLY_INVALID_INPUT);
+        }
+        // Valid UTF-8 that the engine refuses as an identifier keeps the engine's code.
+        expect_err(driply_put(db, s("bad name!"), s("k"), s("1"), NULL_U64), DRIPLY_INVALID_INPUT);
+        expect_err(driply_put(db, s("c"), s(""), s("1"), NULL_U64), DRIPLY_INVALID_INPUT);
+        expect_err(driply_put(db, s("c"), s("line\nbreak"), s("1"), NULL_U64), DRIPLY_INVALID_INPUT);
+        expect_err(driply_put(db, s("c"), s(&"k".repeat(513)), s("1"), NULL_U64), DRIPLY_INVALID_INPUT);
+        // A zero byte inside text is not a terminator here; the engine refuses it as a control character.
+        expect_err(driply_put(db, s("c"), s("a\0b"), s("1"), NULL_U64), DRIPLY_INVALID_INPUT);
+    }
+    // Nothing was stored by any of the refused calls.
+    // SAFETY: as above.
+    ok(unsafe { driply_info(db, &mut buf) });
+    let info = take(&mut buf);
+    assert_eq!((&info["collections"], &info["streams"]), (&serde_json::json!([]), &serde_json::json!([])));
+    ok(driply_close(db));
+}
+
+#[test]
+fn invalid_json_is_an_error() {
+    let tmp = Tmp::new("json");
+    let db = open(&tmp.file("a.drip"));
+    let deep = format!("{}1{}", "[".repeat(5000), "]".repeat(5000));
+    let just_too_deep = format!("{}1{}", "[".repeat(70), "]".repeat(70));
+    let mut buf = empty_buf();
+    for bad in [
+        "",
+        "{",
+        "{\"a\":}",
+        "nul",
+        "1 2",
+        "'single'",
+        "NaN",
+        "1e999",
+        r#"{"$bytes":"xyz"}"#,
+        r#"{"$float":1}"#,
+        "\"unterminated",
+        "\"bad \\escape\"",
+        deep.as_str(),
+        just_too_deep.as_str(),
+    ] {
+        // SAFETY: valid buffers with wrong contents.
+        let code = unsafe { driply_put(db, s("c"), s("k"), s(bad), NULL_U64) };
+        let shown: String = bad.chars().take(30).collect();
+        assert_eq!(code, DRIPLY_INVALID_INPUT, "{shown:?} returned {}", name_of(code));
+    }
+    assert!(get(db, "c", "k").is_none());
+    // SAFETY: as above.
+    unsafe {
+        // Parameters and options must be JSON objects.
+        expect_err(driply_query(db, s("from c"), s("[1]"), NONE, &mut buf), DRIPLY_INVALID_INPUT);
+        expect_err(driply_query(db, s("from c"), NONE, s("5"), &mut buf), DRIPLY_INVALID_INPUT);
+        expect_err(driply_memory_put(db, s("[]"), NULL_U64), DRIPLY_INVALID_INPUT);
+        let unknown = s(r#"{"memory_id":"m","owner_id":"o","scope":"s","kind":"working","content":"c","colour":1}"#);
+        assert!(expect_err(driply_memory_put(db, unknown, NULL_U64), DRIPLY_INVALID_INPUT).contains("colour"));
+    }
+    ok(driply_close(db));
+}
+
+#[test]
+fn oversized_input_is_refused_before_it_is_read() {
+    let tmp = Tmp::new("oversized");
+    let db = open(&tmp.file("a.drip"));
+    // These lengths are lies: the buffer behind them is a few bytes. The call must
+    // refuse on the length alone and never read that far (the address sanitizer
+    // run would catch a read past the end).
+    let small = b"12345678";
+    let (mut buf, mut handle) = (empty_buf(), 0u64);
+    for len in [DRIPLY_MAX_INPUT_LEN + 1, isize::MAX as usize, usize::MAX] {
+        let huge = DriplyStr { ptr: small.as_ptr(), len };
+        // SAFETY: the library must not read `huge`; everything else is valid.
+        unsafe {
+            let message = expect_err(driply_put(db, s("c"), s("k"), huge, NULL_U64), DRIPLY_INVALID_INPUT);
+            assert!(message.contains("DRIPLY_MAX_INPUT_LEN"), "{message}");
+            expect_err(driply_put(db, huge, s("k"), s("1"), NULL_U64), DRIPLY_INVALID_INPUT);
+            expect_err(driply_put(db, s("c"), huge, s("1"), NULL_U64), DRIPLY_INVALID_INPUT);
+            expect_err(driply_query(db, huge, NONE, NONE, &mut buf), DRIPLY_INVALID_INPUT);
+            expect_err(driply_query(db, s("from c"), huge, NONE, &mut buf), DRIPLY_INVALID_INPUT);
+            expect_err(driply_open(huge, NONE, DRIPLY_KEY_NONE, NONE, &mut handle), DRIPLY_INVALID_INPUT);
+            expect_err(driply_open(s("x"), NONE, DRIPLY_KEY_PASSPHRASE, huge, &mut handle), DRIPLY_INVALID_INPUT);
+            expect_err(driply_open(s("x"), NONE, DRIPLY_KEY_RAW, huge, &mut handle), DRIPLY_INVALID_INPUT);
+        }
+    }
+    assert!(get(db, "c", "k").is_none());
+
+    // A genuinely large value within the limit works (2 MiB of text).
+    let large = format!("\"{}\"", "x".repeat(2 * 1024 * 1024));
+    put(db, "c", "large", &large);
+    assert_eq!(get(db, "c", "large").unwrap()["value"].as_str().unwrap().len(), 2 * 1024 * 1024);
+    ok(driply_close(db));
+}
+
+#[test]
+fn handles_are_never_reused() {
+    let tmp = Tmp::new("reuse");
+    let first = open(&tmp.file("a.drip"));
+    ok(driply_close(first));
+    let second = open(&tmp.file("a.drip"));
+    assert_ne!(first, second, "a stale handle must not come to mean a newer database");
+    expect_err(driply_close(first), DRIPLY_INVALID_INPUT);
+    ok(driply_close(second));
+}
+
+#[test]
+fn closing_while_other_threads_are_calling_is_safe() {
+    let tmp = Tmp::new("close-race");
+    for round in 0..5 {
+        let db =
+            open_with(&tmp.file(&format!("{round}.drip")), Some(r#"{"durability":"nosync"}"#), DRIPLY_KEY_NONE, NONE)
+                .unwrap();
+        let workers: Vec<_> = (0..4)
+            .map(|w| {
+                std::thread::spawn(move || {
+                    let mut failures = 0;
+                    for i in 0..200 {
+                        let (id, mut buf, mut found) = (format!("w{w}-{i}"), empty_buf(), 0);
+                        // SAFETY: valid arguments; the handle may be closed under us, which is the test.
+                        let code = unsafe { driply_put(db, s("c"), s(&id), s("1"), std::ptr::null_mut()) };
+                        assert!(code == DRIPLY_OK || code == DRIPLY_INVALID_INPUT, "{}", name_of(code));
+                        // SAFETY: as above.
+                        let code = unsafe { driply_get(db, s("c"), s(&id), &mut buf, &mut found) };
+                        assert!(code == DRIPLY_OK || code == DRIPLY_INVALID_INPUT, "{}", name_of(code));
+                        // SAFETY: filled by the library or still empty.
+                        unsafe { driply_buf_free(&mut buf) };
+                        failures += i32::from(code != DRIPLY_OK);
+                    }
+                    failures
+                })
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        ok(driply_close(db));
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        // The file is closed: it can be opened again at once and holds whole records only.
+        let db = open(&tmp.file(&format!("{round}.drip")));
+        ok(driply_close(db));
+    }
+}
