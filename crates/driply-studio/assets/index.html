@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Driply Studio</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="app">
+  <aside class="side" aria-label="Sections">
+    <div class="brand">
+      <svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><path fill="currentColor" d="M16 2c5 7 10 12.5 10 18a10 10 0 0 1-20 0C6 14.5 11 9 16 2z"/></svg>
+      <div>Driply Studio<small>read-only browser</small></div>
+    </div>
+    <nav id="nav">
+      <a href="#/overview" data-route="overview">Overview</a>
+      <a href="#/collections" data-route="collections">Collections</a>
+      <a href="#/query" data-route="query">Query</a>
+      <a href="#/memory" data-route="memory">Memory</a>
+      <a href="#/streams" data-route="streams">Streams</a>
+      <a href="#/agents" data-route="agents">Agent state</a>
+      <div class="sep"></div>
+      <a href="#/info" data-route="info">Database info</a>
+    </nav>
+    <div class="foot">
+      <span id="foot-file" class="mono"></span>
+      <span>Nothing here can change the file.</span>
+    </div>
+  </aside>
+  <div class="col">
+    <header class="top">
+      <span class="pill ro" title="Studio opened the file read-only">Read-only</span>
+      <span id="top-file" class="muted mono small"></span>
+      <span class="sp"></span>
+      <div class="seg" role="group" aria-label="Theme">
+        <button type="button" data-theme-choice="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-choice="system" aria-pressed="true">Auto</button>
+        <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
+      </div>
+    </header>
+    <main id="main" tabindex="-1" aria-live="polite"></main>
+  </div>
+</div>
+</body>
+</html>
