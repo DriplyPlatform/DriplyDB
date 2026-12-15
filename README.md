@@ -119,12 +119,7 @@ and T50 to T57 in `docs/threat-model.md`):
 
 ### What the tests cover
 
-296 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption; 11 are the S0 server spike in `driply-server`). The same storage and core tests run once per backend.
-305 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
-324 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
-329 tests (44 of them in the C ABI crate, 84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
-300 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
-294 tests on Windows (9 of them for `driply-vault`; 84 run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
+435 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.
@@ -462,7 +457,6 @@ The settings can also live in a JSON file passed as `--config mcp.json`:
 | `driply-core` | Catalog and format checks, records with compare-and-set, secondary indexes, event streams, checkpoints, leased tasks with fencing tokens, logical quota, snapshot backup. |
 | `driply-memory` | Memory records, scoped BM25 recall, token-budgeted context with provenance. |
 | `driply-ql` | DriplyQL parser, planner with index selection, bounded executor, `explain`, parsed-query cache. |
-| `driply-ql` | DriplyQL parser, planner, bounded executor, `explain`. |
 | `driply-import` | Import from JSON Lines, JSON arrays, CSV and SQLite files: batches with a checkpoint, resume, verification, rejected-row reports. SQLite source behind the optional `sqlite` feature. |
 | `driply-cli` | The `driply` binary. |
 | `driply-ffi` | The C ABI: handles, error codes, JSON values, generated `driply.h`. The only way in for non-Rust languages. |
@@ -629,35 +623,30 @@ reserved the space. Same caveat as above: one uncontrolled Windows workstation.
 
 - Follow-ups to the backend decision. All three engines work and pass the same tests;
   redb is the accepted default (ADR 0001); SQLite is untuned.
-- Vector or full-text search, embeddings, Grephi adapter (DRIP-006).
-- Server, replication, sync (DRIP-007, DRIP-013).
+- Vector and full-text search, embeddings, Grephi adapter (DRIP-006; in progress).
+- A real server: `driply-server` is the S0 spike only. Replication beyond the spike,
+  sync and the offline mesh (DRIP-007, DRIP-013).
 - Flutter, Kotlin, Swift and TypeScript SDKs; linked Android/iOS libraries and any
   test on a device (DRIP-011). The C ABI and a Python SDK exist (ADR 0007) and are
   verified on Windows only.
-- SQL, MCP, Redis and PostgreSQL adapters (DRIP-012).
+- SQL, Redis and PostgreSQL adapters (DRIP-012). MCP exists read-only over stdio only
+  (no HTTP transport, redb files only).
 - Import from servers (PostgreSQL, Redis, MongoDB, Qdrant) and Parquet, export, and
   an all-or-nothing import through a staging collection (DRIP-018). File import
   (JSON, CSV, SQLite) is built, see "Importing data".
-- FFI, Flutter/Kotlin/Swift SDKs, Android/iOS builds (DRIP-011). Python and
-  TypeScript SDKs.
-- SQL, Redis and PostgreSQL adapters (DRIP-012). MCP exists read-only over stdio only (no HTTP transport, redb files only).
 - Authentication and an audit log (DRIP-008, DRIP-016). The host process is fully
-  trusted. Encryption at rest exists with limits, see below and ADR 0003: IDs and
+  trusted. Encryption at rest exists with limits, see above and ADR 0003: IDs and
   names are not hidden, there is no key recovery, and the design has had no
   independent review. Keys can be kept in the OS keystore (`driply-vault`); data-key
   rotation, agent identities and audited key access are designed (ADR 0009), not built.
-- Compression, adaptive tuning, Studio, import/export (DRIP-014, 015, 017, 018).
+- Compression and adaptive tuning (DRIP-014, 015). Studio (DRIP-017) is read-only,
+  local and redb-only: no editing, no remote databases, no query cancel button.
 - Indexes over several fields, nested fields or list elements; unique indexes; index
   statistics (the planner picks by rule, not by cost). A filter on a field without an
   index is still a bounded scan.
-- Compression, adaptive tuning, import/export (DRIP-014, 015, 018). Studio
-  (DRIP-017) is read-only, local and redb-only: no editing, no remote databases,
-  no query cancel button (a query stops at its time limit).
-- Secondary indexes: every non-ID filter is a bounded scan.
 - Dead-letter and retry policy for consumers; subscriptions.
-- A real format migration (there is only one format version; the framework of ADR 0004
-  exists but has no step yet).
-- Power-loss testing and coverage-guided fuzzing. The CI workflow (`.github/workflows/ci.yml`) is written but has never run. No migration framework yet.
+- A real format migration (the framework of ADR 0004 exists but has no step yet).
+- Power-loss tests on real hardware.
 
 The license is still a proposal in the spec (Apache-2.0), so no license file is
 included.

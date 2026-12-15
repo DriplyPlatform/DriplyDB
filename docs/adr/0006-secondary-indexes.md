@@ -175,6 +175,8 @@ in `docs/bench/index-100k-128b.txt`, table in the README):
 
 ## Decisions for the owner
 
+**Owner decision, 15 December 2026:** both recommendations accepted. (1) Indexes on encrypted databases stay refused unless the caller accepts revealing values per index (`--reveal-values`). (2) The feature flag is accepted instead of format v2.
+
 1. **Encrypted databases:** keep "refused unless explicitly accepted" (built), forbid indexes on encrypted databases
    entirely, or invest in an index that hides values (possible for equality only, not for ranges or sorting).
 2. **Feature flag instead of format v2:** accept, or ask for a version bump with a migration.

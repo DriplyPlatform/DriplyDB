@@ -24,7 +24,9 @@ fn generate() -> String {
         .generate()
         .expect("cbindgen could not read the crate")
         .write(&mut out);
-    String::from_utf8(out).unwrap()
+    // A Windows checkout may give the sources (and so cbindgen's copy of their comments)
+    // Windows line endings; the checked-in header always uses \n.
+    String::from_utf8(out).unwrap().replace("\r\n", "\n")
 }
 
 /// Names of the form `driply_xyz(` in a text.

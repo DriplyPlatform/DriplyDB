@@ -11,6 +11,8 @@ able to change it, read more than it was given, or be steered by what it reads?
 
 ## Decision
 
+**Owner decision, 15 December 2026:** accepted as built: redb files only, refused while another program has the file open for writing (point it at a backup), and an oversized `limit` is refused rather than reduced.
+
 A separate binary crate, `crates/driply-mcp`, that serves the Model Context Protocol over **stdio** (the client starts
 it as a child process). Core does not depend on it.
 

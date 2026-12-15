@@ -170,6 +170,8 @@ Credential Manager of its own that operators rarely manage. Vault fits around it
 
 ## Owner decisions this ADR needs
 
+**Owner decision, 15 December 2026:** O1 offline rotation only for v1; O2 add `export` (not built yet). O3 and O4 are still open.
+
 - **O1. Online rotation (format v2) or offline only (`backup_with`) for v1?** Recommended: offline for v1, documented as
   the procedure; format v2 when the server needs rolling rotation.
 - **O2. Backup of a keystore key.** `store --generate` creates a key that exists only in the keystore; losing the OS

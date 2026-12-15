@@ -1,4 +1,4 @@
-//! Deterministic fuzz-style tests of the import readers (DRIP-018, docs/threat-model.md T34).
+//! Deterministic fuzz-style tests of the import readers (DRIP-018, docs/threat-model.md T45).
 //!
 //! A file handed to `driply import` is untrusted. Whatever its bytes, the readers must
 //! return rows, rejected rows or an error: never a panic, a hang, or memory that grows

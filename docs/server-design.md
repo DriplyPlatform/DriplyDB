@@ -481,6 +481,8 @@ in this task), and a demonstrated simulation run.
 
 ## 14. Open questions for the owner
 
+**Owner decision, 15 December 2026:** the defaults in this section are accepted: Q1 (a) for the key file and (c) for data; Q2 network shares unsupported for data directories; Q3 one server key per cluster; Q4 the system group; Q5 per-node chains for authentication failures and denials; Q6 acceptable for the prototype; Q7 24 hours.
+
 - **Q1. Filesystems without permissions (follows from N3).** On FAT32 and exFAT, files cannot be made
   owner-only, so decision 7 (owner-only key file) and T31 cannot be met. Options: (a) refuse to start with
   the key file or data on such a filesystem; (b) start with a loud warning and a line in `Info`; (c) allow
