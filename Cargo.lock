@@ -210,6 +210,7 @@ name = "driply-bench"
 version = "0.2.0-alpha"
 dependencies = [
  "driply-core",
+ "driply-ql",
  "driply-types",
  "serde_json",
  "windows-sys",

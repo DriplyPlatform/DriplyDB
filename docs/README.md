@@ -19,6 +19,7 @@
 | [0003](adr/0003-encryption-at-rest.md) | Values are encrypted at rest in v1, as a layer over every backend (XChaCha20-Poly1305, wrapped data key) | Requirement accepted 12 Dec 2026; design awaiting review |
 | [0004](adr/0004-format-migrations.md) | Format changes ship as ordered one-transaction steps; newer files refused, older ones migrate only on opt-in (experimental API) | Proposed 13 Dec 2026 |
 | [0005](adr/0005-server-architecture.md) | Server: replicated from the first release on OpenRaft, several workspaces per group, interactive optimistic transactions, gRPC, tokens and TLS 1.3, internet-facing, Linux and Windows | Accepted 13 Dec 2026 |
+| [0006](adr/0006-secondary-indexes.md) | Secondary indexes: one entry per record written in the record's transaction, gated by a feature flag (format stays v1), used by the planner only when the answer is certain to equal the scan's; refused on encrypted databases unless accepted | Proposed 15 Dec 2026, owner to confirm two points |
 
 ## Reproducing the benchmark files
 

@@ -246,3 +246,31 @@ fn backup_can_encrypt_a_plaintext_database_and_decrypting_must_be_explicit() {
         assert_eq!(run(&[s(&plain), "backup", s(&f.path("x")), "--nonsense"], &[]).0, 2);
     }
 }
+
+#[test]
+fn an_index_in_an_encrypted_database_needs_reveal_values() {
+    for backend in BACKENDS {
+        let mut f = Files(vec![]);
+        let (db, key) = (f.path("db"), keygen(&mut f, "key"));
+        let enc = |rest: &[&str]| -> (i32, String, String) {
+            let args: Vec<&str> =
+                ["--backend", backend, "--key-file", s(&key), s(&db)].into_iter().chain(rest.iter().copied()).collect();
+            run(&args, &[])
+        };
+        assert_eq!(enc(&["put", "patients", "p1", r#"{"ward":"ward-seven-east","note":"private-note-text"}"#]).0, 0);
+        let (code, _, err) = enc(&["index", "create", "patients", "by_ward", "ward"]);
+        assert_eq!(code, 1, "{backend}");
+        assert!(err.starts_with("error: invalid_input:") && err.contains("--reveal-values"), "{err}");
+        assert_eq!(enc(&["index", "list"]).1.trim(), "[]", "{backend}: the refused index must not exist");
+        assert!(!contains(&all_bytes(&db), "ward-seven-east"), "{backend}");
+
+        assert_eq!(enc(&["index", "create", "patients", "by_ward", "ward", "--reveal-values"]).0, 0, "{backend}");
+        let (code, out, _) = enc(&["query", r#"from patients | filter ward == "ward-seven-east""#]);
+        assert!(code == 0 && out.contains("\"scanned\": 1") && out.contains("p1"), "{backend}: {out}");
+        assert!(enc(&["index", "verify"]).1.contains("\"consistent\": true"), "{backend}");
+        // What was accepted: the indexed value is readable in the file, the rest is not.
+        let bytes = all_bytes(&db);
+        assert!(contains(&bytes, "ward-seven-east"), "{backend}: documented in threat model T34");
+        assert!(!contains(&bytes, "private-note-text"), "{backend}");
+    }
+}

@@ -471,6 +471,7 @@ fn check_data<T: Read + ?Sized>(tx: &T, model: &Model, ids: &[String], page: usi
 
 /// `metamorphic`: also compare with the unoptimized form. That checks the planner,
 /// which all backends share, so it runs on the first backend only.
+#[allow(clippy::too_many_arguments)]
 fn run_queries<T: Read + ?Sized>(
     tx: &T,
     case: &Case,

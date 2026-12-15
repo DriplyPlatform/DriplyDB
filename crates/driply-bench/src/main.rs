@@ -32,6 +32,8 @@ struct Config {
     max_size_gib: u64,
     cache_mib: Option<usize>,
     encrypt: bool,
+    /// Run the secondary-index workload instead of the storage one.
+    index: bool,
     out: Option<PathBuf>,
     dir: PathBuf,
     /// Set in child processes: run one repetition on one backend.
@@ -50,6 +52,8 @@ usage: driply-bench [options]
   --max-size-gib N   LMDB map size in GiB (default 64)
   --cache-mib N      page cache size for redb and SQLite (default 32)
   --encrypt          encrypt values at rest with a fixed raw test key (measures the cost of ADR 0003)
+  --index            run the secondary-index workload instead: the same DriplyQL queries by scan and
+                     through an index, the time to build the index, and what it adds to writes
   --nosync           acknowledge commits without fsync (NOT durable; comparison only)
   --out FILE         also write all results as JSON
   --dir DIR          where to create scratch databases (default: system temp dir)";
@@ -67,6 +71,7 @@ fn parse_args(args: &[String]) -> std::result::Result<Config, String> {
         max_size_gib: 64,
         cache_mib: None,
         encrypt: false,
+        index: false,
         out: None,
         dir: std::env::temp_dir(),
         worker: None,
@@ -95,6 +100,7 @@ fn parse_args(args: &[String]) -> std::result::Result<Config, String> {
             "--seed" => c.seed = int(value()?)?,
             "--max-size-gib" => c.max_size_gib = int(value()?)?.max(1),
             "--encrypt" => c.encrypt = true,
+            "--index" => c.index = true,
             "--cache-mib" => c.cache_mib = Some(int(value()?)? as usize),
             "--nosync" => c.durability = Durability::NoSync,
             "--out" => c.out = Some(PathBuf::from(value()?)),
@@ -391,7 +397,8 @@ fn worker(cfg: &Config, kind: BackendKind, rep: usize) -> ! {
     cleanup(kind, &path);
     let mut m = Metrics::default();
     let seed = cfg.seed ^ (rep as u64 + 1).wrapping_mul(0x9E3779B97F4A7C15);
-    let result = run_once(cfg, kind, &path, seed, &mut m);
+    let result =
+        if cfg.index { run_index(cfg, kind, &path, seed, &mut m) } else { run_once(cfg, kind, &path, seed, &mut m) };
     cleanup(kind, &path);
     match result {
         Ok(()) => {
@@ -562,4 +569,140 @@ fn main() {
             }
         }
     }
+}
+
+/// The secondary-index workload (`--index`): one repetition on one backend.
+///
+/// Records are `{grp: i % groups, name, pad}` with 100 records per group, so an equality
+/// filter on `grp` matches 100 records whatever the size of the collection. Every query
+/// is timed first as a scan (no index exists yet), then again after the index is built.
+/// The answers of both runs are compared, so a wrong index plan fails the benchmark.
+fn run_index(cfg: &Config, kind: BackendKind, path: &Path, seed: u64, m: &mut Metrics) -> Result<()> {
+    use driply_core::IndexOptions;
+    use driply_ql::{run, ExecOptions, Params};
+
+    let opts = Options {
+        backend: kind,
+        durability: cfg.durability,
+        encryption: cfg.encrypt.then(|| Encryption::raw_key([0x42; 32])),
+        max_size_bytes: cfg.max_size_gib * 1024 * 1024 * 1024,
+        cache_bytes: cfg.cache_mib.map_or(Options::default().cache_bytes, |m| m << 20),
+        ..Options::default()
+    };
+    let mut rng = Rng(seed);
+    let n = cfg.records;
+    let groups = (n / 100).max(1);
+    let record = |i: u64, rng: &mut Rng| {
+        Value::map([
+            ("grp", Value::Int((i % groups) as i64)),
+            ("name", Value::from(format!("name-{i}"))),
+            ("pad", Value::Bytes(rng.bytes(cfg.value_bytes))),
+        ])
+    };
+    let db = Db::open(path, opts)?;
+
+    let t = Instant::now();
+    for chunk in 0..n.div_ceil(10_000) {
+        db.update(|tx| {
+            for i in chunk * 10_000..((chunk + 1) * 10_000).min(n) {
+                tx.put("r", &key(i), &record(i, &mut rng))?;
+            }
+            Ok(())
+        })?;
+    }
+    m.add("load without index (s)", t.elapsed().as_secs_f64());
+    m.add("disk size without index (MiB)", db.info()?.disk_bytes as f64 / MIB);
+
+    // Four query shapes. `$a`/`$b` are picked per run from the same seeded sequence for
+    // the scan and the index pass, so both answer exactly the same questions.
+    let queries: [(&str, &str); 4] = [
+        ("filter == (100 records)", "from r | filter grp == $a"),
+        ("count of filter ==", "from r | filter grp == $a | count"),
+        ("filter range (1% of records)", "from r | filter grp >= $a | filter grp < $b | count"),
+        ("top 10 by sort desc", "from r | sort grp desc | limit 10"),
+    ];
+    let exec = ExecOptions { max_scan_rows: (n as usize).saturating_mul(2).max(1000), ..ExecOptions::default() };
+    let span = (groups / 100).max(1);
+    let pass = |label: &str, samples: usize, m: &mut Metrics| -> Result<Vec<(u64, u64, u64)>> {
+        let mut answers = Vec::new();
+        let mut pick = Rng(seed ^ 0xA5A5);
+        let snapshot = db.read()?;
+        for (name, text) in queries {
+            let (mut times, mut scanned) = (Vec::with_capacity(samples), 0u64);
+            for _ in 0..samples {
+                let a = pick.below(groups.saturating_sub(span).max(1)) as i64;
+                let params =
+                    Params::from([("a".to_string(), Value::Int(a)), ("b".to_string(), Value::Int(a + span as i64))]);
+                let t = Instant::now();
+                let out = run(&snapshot, text, &params, &exec)?;
+                times.push(t.elapsed().as_secs_f64());
+                scanned = out.scanned;
+                let ids: u64 = out.rows.iter().map(|r| r.id.bytes().map(u64::from).sum::<u64>()).sum();
+                answers.push((out.rows.len() as u64, out.count.unwrap_or(0), ids));
+            }
+            m.latencies(&format!("{label}: {name}"), "ms", 1e3, times);
+            m.add(&format!("{label}: {name}, records read"), scanned as f64);
+        }
+        Ok(answers)
+    };
+    let single_commits = |label: &str, start: u64, rng: &mut Rng, m: &mut Metrics| -> Result<()> {
+        let mut times = Vec::with_capacity(cfg.commits);
+        for i in 0..cfg.commits as u64 {
+            let v = record(start + i, rng);
+            let t = Instant::now();
+            db.put("r", &key(start + i), &v)?;
+            times.push(t.elapsed().as_secs_f64());
+        }
+        m.latencies(&format!("{label}: single-record commit"), "ms", 1e3, times);
+        let batch: Vec<(String, Value)> =
+            (0..10_000u64).map(|i| (key(start + 1_000_000 + i), record(i, rng))).collect();
+        let t = Instant::now();
+        db.update(|tx| {
+            for (id, v) in &batch {
+                tx.put("r", id, v)?;
+            }
+            Ok(())
+        })?;
+        m.add(&format!("{label}: 10,000 records in one transaction (ms)"), t.elapsed().as_secs_f64() * 1e3);
+        // Take them out again so both passes query the same data.
+        db.update(|tx| {
+            for i in 0..cfg.commits as u64 {
+                tx.delete("r", &key(start + i))?;
+            }
+            for (id, _) in &batch {
+                tx.delete("r", id)?;
+            }
+            Ok(())
+        })
+    };
+
+    single_commits("no index", n, &mut rng, m)?;
+    // A scan of the whole collection per query: a few samples are enough.
+    let by_scan = pass("scan", 15, m)?;
+
+    let t = Instant::now();
+    db.create_index("r", "by_grp", "grp", &IndexOptions { reveal_values_in_encrypted_file: cfg.encrypt })?;
+    m.add("build index over existing records (s)", t.elapsed().as_secs_f64());
+    m.add("disk size with index (MiB)", db.info()?.disk_bytes as f64 / MIB);
+    let plan = driply_ql::explain(
+        &db.read()?,
+        &driply_ql::parse(queries[0].1)?,
+        &Params::from([("a".to_string(), Value::Int(0))]),
+        &exec,
+    )?;
+    if !plan.contains("access: index by_grp") {
+        return Err(driply_core::Error::invalid(format!("the planner did not choose the index:\n{plan}")));
+    }
+    single_commits("with index", n, &mut rng, m)?;
+    let by_index = pass("index", 15, m)?;
+    if by_scan != by_index {
+        return Err(driply_core::Error::corrupt("index and scan plans gave different answers"));
+    }
+    // More samples for the percentiles of the fast path; the answers were checked above.
+    pass("index", 300, m)?;
+    let checks = db.verify_indexes()?;
+    if !checks.iter().all(|c| c.is_consistent() && c.entries == n) {
+        return Err(driply_core::Error::corrupt(format!("index does not match its records: {checks:?}")));
+    }
+    Ok(())
 }

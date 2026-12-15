@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 driply-types.workspace = true
 driply-core = { workspace = true, features = ["sqlite", "lmdb"] }
+driply-ql.workspace = true
 serde_json.workspace = true
 
 [target."cfg(windows)".dependencies]

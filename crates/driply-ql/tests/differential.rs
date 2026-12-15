@@ -349,7 +349,7 @@ fn scenario(seed: u64, queries: usize) {
                 }
             }
         }
-        if indexed && seed % 2 == 0 {
+        if indexed && seed.is_multiple_of(2) {
             declare(&db);
         }
         if indexed {

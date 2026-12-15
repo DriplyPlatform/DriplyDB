@@ -47,6 +47,10 @@ the command line.
 What you must know (full list in [ADR 0003](docs/adr/0003-encryption-at-rest.md)):
 - **Record IDs, collection and stream names, value sizes and counts are not
   encrypted.** Do not put sensitive data in IDs or names.
+- **An index makes the indexed field readable.** In an encrypted database an index
+  stores that field's values unencrypted, so creating one is refused unless you pass
+  `--reveal-values` (`IndexOptions::reveal_values_in_encrypted_file`). See
+  [Secondary indexes](#secondary-indexes).
 - **A lost key means lost data.** There is no recovery.
 - `rekey` changes who can open the file; it is not revocation. To retire a leaked
   key, copy with `backup_with` (new data key) and destroy the old file.
@@ -114,6 +118,10 @@ driply demo.drip put people p1 '{"name":"ann","age":30}'
 driply demo.drip put people p2 '{"name":"bob","age":25}'
 driply demo.drip query 'from people | filter age > $min | sort age desc | select name' min=20
 driply demo.drip explain 'from people | filter id == "p1"'
+driply demo.drip index create people by_age age       # filters and sorts on age stop scanning
+driply demo.drip explain 'from people | filter age > 20'
+driply demo.drip index list
+driply demo.drip index verify
 
 driply demo.drip append orders e1 '{"sku":"A1"}'      # idempotent on the event id
 driply demo.drip pending orders billing
@@ -161,9 +169,9 @@ let out = driply_ql::run(&r, "from people | filter age > $min | count",
 |---|---|
 | `driply-types` | Error categories, document `Value` and its binary codec, key encoding, versioned value envelope. No dependencies. |
 | `driply-storage` | Transactional ordered-KV contract (snapshot readers, one writer, bounded admission), the redb adapter, and optional SQLite and LMDB adapters. File-header detection of which engine wrote a file. |
-| `driply-core` | Catalog and format checks, records with compare-and-set, event streams, checkpoints, leased tasks with fencing tokens, logical quota, snapshot backup. |
+| `driply-core` | Catalog and format checks, records with compare-and-set, secondary indexes, event streams, checkpoints, leased tasks with fencing tokens, logical quota, snapshot backup. |
 | `driply-memory` | Memory records, scoped BM25 recall, token-budgeted context with provenance. |
-| `driply-ql` | DriplyQL parser, planner, bounded executor, `explain`. |
+| `driply-ql` | DriplyQL parser, planner with index selection, bounded executor, `explain`, parsed-query cache. |
 | `driply-cli` | The `driply` binary. |
 | `driply-bench` | DriplyBench workloads. Not linked into the runtime. |
 
@@ -213,6 +221,50 @@ from <collection> | filter <field> <op> <value|$param> | select a, b
   stops the scan early.
 - `$params` are bound as values, never spliced into the query text.
 - `search` and `as_of` parse but are refused: they are gated extensions.
+- A filter or `sort ... | limit` on an indexed field reads through the index. The
+  answer is the same as without the index, only faster; `explain` shows which is used.
+
+### Secondary indexes
+
+An index on one field lets queries that filter or sort on that field read only the
+records they need. Details and limits are in
+[ADR 0006](docs/adr/0006-secondary-indexes.md).
+
+```
+driply app.drip index create people by_age age
+driply app.drip index list
+driply app.drip index verify          # compares every index with its records
+driply app.drip index drop people by_age
+```
+
+In Rust: `db.create_index("people", "by_age", "age", &IndexOptions::default())?`,
+`db.drop_index(..)`, `db.indexes(..)`, `db.verify_indexes()`.
+
+- **Kept up to date automatically.** The index entry is written in the same
+  transaction as the record, on every backend.
+- **Building over existing data** runs in batches and can be interrupted. An
+  unfinished index is listed as `building` and is not used by queries;
+  `index build` (`Db::build_index`) finishes it from where it stopped.
+- **What uses it:** leading filters with `== > >= < <=` (and `== null`, `!= null`),
+  several filters on the same field combined into one range, `count` after such
+  filters (answered from the index alone), and `sort f | limit n` directly after
+  the filters. Not used for `!=` a value, for a `sort` without `limit`, or behind
+  a stage that is not a filter.
+- **Same answers.** The index is used only when the result is certain to equal the
+  scan's, including errors. If some record holds a value of another type in that
+  field (which makes the scan fail the query), the scan is used and `explain` says so.
+- **Limits:** one field per index, top-level fields only, at most 16 per collection.
+  Strings are indexed by their first 64 bytes (longer values still give exact
+  answers). No statistics: with two usable indexes the planner prefers an equality
+  filter, then a range, without knowing which matches fewer records.
+- **Format:** the file stays format version 1. A file that has an index sets a
+  feature flag, and builds without index support refuse to open it until the
+  indexes are dropped.
+- **Encryption:** see above. Index entries hold the field's values unencrypted.
+- Index entries count toward the logical size and the quota.
+
+`driply_ql::PlanCache` keeps parsed queries by their text so a repeated query is
+parsed once. It does not cache which index is used; that is decided on every run.
 
 ### Memory
 
@@ -261,9 +313,12 @@ been done.
   names are not hidden, there is no key recovery, and the design has had no
   independent review.
 - Compression, adaptive tuning, Studio, import/export (DRIP-014, 015, 017, 018).
-- Secondary indexes: every non-ID filter is a bounded scan.
+- Indexes over several fields, nested fields or list elements; unique indexes; index
+  statistics (the planner picks by rule, not by cost). A filter on a field without an
+  index is still a bounded scan.
 - Dead-letter and retry policy for consumers; subscriptions.
-- Format migration (there is only one format version).
+- A real format migration (there is only one format version; the framework of ADR 0004
+  exists but has no step yet).
 - Power-loss testing and coverage-guided fuzzing. The CI workflow (`.github/workflows/ci.yml`) is written but has never run. No migration framework yet.
 
 The license is still a proposal in the spec (Apache-2.0), so no license file is
