@@ -316,8 +316,7 @@ fn scenario(seed: u64, queries: usize) {
             kind,
         );
         let _ = std::fs::remove_file(&temp.0);
-        let db =
-            Db::open(&temp.0, Options { backend: kind, durability: Durability::NoSync, ..Options::default() }).unwrap();
+        let db = Db::open(&temp.0, Options { backend: kind, durability: fast(kind), ..Options::default() }).unwrap();
         for (id, rec) in &writes {
             match rec {
                 None => {
@@ -367,5 +366,14 @@ fn scenario(seed: u64, queries: usize) {
 fn driplyql_agrees_with_sqlite_on_random_pipelines() {
     for seed in [1, 2, 3, 4, 5, 6, 0xFACE, 20_261_213] {
         scenario(seed, 250);
+    }
+}
+
+/// Fast commits for tests. LMDB refuses `NoSync` (threat model T32), so it runs durable.
+fn fast(kind: BackendKind) -> Durability {
+    if kind.as_str() == "lmdb" {
+        Durability::Durable
+    } else {
+        Durability::NoSync
     }
 }

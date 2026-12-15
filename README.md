@@ -73,7 +73,7 @@ tested. The Unix code has not been run yet. See T31 in `docs/threat-model.md`.
 
 ### What the tests cover
 
-295 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption; 11 are the S0 server spike in `driply-server`). The same storage and core tests run once per backend.
+296 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption; 11 are the S0 server spike in `driply-server`). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.

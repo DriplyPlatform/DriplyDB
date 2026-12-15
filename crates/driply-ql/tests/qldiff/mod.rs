@@ -535,7 +535,7 @@ fn database(kind: BackendKind) -> Rc<Open> {
         );
         // A file left by an earlier crashed run with the same name would be reopened.
         drop(Temp(temp.0.clone(), kind));
-        let db = Db::open(&temp.0, Options { backend: kind, durability: Durability::NoSync, ..Options::default() })
+        let db = Db::open(&temp.0, Options { backend: kind, durability: fast(kind), ..Options::default() })
             .unwrap_or_else(|e| panic!("open {}: {e}", kind.as_str()));
         let o = Rc::new(Open { db, _temp: temp });
         open.borrow_mut().push((kind, o.clone()));
@@ -658,4 +658,13 @@ pub fn check(data: &[u8], kinds: &[BackendKind], allow_bulk: bool) -> Stats {
         }
     }
     stats
+}
+
+/// Fast commits for tests. LMDB refuses `NoSync` (threat model T32), so it runs durable.
+fn fast(kind: BackendKind) -> Durability {
+    if kind.as_str() == "lmdb" {
+        Durability::Durable
+    } else {
+        Durability::NoSync
+    }
 }
