@@ -1,0 +1,287 @@
+//! Vault tests: the OS keystore round trip (Windows here; macOS and Linux in CI when a keystore
+//! is available, skipped with a message when it is not), key files and passphrases, opening a
+//! real encrypted database through the public API, and the `driply-vault` command.
+//!
+//! Every keystore entry these tests create is named `driply-vault-test-<pid>-<n>` and removed
+//! by a guard, also when an assertion fails. The keys are random and thrown away.
+
+use driply_core::{Db, Encryption, Error, KdfParams, Options, Value};
+use driply_vault::{DbKey, KeyFile, KeyName, KeyProvider, KeystoreKey, OsKeystore, Passphrase, VaultError};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const BIN: &str = env!("CARGO_BIN_EXE_driply-vault");
+const TEST_PREFIX: &str = "driply-vault-test";
+
+fn unique(tag: &str) -> String {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    format!("{TEST_PREFIX}-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst))
+}
+
+/// Temporary files, deleted on drop.
+#[derive(Default)]
+struct Files(Vec<PathBuf>);
+impl Files {
+    fn path(&mut self, name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("{}-{name}", unique("file")));
+        self.0.push(p.clone());
+        p
+    }
+}
+impl Drop for Files {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// A keystore entry name that is removed when the test ends, whatever happens.
+struct Entry {
+    keystore: OsKeystore,
+    name: KeyName,
+}
+impl Drop for Entry {
+    fn drop(&mut self) {
+        let _ = self.keystore.remove(&self.name);
+    }
+}
+
+/// The keystore, or `None` (with a message) when this machine has none that works, such as a
+/// Linux CI runner without a Secret Service. On Windows a missing keystore is a failure;
+/// on macOS and Linux the test is skipped (a CI runner may have a locked or no keychain).
+fn keystore_or_skip(test: &str) -> Option<OsKeystore> {
+    let unavailable = |e: VaultError| {
+        if cfg!(windows) {
+            panic!("Windows Credential Manager must be available: {e}");
+        }
+        assert_eq!(e.code(), "keystore_unavailable", "{e}");
+        eprintln!("SKIPPED {test}: no usable OS keystore here: {e}");
+        None
+    };
+    let ks = match OsKeystore::open() {
+        Ok(ks) => ks,
+        Err(e) => return unavailable(e),
+    };
+    // Opening can succeed and the first real call still fail (no D-Bus session, locked keyring).
+    match ks.contains(&KeyName::new(&unique("probe")).unwrap()) {
+        Ok(_) => Some(ks),
+        Err(e @ VaultError::KeystoreUnavailable(_)) => unavailable(e),
+        Err(e) => panic!("keystore probe failed: {e}"),
+    }
+}
+
+fn entry(ks: &OsKeystore, tag: &str) -> Entry {
+    Entry { keystore: ks.clone(), name: KeyName::new(&unique(tag)).unwrap() }
+}
+
+fn encrypted_options(enc: Encryption, create: bool) -> Options {
+    Options { create, encryption: Some(enc), ..Options::default() }
+}
+
+const SECRET_VALUE: &str = "vault-test-confidential-value";
+
+/// Create a database with `enc`, write one record, close it.
+fn create_db(path: &PathBuf, enc: Encryption) {
+    let db = Db::open(path, encrypted_options(enc, true)).unwrap();
+    db.put("notes", "n1", &Value::from(SECRET_VALUE)).unwrap();
+}
+
+fn read_db(path: &PathBuf, enc: Option<Encryption>) -> driply_core::Result<Value> {
+    let db = Db::open(path, Options { create: false, encryption: enc, ..Options::default() })?;
+    Ok(db.get("notes", "n1")?.expect("record exists").value)
+}
+
+#[test]
+fn keystore_round_trip_opens_an_encrypted_database() {
+    let Some(ks) = keystore_or_skip("keystore_round_trip_opens_an_encrypted_database") else { return };
+    let mut files = Files::default();
+    let e = entry(&ks, "roundtrip");
+
+    // Create.
+    assert!(!ks.contains(&e.name).unwrap());
+    let key = DbKey::generate().unwrap();
+    ks.store(&e.name, &key, false).unwrap();
+    assert!(ks.contains(&e.name).unwrap());
+    if cfg!(windows) {
+        // Local persistence: the key must not roam to other machines with a domain profile.
+        let attrs = ks.attributes(&e.name).unwrap();
+        assert_eq!(attrs.get("persistence").map(|s| s.to_ascii_lowercase()), Some("local".into()), "{attrs:?}");
+        assert!(!attrs.values().any(|v| v.contains("DRIPKEY")), "attributes must not hold the secret");
+    }
+
+    // A second store under the same name is refused unless replacing is asked for.
+    let other = DbKey::generate().unwrap();
+    assert_eq!(ks.store(&e.name, &other, false).unwrap_err().code(), "already_exists");
+    assert!(ks.load(&e.name).unwrap().same_as(&key), "a refused store must not change the entry");
+
+    // Read it back and use it, through the provider, to create and reopen a real database.
+    let provider = KeystoreKey::in_keystore(ks.clone(), e.name.clone());
+    assert!(provider.describe().ends_with(e.name.as_str()));
+    let db_path = files.path("roundtrip.drip");
+    create_db(&db_path, provider.encryption().unwrap());
+    assert_eq!(read_db(&db_path, Some(provider.encryption().unwrap())).unwrap(), Value::from(SECRET_VALUE));
+
+    // The database really is encrypted with that key: no key, or another key, is refused.
+    assert!(matches!(read_db(&db_path, None), Err(Error::Unauthorized(_))), "no key must be refused");
+    assert!(matches!(read_db(&db_path, Some(other.encryption())), Err(Error::Unauthorized(_))));
+    let raw = std::fs::read(&db_path).unwrap();
+    assert!(!raw.windows(SECRET_VALUE.len()).any(|w| w == SECRET_VALUE.as_bytes()), "value stored in clear");
+
+    // Replace, then remove.
+    ks.store(&e.name, &other, true).unwrap();
+    assert!(ks.load(&e.name).unwrap().same_as(&other));
+    assert!(matches!(read_db(&db_path, Some(provider.encryption().unwrap())), Err(Error::Unauthorized(_))));
+    ks.remove(&e.name).unwrap();
+    assert_eq!(ks.load(&e.name).unwrap_err().code(), "not_found");
+    assert_eq!(ks.remove(&e.name).unwrap_err().code(), "not_found");
+    // A missing key surfaces as `unauthorized` to code that uses `driply_core::Result`.
+    let as_core: Error = provider.encryption().unwrap_err().into();
+    assert_eq!(as_core.code(), "unauthorized");
+}
+
+#[test]
+fn key_file_and_passphrase_providers_open_databases() {
+    let mut files = Files::default();
+    let key = DbKey::generate().unwrap();
+
+    // Hex key file (the `driply keygen` format) and the same key as 32 raw bytes.
+    let hex_file = files.path("key.hex");
+    let raw_file = files.path("key.raw");
+    let probe = files.path("probe.drip");
+    create_db(&probe, key.encryption());
+    // Fixed, throwaway key bytes, so the files can be written in both formats.
+    let bytes: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
+    let known = DbKey::from_bytes(&bytes).unwrap();
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(&hex_file, format!("{hex}\n")).unwrap();
+    std::fs::write(&raw_file, bytes).unwrap();
+    let db_path = files.path("keyfile.drip");
+    create_db(&db_path, KeyFile::new(&hex_file).encryption().unwrap());
+    assert_eq!(
+        read_db(&db_path, Some(KeyFile::new(&raw_file).encryption().unwrap())).unwrap(),
+        Value::from(SECRET_VALUE)
+    );
+    assert_eq!(read_db(&db_path, Some(known.encryption())).unwrap(), Value::from(SECRET_VALUE));
+    assert!(matches!(read_db(&probe, Some(known.encryption())), Err(Error::Unauthorized(_))));
+
+    let bad_file = files.path("key.bad");
+    std::fs::write(&bad_file, "not a key").unwrap();
+    assert_eq!(KeyFile::new(&bad_file).encryption().unwrap_err().code(), "invalid_input");
+    assert_eq!(KeyFile::new(files.path("missing")).encryption().unwrap_err().code(), "io");
+
+    // Passphrase, with cheap key-derivation settings so the test is fast.
+    let pass =
+        Passphrase::new("correct horse battery staple".into()).unwrap().with_kdf(KdfParams::insecure_for_tests());
+    assert_eq!(format!("{pass:?}").matches("correct horse").count(), 0, "passphrase must not be printed");
+    let pdb = files.path("pass.drip");
+    create_db(&pdb, pass.encryption().unwrap());
+    assert_eq!(read_db(&pdb, Some(pass.encryption().unwrap())).unwrap(), Value::from(SECRET_VALUE));
+    let wrong = Passphrase::new("wrong".into()).unwrap();
+    assert!(matches!(read_db(&pdb, Some(wrong.encryption().unwrap())), Err(Error::Unauthorized(_))));
+    assert!(Passphrase::new(String::new()).is_err());
+    assert_eq!(Passphrase::from_env("DRIPLY_VAULT_TEST_UNSET_VARIABLE").unwrap_err().code(), "not_found");
+
+    // All three sources are usable as one trait object.
+    let providers: Vec<Box<dyn KeyProvider>> =
+        vec![Box::new(KeyFile::new(&hex_file)), Box::new(pass), Box::new(KeyFile::new(&raw_file))];
+    for p in &providers {
+        assert!(p.encryption().is_ok(), "{}", p.describe());
+    }
+}
+
+#[test]
+fn missing_keystore_error_says_what_to_do_instead() {
+    // On a machine without a keystore the error must name the alternatives; where there is one,
+    // the same text is in the NotFound/unavailable mapping, checked here through the CLI help.
+    match OsKeystore::open() {
+        Ok(_) => {}
+        Err(e) => {
+            assert_eq!(e.code(), "keystore_unavailable");
+            assert!(e.to_string().contains("key file"), "{e}");
+        }
+    }
+    let out = Command::new(BIN).arg("help").output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("driply keygen"));
+}
+
+/// Run the command with `stdin` piped in; returns (status, stdout, stderr).
+fn vault(args: &[&str], stdin: &str) -> (i32, String, String) {
+    let mut child = Command::new(BIN)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn command_never_takes_or_prints_keys() {
+    // Usage errors need no keystore.
+    let hex = "ab".repeat(32);
+    let (code, _, err) = vault(&["store", "x", &hex], "");
+    assert_eq!(code, 2, "a key on the command line must be refused: {err}");
+    assert!(!err.contains(&hex), "the refused key must not be echoed");
+    let (code, _, _) = vault(&["remove", "x"], "");
+    assert_eq!(code, 2, "remove without --yes must be refused");
+    let (code, _, _) = vault(&["store", "bad.name", "--generate"], "");
+    assert_eq!(code, 1);
+    let (code, _, _) = vault(&["frobnicate"], "");
+    assert_eq!(code, 2);
+
+    let Some(ks) = keystore_or_skip("command_never_takes_or_prints_keys") else { return };
+    let mut files = Files::default();
+    let e = entry(&ks, "cli");
+    let name = e.name.as_str().to_string();
+
+    // store --stdin, then check, then use it on a real database.
+    let (code, out, err) = vault(&["store", &name, "--stdin"], &format!("{hex}\n"));
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("\"stored\"") && !out.contains(&hex) && !err.contains(&hex));
+    let (code, _, err) = vault(&["store", &name, "--stdin"], &format!("{hex}\n"));
+    assert_eq!(code, 1);
+    assert!(err.contains("already_exists"), "{err}");
+    // A non-terminal stdin without --stdin is refused instead of hanging on a prompt.
+    let (code, _, err) = vault(&["store", &name, "--replace"], &format!("{hex}\n"));
+    assert_eq!(code, 1, "{err}");
+
+    let db_path = files.path("cli.drip");
+    create_db(&db_path, DbKey::from_hex(&hex).unwrap().encryption());
+    let db = db_path.to_str().unwrap();
+    let (code, out, err) = vault(&["check", &name, "--db", db], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("\"opens\":true") && !out.contains(&hex), "{out}");
+
+    // A different key does not open it, and check says so.
+    let (code, _, _) = vault(&["store", &name, "--generate", "--replace"], "");
+    assert_eq!(code, 0);
+    let (code, out, err) = vault(&["check", &name, "--db", db], "");
+    assert_eq!(code, 1, "{out}");
+    assert!(err.contains("does not open"), "{err}");
+
+    // --from-key-file.
+    let key_file = files.path("cli.key");
+    std::fs::write(&key_file, &hex).unwrap();
+    let (code, _, err) = vault(&["store", &name, "--from-key-file", key_file.to_str().unwrap(), "--replace"], "");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(vault(&["check", &name, "--db", db], "").0, 0);
+
+    // remove, then everything reports not_found.
+    let (code, out, _) = vault(&["remove", &name, "--yes"], "");
+    assert_eq!(code, 0);
+    assert!(out.contains("\"removed\""));
+    let (code, _, err) = vault(&["check", &name], "");
+    assert_eq!(code, 1);
+    assert!(err.contains("not_found"), "{err}");
+    assert_eq!(vault(&["remove", &name, "--yes"], "").0, 1);
+}

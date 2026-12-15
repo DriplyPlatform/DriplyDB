@@ -19,6 +19,7 @@
 | [0003](adr/0003-encryption-at-rest.md) | Values are encrypted at rest in v1, as a layer over every backend (XChaCha20-Poly1305, wrapped data key) | Requirement accepted 12 Dec 2026; design awaiting review |
 | [0004](adr/0004-format-migrations.md) | Format changes ship as ordered one-transaction steps; newer files refused, older ones migrate only on opt-in (experimental API) | Proposed 13 Dec 2026 |
 | [0005](adr/0005-server-architecture.md) | Server: replicated from the first release on OpenRaft, several workspaces per group, interactive optimistic transactions, gRPC, tokens and TLS 1.3, internet-facing, Linux and Windows | Accepted 13 Dec 2026 |
+| [0009](adr/0009-vault-keys-rotation-identities.md) | Vault: database keys from the OS keystore, key files or passphrases behind one trait (built); data-key rotation with a key ID per value, agent identities, audited key access (designed) | Part 1 built 15 Dec 2026; rest proposed, awaiting review |
 
 ## Reproducing the benchmark files
 

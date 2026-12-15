@@ -42,6 +42,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build the CLI with only the default backend
         run: cargo build --release -p driply-cli --no-default-features
+      # The Secret Service client (zbus, crypto-rust) must stay pure Rust: no OpenSSL, no libdbus.
+      - name: Build driply-vault with only the default backend
+        run: cargo build --release -p driply-vault --no-default-features
 
   lint:
     runs-on: ubuntu-latest
