@@ -79,6 +79,7 @@ tested. The Unix code has not been run yet. See T31 in `docs/threat-model.md`.
 
 296 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption; 11 are the S0 server spike in `driply-server`). The same storage and core tests run once per backend.
 305 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
+324 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.
@@ -91,6 +92,13 @@ tested. The Unix code has not been run yet. See T31 in `docs/threat-model.md`.
   **Never edit or regenerate an existing fixture.** If one fails, the on-disk format
   changed: write a migration and add a new fixture generation (the instructions are
   at the top of `tests/golden.rs`).
+- **Import** (`driply-import`, `driply-cli/tests/import.rs`): round trips for every
+  source; the CLI killed in the middle of an import on every backend, and storage
+  that dies at every commit and at sampled writes, each time resumed to exactly the
+  uninterrupted result; conflicts, quota, rejected rows, dry run, verification that
+  notices a changed source or target; 12,000 mutated JSON and CSV inputs and 300
+  damaged SQLite files (60,000 and 1,500 in a release build) that must give rows or
+  errors, never a panic, with memory checked.
 - **Hostile input:** 200,000 mutated values and 100,000 mutated queries must be
   rejected as errors, never panic. This is not coverage-guided fuzzing.
 
@@ -143,6 +151,85 @@ driply demo.drip backup copy.drip
 Run `driply --help` for every command. In PowerShell, quote JSON with single
 quotes and escape inner double quotes as `\"`.
 
+
+### Importing data
+
+`driply import` brings a file into a collection (DRIP-018). Sources: JSON Lines,
+one JSON array, CSV, and one table of a SQLite database file.
+
+```
+driply demo.drip import people.csv people --dry-run        # read and check, write nothing
+driply demo.drip import people.csv people                  # IDs from the `id` column
+driply demo.drip import events.jsonl events --id field:event_id --max-errors 100 --rejects bad.jsonl
+driply demo.drip import old.sqlite customers --table customers --conflict skip
+driply demo.drip import --help                             # every option
+```
+
+What it does, and what it does not:
+
+- **Restartable.** Rows are committed in batches (10,000 by default). Each batch
+  and a checkpoint are one transaction, so after a crash, a kill or an error the
+  database holds a whole number of batches and knows which. Run the same command
+  again and it continues after them: no duplicates, no gaps. The checkpoint is a
+  record in the `_import` collection.
+- **Verified.** After the last batch the source is read again and the collection
+  is scanned; record counts and a content checksum must match what was recorded
+  while importing, or the import fails. The checksum catches accidents (a lost,
+  duplicated or changed record); it is not protection against tampering.
+  `--no-verify` skips it.
+- **Rejected rows** (bad JSON, wrong number of CSV fields, a value that does not
+  fit its column type, invalid UTF-8, a missing or unusable ID, a record over the
+  size limit) are reported with row number, byte offset and reason, and written to
+  the `--rejects` file if one is given. The import stops when there are more than
+  `--max-errors` (default 0).
+- **Existing IDs:** `--conflict fail` (default: stop), `skip` (keep the existing
+  record) or `overwrite`. A duplicate ID inside the source is treated the same way.
+- **IDs:** the field `id` by default for JSON and CSV (`--id field:NAME` for
+  another, `--id row` to number the rows); the primary key for SQLite, or the
+  rowid when the table has none (`--id pk`, `--id rowid`). Several key columns are
+  joined with `/`.
+- **Types.** JSON keeps its own types (whole numbers outside the 64-bit range become
+  floats). CSV column types are guessed from the first 1,000 rows (`--infer-rows`):
+  int, float, `true`/`false`, otherwise string; a number written with leading zeros
+  stays a string. `--types zip=string,age=int` sets them explicitly, `--no-infer`
+  makes everything a string. An empty cell is null in a typed column and an empty
+  string in a string column. SQLite values keep the type they were stored with
+  (INTEGER, REAL, TEXT, BLOB, NULL); `--types flag=bool,doc=json` converts a column.
+  Dates and times are imported as the text or number they are: Driply has no
+  timestamp type yet.
+- **Memory.** The source is streamed. A 1.1 GB JSON Lines file (8 million rows)
+  imports with about 60 MiB of memory; a single record over `--max-record-mib`
+  (default 16) is rejected without being loaded.
+- **Not atomic as a whole.** A failed import leaves its committed batches in the
+  collection (and continues from them next time). Importing into a staging
+  collection and switching over in one step needs a collection rename, which the
+  engine does not have yet.
+- **One writer.** Nothing else should write to the target collection while an
+  import runs; if something does, verification fails.
+- Text must be UTF-8. Servers (PostgreSQL, Redis, MongoDB) and export are not built.
+- The SQLite source needs a build with the `sqlite` feature (the default). The
+  redb-only build imports JSON and CSV.
+
+Measured on a Windows laptop (12 logical CPUs), release build, redb with durable
+commits, default batch size, 1 million rows (the same data in each format, about
+100 bytes a row as CSV and 136 as JSON). The machine
+was running other builds at the time (near 100% CPU), so the figures are low and
+noisy; the first column is the quietest run, the second the range of three busy runs.
+
+| Source | Import, rows per second (quietest) | Busy runs | Parse and check only (`--dry-run`) |
+|---|---|---|---|
+| JSON Lines | 75,000 | 25,000 to 26,000 | 134,000 to 251,000 |
+| JSON array | 57,000 | 19,000 to 30,000 | 187,000 |
+| CSV | 49,000 | 22,000 to 25,000 | 189,000 |
+| SQLite table | 38,000 | 25,000 to 27,000 | 51,000 to 114,000 |
+
+The rates are for the import itself; verification then takes about another third to
+half of that time. Most of the time is the
+database write, not the parsing. Into the other engines, JSON Lines, busy machine:
+SQLite 25,000 rows per second, LMDB 9,000. The 1.1 GB file (8 million rows) took
+12 minutes on the busy machine including verification, peak memory 60 MiB (working
+set; 55 MiB private), and left a 2.8 GB redb file.
+
 ## Using it from Rust
 
 ```rust
@@ -173,6 +260,8 @@ let out = driply_ql::run(&r, "from people | filter age > $min | count",
 | `driply-core` | Catalog and format checks, records with compare-and-set, secondary indexes, event streams, checkpoints, leased tasks with fencing tokens, logical quota, snapshot backup. |
 | `driply-memory` | Memory records, scoped BM25 recall, token-budgeted context with provenance. |
 | `driply-ql` | DriplyQL parser, planner with index selection, bounded executor, `explain`, parsed-query cache. |
+| `driply-ql` | DriplyQL parser, planner, bounded executor, `explain`. |
+| `driply-import` | Import from JSON Lines, JSON arrays, CSV and SQLite files: batches with a checkpoint, resume, verification, rejected-row reports. SQLite source behind the optional `sqlite` feature. |
 | `driply-cli` | The `driply` binary. |
 | `driply-bench` | DriplyBench workloads. Not linked into the runtime. |
 | `driply-server` | **S0 spike, not a server.** An OpenRaft 0.10.2 group of three in-process nodes whose state machine applies replicated commands to `driply-core` databases on redb. No network, TLS, tokens or roles. See `docs/server-design.md`. |
@@ -338,6 +427,9 @@ reserved the space. Same caveat as above: one uncontrolled Windows workstation.
 - FFI, Flutter/Kotlin/Swift SDKs, Android/iOS builds (DRIP-011). Python and
   TypeScript SDKs.
 - SQL, MCP, Redis and PostgreSQL adapters (DRIP-012).
+- Import from servers (PostgreSQL, Redis, MongoDB, Qdrant) and Parquet, export, and
+  an all-or-nothing import through a staging collection (DRIP-018). File import
+  (JSON, CSV, SQLite) is built, see "Importing data".
 - Authentication and an audit log (DRIP-008, DRIP-016). The host process is fully
   trusted. Encryption at rest exists with limits, see below and ADR 0003: IDs and
   names are not hidden, there is no key recovery, and the design has had no

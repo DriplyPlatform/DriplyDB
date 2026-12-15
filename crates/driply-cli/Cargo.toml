@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [features]
 default = ["sqlite", "lmdb"]
-sqlite = ["driply-core/sqlite"]
+sqlite = ["driply-core/sqlite", "driply-import/sqlite"]
 lmdb = ["driply-core/lmdb"]
 
 [dependencies]
@@ -18,8 +18,11 @@ driply-types.workspace = true
 driply-core.workspace = true
 driply-memory.workspace = true
 driply-ql.workspace = true
+driply-import = { path = "../driply-import" }
 serde_json.workspace = true
 getrandom = "0.4.4"
 
 [dev-dependencies]
 driply-core.workspace = true
+# The import tests build SQLite source files.
+rusqlite = { version = "0.44.0", features = ["bundled"] }

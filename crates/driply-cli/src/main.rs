@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+mod import;
+
 use driply_core::{
     now_ms, BackendKind, Db, Encryption, Error, IndexInfo, IndexOptions, Options, Read, Result, StateRead, StreamRead,
     Task, TaskStatus, Value,
@@ -94,6 +96,10 @@ admin
                                          change who can open the file; not revocation, see
                                          docs/adr/0003-encryption-at-rest.md
   keygen <key-file>                      write a new random key (this one needs no database)
+  import <source-file> <collection> [options]
+                                         bring in a JSON Lines, JSON array, CSV or SQLite
+                                         file: restartable, verified; `import --help` lists
+                                         the options
 
 <value> is parsed as JSON when it is valid JSON, otherwise taken as a plain string.";
 
@@ -503,6 +509,13 @@ fn main() {
     }
     options.verify_on_open = verify
         .unwrap_or_else(|| std::fs::metadata(args[0]).is_ok_and(|m| m.is_file() && m.len() < VERIFY_BY_DEFAULT_BELOW));
+    if args[1] == "import" {
+        if matches!(args.get(2), Some(&"--help" | &"-h")) {
+            println!("{}", import::USAGE);
+            return;
+        }
+        std::process::exit(import::run(args[0], options, &args[2..]));
+    }
     let result = Db::open(args[0], options).and_then(|mut db| match (args[1], &args[2..]) {
         ("rekey", rest) => match new_key(rest) {
             Some(Ok(key)) => db.rekey(key).map(|()| Outcome::Json(json!({ "rekeyed": true }))),

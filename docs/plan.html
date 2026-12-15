@@ -160,6 +160,7 @@ footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--li
   <div class="tiles">
     <div class="tile"><b>7</b><span>crates built, release build clean</span></div>
     <div class="tile"><b>305</b><span>automated tests, all passing (every backend)</span></div>
+    <div class="tile"><b>324</b><span>automated tests, all passing (every backend)</span></div>
     <div class="tile"><b>5 of 18</b><span>specs with working code (DRIP-001 to 005)</span></div>
     <div class="tile"><b>0 of 6</b><span>phases with every exit gate met</span></div>
   </div>
@@ -296,7 +297,7 @@ footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--li
         <tr><td class="id">DRIP-015<br>Adaptive optimization</td><td><span class="pill none">not started</span></td><td>Nothing.</td><td>Local statistics, index and cache recommendations with rollback.</td></tr>
         <tr><td class="id">DRIP-016<br>Vault</td><td><span class="pill none">not started</span></td><td>Nothing.</td><td>Scoped agent identities, key rotation, OS keystore, audited access.</td></tr>
         <tr><td class="id">DRIP-017<br>Studio</td><td><span class="pill none">not started</span></td><td>Nothing. The CLI covers inspection for now.</td><td>Collection browser, query editor, memory provenance and event viewers.</td></tr>
-        <tr><td class="id">DRIP-018<br>Migration</td><td><span class="pill none">not started</span></td><td>Nothing.</td><td>JSON, CSV and SQLite import first. Staged imports with checkpoints and verification.</td></tr>
+        <tr><td class="id">DRIP-018<br>Migration</td><td><span class="pill part">partly built</span></td><td>File import: <code>driply import</code> and the <code>driply-import</code> crate read JSON Lines, JSON arrays, CSV (quoting, delimiter, guessed or explicit column types) and SQLite tables. Batches commit together with a checkpoint, so a killed import resumes with no duplicates or gaps (killed-process tests on all three backends, and storage that dies at every commit). Dry run, final verification of counts and a content checksum, rejected-row report with an error limit, fail / skip / overwrite on existing IDs, quota respected, streaming (a 1.1 GB file in 60 MiB of memory). Hostile-input tests (T34 to T37).</td><td>An all-or-nothing import through a staging collection (needs a collection rename in core). PostgreSQL, Redis, MongoDB, Qdrant and Parquet sources. Export. A timestamp type. Text encodings other than UTF-8. Coverage-guided fuzzing of the readers.</td></tr>
       </tbody>
     </table>
   </div>

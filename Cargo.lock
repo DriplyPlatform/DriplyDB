@@ -319,10 +319,12 @@ name = "driply-cli"
 version = "0.2.0-alpha"
 dependencies = [
  "driply-core",
+ "driply-import",
  "driply-memory",
  "driply-ql",
  "driply-types",
  "getrandom",
+ "rusqlite",
  "serde_json",
 ]
 
@@ -333,6 +335,17 @@ dependencies = [
  "driply-storage",
  "driply-types",
  "redb",
+]
+
+[[package]]
+name = "driply-import"
+version = "0.2.0-alpha"
+dependencies = [
+ "driply-core",
+ "driply-storage",
+ "driply-types",
+ "rusqlite",
+ "serde_json",
 ]
 
 [[package]]
