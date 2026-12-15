@@ -149,6 +149,6 @@ mitigated** are real gaps, not omissions.
    built yet). Still open: whether a DPAPI-protected key file is wanted (O3) and a Secret Service in Linux CI (O4).
 6. ~~Import defaults (T45 to T48)?~~ **Decided 15 December 2026:** stop at the first bad row (`--max-errors 0`),
    fail on existing records (`--conflict fail`), verification on by default.
-4. Search index of an encrypted database (T40, ADR 0008): are sealed snapshots with the key stored in the
+7. Search index of an encrypted database (T40, ADR 0008): are sealed snapshots with the key stored in the
    database acceptable for v1, and should the explicit "readable index next to an encrypted database" setting
    exist at all? **Open.**

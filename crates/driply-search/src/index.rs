@@ -25,10 +25,12 @@ pub enum KeywordEngine {
     Tantivy,
 }
 
-/// Which nearest-neighbour algorithm to use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which nearest-neighbour algorithm to use. The default is `Exact` (owner decision,
+/// 15 December 2026) until USearch's recall is measured with real embeddings (ADR 0008).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum VectorEngine {
     /// Compare with every vector. Exact, pure Rust.
+    #[default]
     Exact,
     /// USearch (approximate). Needs the `usearch` feature.
     Usearch,
@@ -909,5 +911,13 @@ impl SearchIndex {
             // Too many candidates were dropped: ask the indexes for more.
             fetch = fetch.saturating_mul(4).min(ceiling);
         }
+    }
+}
+
+#[cfg(test)]
+mod default_engine {
+    #[test]
+    fn exact_is_the_default_vector_engine() {
+        assert_eq!(super::VectorEngine::default(), super::VectorEngine::Exact);
     }
 }

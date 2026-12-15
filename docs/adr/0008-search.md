@@ -248,6 +248,8 @@ embeddings. 1,000,000 documents were not attempted.
 
 ## Decisions for the owner
 
+**Owner decision, 15 December 2026:** merged with the exact vector index as the default engine (`VectorEngine::default()`); USearch stays an opt-in feature until its recall is measured with real embeddings (point 5). Points 1 to 4 and 6 are still open.
+
 1. **Is the sealed-snapshot design acceptable for encrypted databases in v1**, with the index in memory and the key
    stored in the database? The alternative is memory-only (nothing on disk, refill at every start).
 2. **Should `Protection::PlaintextEvenIfEncrypted` exist at all?** It is the only way to get a memory-mapped Tantivy

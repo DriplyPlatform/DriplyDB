@@ -119,7 +119,7 @@ and T50 to T57 in `docs/threat-model.md`):
 
 ### What the tests cover
 
-435 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
+473 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.
@@ -657,7 +657,10 @@ reserved the space. Same caveat as above: one uncontrolled Windows workstation.
 
 - Follow-ups to the backend decision. All three engines work and pass the same tests;
   redb is the accepted default (ADR 0001); SQLite is untuned.
-- Vector and full-text search, embeddings, Grephi adapter (DRIP-006; in progress).
+- Search is a first version (`driply-search`, ADR 0008): keyword, exact vector and hybrid search
+  with an index worker; USearch is opt-in and its recall is unproven. Not built: the DriplyQL
+  `search` stage, vector candidates in memory recall, Thai word segmentation, the Grephi adapter,
+  and runs at 1 million documents (DRIP-005, DRIP-006).
 - A real server: `driply-server` is the S0 spike only. Replication beyond the spike,
   sync and the offline mesh (DRIP-007, DRIP-013).
 - Flutter, Kotlin, Swift and TypeScript SDKs; linked Android/iOS libraries and any
