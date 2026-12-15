@@ -3,17 +3,24 @@
 //! Durability: `append`, `save_vote`, `truncate_after` and `purge` each commit one redb
 //! transaction with redb's default durability (the file is synced before commit
 //! returns), and only then report completion. OpenRaft requires exactly that: a vote or
-//! an entry it has been told is stored must survive a crash.
+//! an entry it has been told is stored must survive a crash. `tests/crash.rs` cuts the
+//! power at every file operation of each of these and checks it.
 //!
 //! This file is opened with redb directly, not through `driply-storage`: the log is not
-//! a workspace database and needs none of its catalog. SPIKE NOTE: it is therefore not
-//! encrypted and not created owner-only; the server must do both (design doc, section 9).
+//! a workspace database and needs none of its catalog. It is created owner-only (through
+//! [`Vfs::open_log`]). NOT YET ENCRYPTED: the entries hold client values in plaintext.
+//! The server needs an encrypting layer under this file (docs/server-design.md, section
+//! 15, item C6).
+//!
+//! The store works with any async runtime: the same code runs on tokio in the server
+//! and on OpenRaft's simulated runtime in the deterministic simulation.
 
-use crate::{io_err, LogId, TypeConfig};
+use crate::vfs::{OsFs, Vfs};
+use crate::{io_err, LogId, Types};
 use openraft::alias::{EntryOf, VoteOf};
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
-use openraft::OptionalSend;
+use openraft::{AsyncRuntime, OptionalSend};
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use std::fmt::Debug;
 use std::io;
@@ -26,18 +33,34 @@ const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const VOTE: &str = "vote";
 const PURGED: &str = "last_purged";
 
+type Entry = EntryOf<crate::TypeConfig>;
+type Vote = VoteOf<crate::TypeConfig>;
+
 #[derive(Clone)]
 pub struct RedbLogStore {
     db: Arc<redb::Database>,
 }
 
 impl RedbLogStore {
+    /// Open (or create) the log on the real filesystem.
     pub fn open(path: impl AsRef<Path>) -> io::Result<RedbLogStore> {
-        let db = redb::Database::builder().create(path.as_ref()).map_err(io_err)?;
+        RedbLogStore::open_on(&OsFs, path.as_ref())
+    }
+
+    /// Open (or create) the log through `vfs`. A new file's directory entry is synced
+    /// before this returns, so a power cut cannot make an acknowledged log disappear.
+    pub fn open_on(vfs: &dyn Vfs, path: &Path) -> io::Result<RedbLogStore> {
+        let existed = vfs.exists(path);
+        let db = vfs.open_log(path)?;
         let txn = db.begin_write().map_err(io_err)?;
         txn.open_table(LOG).map_err(io_err)?;
         txn.open_table(META).map_err(io_err)?;
         txn.commit().map_err(io_err)?;
+        if !existed {
+            if let Some(dir) = path.parent() {
+                vfs.sync_dir(dir)?;
+            }
+        }
         Ok(RedbLogStore { db: Arc::new(db) })
     }
 
@@ -59,13 +82,19 @@ impl RedbLogStore {
     pub fn is_empty(&self) -> io::Result<bool> {
         Ok(self.len()? == 0)
     }
-}
 
-impl RaftLogReader<TypeConfig> for RedbLogStore {
-    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
-        &mut self,
-        range: RB,
-    ) -> Result<Vec<EntryOf<TypeConfig>>, io::Error> {
+    /// Every stored entry's index, in order. For tests that check the log has no holes.
+    pub fn indexes(&self) -> io::Result<Vec<u64>> {
+        let txn = self.db.begin_read().map_err(io_err)?;
+        let table = txn.open_table(LOG).map_err(io_err)?;
+        let mut out = Vec::new();
+        for row in table.iter().map_err(io_err)? {
+            out.push(row.map_err(io_err)?.0.value());
+        }
+        Ok(out)
+    }
+
+    fn entries(&self, range: impl RangeBounds<u64>) -> io::Result<Vec<Entry>> {
         let txn = self.db.begin_read().map_err(io_err)?;
         let table = txn.open_table(LOG).map_err(io_err)?;
         let mut out = Vec::new();
@@ -76,44 +105,36 @@ impl RaftLogReader<TypeConfig> for RedbLogStore {
         Ok(out)
     }
 
-    async fn read_vote(&mut self) -> Result<Option<VoteOf<TypeConfig>>, io::Error> {
+    /// The stored vote. Same as OpenRaft's `read_vote`, without a runtime.
+    pub fn vote(&self) -> io::Result<Option<Vote>> {
         self.read_meta(VOTE)
     }
-}
 
-impl RaftLogStorage<TypeConfig> for RedbLogStore {
-    type LogReader = RedbLogStore;
-
-    async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, io::Error> {
-        let last_purged_log_id: Option<LogId> = self.read_meta(PURGED)?;
+    /// Last purged and last stored log IDs. Same as OpenRaft's `get_log_state`.
+    pub fn state(&self) -> io::Result<(Option<LogId>, Option<LogId>)> {
+        let last_purged: Option<LogId> = self.read_meta(PURGED)?;
         let txn = self.db.begin_read().map_err(io_err)?;
         let table = txn.open_table(LOG).map_err(io_err)?;
-        let last_log_id = match table.last().map_err(io_err)? {
+        let last = match table.last().map_err(io_err)? {
             Some((_, bytes)) => {
-                let entry: EntryOf<TypeConfig> = serde_json::from_slice(bytes.value()).map_err(io_err)?;
+                let entry: Entry = serde_json::from_slice(bytes.value()).map_err(io_err)?;
                 Some(entry.log_id())
             }
-            None => last_purged_log_id,
+            None => last_purged,
         };
-        Ok(LogState { last_purged_log_id, last_log_id })
+        Ok((last_purged, last))
     }
 
-    async fn get_log_reader(&mut self) -> Self::LogReader {
-        self.clone()
-    }
-
-    async fn save_vote(&mut self, vote: &VoteOf<TypeConfig>) -> Result<(), io::Error> {
+    /// Store a vote durably.
+    pub fn store_vote(&self, vote: &Vote) -> io::Result<()> {
         let bytes = serde_json::to_vec(vote).map_err(io_err)?;
         let txn = self.db.begin_write().map_err(io_err)?;
         txn.open_table(META).map_err(io_err)?.insert(VOTE, bytes.as_slice()).map_err(io_err)?;
         txn.commit().map_err(io_err)
     }
 
-    async fn append<I>(&mut self, entries: I, callback: IOFlushed<TypeConfig>) -> Result<(), io::Error>
-    where
-        I: IntoIterator<Item = EntryOf<TypeConfig>> + OptionalSend,
-        I::IntoIter: OptionalSend,
-    {
+    /// Store entries durably, in one transaction.
+    pub fn store_entries(&self, entries: impl IntoIterator<Item = Entry>) -> io::Result<()> {
         let txn = self.db.begin_write().map_err(io_err)?;
         {
             let mut table = txn.open_table(LOG).map_err(io_err)?;
@@ -123,12 +144,11 @@ impl RaftLogStorage<TypeConfig> for RedbLogStore {
             }
         }
         // The commit syncs the file. Only after that is the batch reported as stored.
-        txn.commit().map_err(io_err)?;
-        callback.io_completed(Ok(()));
-        Ok(())
+        txn.commit().map_err(io_err)
     }
 
-    async fn truncate_after(&mut self, last_log_id: Option<LogId>) -> Result<(), io::Error> {
+    /// Remove every entry after `last_log_id` (all of them for `None`).
+    pub fn truncate(&self, last_log_id: Option<LogId>) -> io::Result<()> {
         let first_removed = last_log_id.map_or(0, |id| id.index() + 1);
         let txn = self.db.begin_write().map_err(io_err)?;
         {
@@ -138,7 +158,8 @@ impl RaftLogStorage<TypeConfig> for RedbLogStore {
         txn.commit().map_err(io_err)
     }
 
-    async fn purge(&mut self, log_id: LogId) -> Result<(), io::Error> {
+    /// Remove every entry up to and including `log_id`, and remember that it was removed.
+    pub fn purge_upto(&self, log_id: LogId) -> io::Result<()> {
         let marker = serde_json::to_vec(&log_id).map_err(io_err)?;
         let txn = self.db.begin_write().map_err(io_err)?;
         {
@@ -149,5 +170,53 @@ impl RaftLogStorage<TypeConfig> for RedbLogStore {
             table.retain_in(..=log_id.index(), |_, _| false).map_err(io_err)?;
         }
         txn.commit().map_err(io_err)
+    }
+}
+
+impl<RT: AsyncRuntime> RaftLogReader<Types<RT>> for RedbLogStore {
+    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
+        &mut self,
+        range: RB,
+    ) -> Result<Vec<EntryOf<Types<RT>>>, io::Error> {
+        self.entries(range)
+    }
+
+    async fn read_vote(&mut self) -> Result<Option<VoteOf<Types<RT>>>, io::Error> {
+        self.vote()
+    }
+}
+
+impl<RT: AsyncRuntime> RaftLogStorage<Types<RT>> for RedbLogStore {
+    type LogReader = RedbLogStore;
+
+    async fn get_log_state(&mut self) -> Result<LogState<Types<RT>>, io::Error> {
+        let (last_purged_log_id, last_log_id) = self.state()?;
+        Ok(LogState { last_purged_log_id, last_log_id })
+    }
+
+    async fn get_log_reader(&mut self) -> Self::LogReader {
+        self.clone()
+    }
+
+    async fn save_vote(&mut self, vote: &VoteOf<Types<RT>>) -> Result<(), io::Error> {
+        self.store_vote(vote)
+    }
+
+    async fn append<I>(&mut self, entries: I, callback: IOFlushed<Types<RT>>) -> Result<(), io::Error>
+    where
+        I: IntoIterator<Item = EntryOf<Types<RT>>> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        self.store_entries(entries)?;
+        callback.io_completed(Ok(()));
+        Ok(())
+    }
+
+    async fn truncate_after(&mut self, last_log_id: Option<LogId>) -> Result<(), io::Error> {
+        self.truncate(last_log_id)
+    }
+
+    async fn purge(&mut self, log_id: LogId) -> Result<(), io::Error> {
+        self.purge_upto(log_id)
     }
 }
