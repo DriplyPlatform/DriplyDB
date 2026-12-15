@@ -119,7 +119,7 @@ and T50 to T57 in `docs/threat-model.md`):
 
 ### What the tests cover
 
-473 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
+488 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption; 10 more check the change feed and snapshots on every backend, with and without encryption). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.
@@ -454,7 +454,7 @@ The settings can also live in a JSON file passed as `--config mcp.json`:
 |---|---|
 | `driply-types` | Error categories, document `Value` and its binary codec, key encoding, versioned value envelope. No dependencies. |
 | `driply-storage` | Transactional ordered-KV contract (snapshot readers, one writer, bounded admission), the redb adapter, and optional SQLite and LMDB adapters. File-header detection of which engine wrote a file. |
-| `driply-core` | Catalog and format checks, records with compare-and-set, secondary indexes, event streams, checkpoints, leased tasks with fencing tokens, logical quota, snapshot backup. |
+| `driply-core` | Catalog and format checks, records with compare-and-set, secondary indexes, event streams, checkpoints, leased tasks with fencing tokens, logical quota, snapshot backup, change feed, long-lived read snapshots. |
 | `driply-memory` | Memory records, scoped BM25 recall, token-budgeted context with provenance. |
 | `driply-ql` | DriplyQL parser, planner with index selection, bounded executor, `explain`, parsed-query cache. |
 | `driply-import` | Import from JSON Lines, JSON arrays, CSV and SQLite files: batches with a checkpoint, resume, verification, rejected-row reports. SQLite source behind the optional `sqlite` feature. |
@@ -495,6 +495,9 @@ Dependencies point toward core; core imports nothing from memory, query, CLI or 
   produce an error, not a panic (tested).
 - **Format.** The catalog records format version, backend, feature flags and
   migration state; files with unknown versions or flags are refused.
+- **Change feed** (when enabled). Commit sequence numbers follow commit order with no
+  gaps; the log is written in the data's own transaction (tested with a random model
+  and by killing the process, on every backend, with and without encryption).
 
 ### Search (optional crate)
 
@@ -591,6 +594,21 @@ In Rust: `db.create_index("people", "by_age", "age", &IndexOptions::default())?`
 
 `driply_ql::PlanCache` keeps parsed queries by their text so a repeated query is
 parsed once. It does not cache which index is used; that is decided on every run.
+
+### Change feed and long-lived snapshots
+
+Off by default; `db.enable_change_feed(FeedRetention::default())` turns it on for one database. From then on every
+write transaction that changes something gets the next commit sequence number, and a log entry per change (record,
+event, consumer offset, checkpoint, task) is written in the same transaction, so the log can never disagree with the
+data. Entries name what changed; values are read from the database. Consumers keep a `FeedPosition` and call
+`feed_read(&position, max_changes)`; they are told when they fell behind the retained log or when the database is no
+longer the history they followed (restored from an older copy, commits lost, another database), and then rebuild.
+Registered consumers hold trimming back up to a maximum. Enabling it sets a feature flag, so older builds refuse the
+file until `disable_change_feed`.
+
+`db.snapshot(label, ttl)` returns a read view that can be kept across calls and threads until its deadline (at most
+10 minutes by default); `db.readers()` lists every open reader with its age. A held snapshot makes the engine keep old
+data (redb file, SQLite write-ahead log, LMDB map). Details, costs and limits: [ADR 0011](docs/adr/0011-change-feed-and-snapshots.md).
 
 ### Memory
 

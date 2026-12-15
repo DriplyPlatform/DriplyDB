@@ -480,57 +480,55 @@ pub(crate) fn backup_from(
     dest: &Path,
     encryption: Option<Encryption>,
 ) -> Result<u64> {
-    {
-        if dest.exists() {
-            return Err(Error::invalid(format!("backup target already exists: {}", dest.display())));
-        }
-        // An index stores the indexed field's values inside storage keys, which encryption
-        // does not cover (ADR 0006, threat model T34). Indexes made in a plaintext file were
-        // never approved for that, so they are not carried into an encrypted copy.
-        if encryption.is_some() && !source_encrypted && index::any_index(snapshot, ws)? {
-            return Err(Error::invalid(
-                "this plaintext database has secondary indexes, and an index keeps the indexed values readable \
+    if dest.exists() {
+        return Err(Error::invalid(format!("backup target already exists: {}", dest.display())));
+    }
+    // An index stores the indexed field's values inside storage keys, which encryption
+    // does not cover (ADR 0006, threat model T34). Indexes made in a plaintext file were
+    // never approved for that, so they are not carried into an encrypted copy.
+    if encryption.is_some() && !source_encrypted && index::any_index(snapshot, ws)? {
+        return Err(Error::invalid(
+            "this plaintext database has secondary indexes, and an index keeps the indexed values readable \
                  in an encrypted file. Drop the indexes, make the encrypted copy, then create them again in the \
                  copy with the option that accepts this",
-            ));
+        ));
+    }
+    // Build the copy under a temporary name and move it into place only once it is
+    // complete and closed. Writing straight to `dest` would leave a database that
+    // opens fine but holds only part of the data after an error or a crash.
+    let tmp = snapshot::partial_name(dest);
+    let discard = |p: &Path| {
+        let _ = std::fs::remove_file(p);
+        for side in kind.sidecar_files(p) {
+            let _ = std::fs::remove_file(side);
         }
-        // Build the copy under a temporary name and move it into place only once it is
-        // complete and closed. Writing straight to `dest` would leave a database that
-        // opens fine but holds only part of the data after an error or a crash.
-        let tmp = snapshot::partial_name(dest);
-        let discard = |p: &Path| {
-            let _ = std::fs::remove_file(p);
-            for side in kind.sidecar_files(p) {
-                let _ = std::fs::remove_file(side);
-            }
-        };
-        discard(&tmp); // left by an earlier interrupted attempt
-        let target_options = Options { encryption, ..options.clone() };
-        let copied = match snapshot::copy_snapshot(snapshot, kind, &target_options, &tmp) {
-            Ok(n) => n,
-            Err(e) => {
-                discard(&tmp);
-                return Err(e);
-            }
-        };
-        let finish = || -> Result<()> {
-            // The backend is closed by now. Make the bytes durable before the name appears.
-            std::fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
-            for side in kind.sidecar_files(&tmp) {
-                let _ = std::fs::remove_file(side); // lock files only; data lives in the main file
-            }
-            if dest.exists() {
-                return Err(Error::invalid(format!("backup target already exists: {}", dest.display())));
-            }
-            std::fs::rename(&tmp, dest)?;
-            Ok(())
-        };
-        if let Err(e) = finish() {
+    };
+    discard(&tmp); // left by an earlier interrupted attempt
+    let target_options = Options { encryption, ..options.clone() };
+    let copied = match snapshot::copy_snapshot(snapshot, kind, &target_options, &tmp) {
+        Ok(n) => n,
+        Err(e) => {
             discard(&tmp);
             return Err(e);
         }
-        Ok(copied)
+    };
+    let finish = || -> Result<()> {
+        // The backend is closed by now. Make the bytes durable before the name appears.
+        std::fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
+        for side in kind.sidecar_files(&tmp) {
+            let _ = std::fs::remove_file(side); // lock files only; data lives in the main file
+        }
+        if dest.exists() {
+            return Err(Error::invalid(format!("backup target already exists: {}", dest.display())));
+        }
+        std::fs::rename(&tmp, dest)?;
+        Ok(())
+    };
+    if let Err(e) = finish() {
+        discard(&tmp);
+        return Err(e);
     }
+    Ok(copied)
 }
 
 // ---------------------------------------------------------------------------

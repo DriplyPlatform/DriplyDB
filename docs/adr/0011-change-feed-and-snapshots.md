@@ -154,7 +154,68 @@ three engines and the encryption layer; the default implementation refuses, so a
 | SQLite (WAL) | The write-ahead log cannot be checkpointed past its read mark; one pooled connection is held | The `-wal` file, and reads slow down as the WAL grows | Disk space; slower reads |
 | LMDB | No page freed after it opened can be reused; one of 1,024 reader slots | Used pages inside the fixed-size map | `QuotaExhausted` (map full) for every writer once the map is used up |
 
-MEASUREMENTS
+### Measurements
+
+Windows 11, NVMe SSD, release build without LTO, `tests/feed_cost.rs` (run by hand with `--ignored`). One run each;
+treat them as sizes, not benchmarks.
+
+**Holding one snapshot** while 200 records of 4 KiB are rewritten 20 times (about 15.6 MiB of changes):
+
+| Engine | On disk afterwards, no snapshot | With one snapshot held throughout |
+|---|---|---|
+| redb | 4.3 MiB | 34.0 MiB (file) |
+| SQLite | 5.4 MiB | 19.0 MiB (mostly the write-ahead log) |
+| LMDB | 4.8 MiB | 33.4 MiB |
+
+With LMDB and a 24 MiB map, the same work completes all 20 rounds without a snapshot; with one held, the 15th round
+fails with `quota_exhausted` (map full), and every writer would until the snapshot is released. The space is given
+back for reuse when the snapshot closes (by the engines' design; reuse after closing was not measured here, and files
+do not shrink).
+
+**The feed's cost per commit** (single-record commits of about 230 bytes, the worst case for relative overhead):
+
+| Engine, durability | Without the feed | With the feed | Extra on disk per retained commit |
+|---|---|---|---|
+| redb, durable (default) | 5.1 ms | 5.6 ms | as below |
+| LMDB, durable | 3.36 ms | 3.62 ms | 184 bytes |
+| redb, no sync | 140 µs | 278 µs | 167 bytes |
+| SQLite, no sync | 258 µs | 604 µs | 112 bytes |
+
+With durable commits the feed adds about 8 to 10 %, because the sync dominates. Without sync a tiny commit costs about
+twice as much: the header, the entry and `meta/feed` are three more keys in three other places of the B-tree, plus one
+call to the random source. A transaction that changes more things pays the fixed part once. Debug builds show much
+larger ratios (redb no-sync 1 ms against 5 ms), mostly redb's page checksums.
+
+## Tests
+
+`crates/driply-core/tests/change_feed.rs`, every test on redb, SQLite and LMDB, plaintext and encrypted (10 tests):
+
+| Claim | Test |
+|---|---|
+| The feed is exactly the committed history: random operations (puts, compare-and-sets that fail, deletes, appends, acknowledgements, trims, checkpoints, task leases) in random transactions, one in six dropped; contiguous numbers, nothing from a dropped transaction, merges as specified; a replica built only from the feed, with values read from the same snapshot, equals the database. Four seeds per case, small and large retention. | `the_feed_matches_the_committed_history_exactly` |
+| A writer process killed at 6 random moments per case: after reopening, the feed is exactly the first N transactions of the script (compared with an uninterrupted run) and the data is exactly what they wrote. | `killing_a_writer_never_loses_or_invents_a_change_in_the_feed` |
+| Restore by `backup` and by copying the file: `Diverged` before and after new writes pass the consumer's position; positions up to the copy remain valid; another database is `Diverged`; registering a diverged position is refused. | `a_database_put_back_to_an_older_copy_is_detected` |
+| Registered consumers hold trimming back; acknowledging releases it down to `keep_commits`; `max_commits` drops a lagging consumer, which is marked, gets `FellBehind`, has acknowledgements refused, and can register again. | `registered_consumers_hold_trimming_back_and_max_commits_drops_them_visibly` |
+| Disable clears the flag and every log key; sequence numbers do not repeat after enabling again. | `disabling_removes_the_log_and_the_flag_and_sequence_numbers_go_on` |
+| A copy of each v1 golden fixture takes the feed, logs a write, gives the feed back, and opens. | `a_v1_fixture_takes_the_feed_and_gives_it_back` |
+| Snapshots: expiry with a clear `cancelled` error, limits on lifetime and number, listing oldest first, close for all clones. | `snapshots_expire_with_a_clear_error_and_are_listed_while_open` |
+| A snapshot read from five threads while a writer commits stays one point in time; its feed head and a backup made from it match; dropping the database closes it and the file reopens at once. | `a_snapshot_is_one_point_in_time_across_threads_and_closes_with_the_database` |
+| Encrypted: a deleted record's id and an agent name do not appear in stored keys or values of the log (they do in the plaintext control). | `the_feed_reveals_nothing_new_in_an_encrypted_file` |
+
+Plus unit tests with hand-written stored bytes (`feed::tests`), and a storage contract test that an owned snapshot sees
+one point in time and moves between threads on every engine with and without encryption.
+
+Injected bugs, each applied, the named test run, and the change reverted. All were caught:
+
+| Injected bug | Caught by |
+|---|---|
+| Token comparison removed from the position check | restore test |
+| Token not random (equal to the sequence number) | restore test |
+| Trimming ignores registered consumers | retention test |
+| Merge keeps the first change instead of the last | model test |
+| Appends not recorded in the feed | model test |
+| A dropped consumer not marked as fallen behind | retention test |
+| Snapshots never expire | snapshot expiry test |
 
 ## What is not covered
 

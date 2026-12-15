@@ -522,11 +522,11 @@ fn script_step(tx: &mut WriteTxn<'_>, i: u64) -> driply_core::Result<()> {
         &format!("r{}", i % 37),
         &Value::map([("i", Value::Int(i as i64)), ("pad", Value::from("x".repeat(200)))]),
     )?;
-    if i % 3 == 0 {
+    if i.is_multiple_of(3) {
         tx.delete("k", &format!("r{}", (i * 7) % 37))?;
     }
     tx.append("log", &format!("e{i}"), &Value::Int(i as i64))?;
-    if i % 5 == 0 {
+    if i.is_multiple_of(5) {
         let v = tx.checkpoint_get("agent")?.map_or(0, |c| c.version);
         tx.checkpoint("agent", v, &Value::Int(i as i64))?;
     }
@@ -544,7 +544,10 @@ fn child_process_runs_the_script() {
     }
 }
 
-fn dump(db: &Db) -> (Vec<(String, u64, Value)>, Vec<(u64, String)>, Option<u64>) {
+/// Records of "k" (id, version, value), events of "log" (seq, id), checkpoint version.
+type Dump = (Vec<(String, u64, Value)>, Vec<(u64, String)>, Option<u64>);
+
+fn dump(db: &Db) -> Dump {
     let r = db.read().unwrap();
     let recs = r.scan("k", None, 10_000).unwrap().into_iter().map(|x| (x.id, x.version, x.value)).collect();
     let events = r.events("log", 0, 10_000_000).unwrap().into_iter().map(|e| (e.seq, e.event_id)).collect();
