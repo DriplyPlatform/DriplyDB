@@ -303,8 +303,17 @@ fn scenario(seed: u64, queries: usize) {
         })
         .collect();
     let (mut nonempty, mut counted, mut sorted, mut limited) = (0, 0, 0, 0);
+    let mut index_plans = 0;
 
-    for kind in BackendKind::available() {
+    // Every backend twice: without indexes, and with an index on each field. Odd seeds
+    // declare the indexes before the writes (kept up to date by them), even seeds after
+    // (built over the finished data).
+    for (kind, indexed) in BackendKind::available().into_iter().flat_map(|k| [(k, false), (k, true)]) {
+        let declare = |db: &Db| {
+            for field in ["n", "s", "b"] {
+                db.create_index("r", &format!("by_{field}"), field, &Default::default()).unwrap();
+            }
+        };
         static N: AtomicUsize = AtomicUsize::new(0);
         let temp = Temp(
             std::env::temp_dir().join(format!(
@@ -317,6 +326,9 @@ fn scenario(seed: u64, queries: usize) {
         );
         let _ = std::fs::remove_file(&temp.0);
         let db = Db::open(&temp.0, Options { backend: kind, durability: fast(kind), ..Options::default() }).unwrap();
+        if indexed && seed % 2 == 1 {
+            declare(&db);
+        }
         for (id, rec) in &writes {
             match rec {
                 None => {
@@ -337,9 +349,22 @@ fn scenario(seed: u64, queries: usize) {
                 }
             }
         }
+        if indexed && seed % 2 == 0 {
+            declare(&db);
+        }
+        if indexed {
+            for check in db.verify_indexes().unwrap() {
+                assert!(check.is_consistent() && check.entries == model.len() as u64, "seed {seed}: {check:?}");
+            }
+        }
         let snapshot = db.read().unwrap();
         for (stages, text, params) in &cases {
-            let ctx = format!("{} seed={seed} query: {text} params: {params:?}", kind.as_str());
+            let ctx = format!("{} indexed={indexed} seed={seed} query: {text} params: {params:?}", kind.as_str());
+            if indexed {
+                let plan =
+                    driply_ql::explain(&snapshot, &driply_ql::parse(text).unwrap(), params, &ExecOptions::default());
+                index_plans += usize::from(plan.unwrap().contains("access: index "));
+            }
             let out = run(&snapshot, text, params, &ExecOptions::default()).unwrap_or_else(|e| panic!("{ctx}: {e}"));
             let got = match out.count {
                 Some(n) => Answer::Count(n),
@@ -347,7 +372,7 @@ fn scenario(seed: u64, queries: usize) {
             };
             let want = sqlite_answer(&conn, stages);
             assert_eq!(got, want, "{ctx}");
-            if kind == BackendKind::available()[0] {
+            if kind == BackendKind::available()[0] && !indexed {
                 match &want {
                     Answer::Count(n) => counted += usize::from(*n > 0),
                     Answer::Rows(r) => nonempty += usize::from(!r.is_empty()),
@@ -360,6 +385,10 @@ fn scenario(seed: u64, queries: usize) {
     // A comparison of empty answers proves nothing.
     assert!(nonempty * 3 > queries, "seed {seed}: only {nonempty} of {queries} queries returned rows");
     assert!(counted > 0 && sorted > 10 && limited > 10, "seed {seed}: weak coverage {counted} {sorted} {limited}");
+    assert!(
+        index_plans * 10 > queries,
+        "seed {seed}: only {index_plans} index plans over all backends for {queries} queries"
+    );
 }
 
 #[test]
