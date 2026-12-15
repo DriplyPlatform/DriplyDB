@@ -282,3 +282,50 @@ fn small_files_are_verified_by_default() {
     std::fs::write(&t.0, &valid).unwrap();
     assert_eq!(driply(&t, &["get", "c", "id7"]).0, 0, "the undamaged file must open");
 }
+
+#[test]
+fn indexes_from_the_command_line() {
+    let t = Temp::new("indexes");
+    for (id, age) in [("p1", 30), ("p2", 25), ("p3", 30), ("p4", 41)] {
+        ok(&t, &["put", "people", id, &format!(r#"{{"name":"n-{id}","age":{age}}}"#)]);
+    }
+    let q = "from people | filter age == 30";
+    assert_eq!(ok(&t, &["query", q])["scanned"], 4);
+    assert!(ok(&t, &["explain", q]).as_str().unwrap().contains("ordered scan by id"));
+
+    assert_eq!(ok(&t, &["index", "create", "people", "by_age", "age"])["state"], "ready");
+    let listed = ok(&t, &["index", "list"]);
+    assert_eq!(listed[0]["collection"], "people");
+    assert_eq!(
+        (&listed[0]["name"], &listed[0]["field"], &listed[0]["state"]),
+        (&"by_age".into(), &"age".into(), &"ready".into())
+    );
+    assert_eq!(ok(&t, &["index", "list", "people"]).as_array().unwrap().len(), 1);
+    assert_eq!(ok(&t, &["index", "list", "nobody"]).as_array().unwrap().len(), 0);
+
+    let out = ok(&t, &["query", q]);
+    assert_eq!(out["scanned"], 2, "the index reads only the matching records");
+    assert_eq!((&out["rows"][0]["id"], &out["rows"][1]["id"]), (&"p1".into(), &"p3".into()));
+    assert!(ok(&t, &["explain", q]).as_str().unwrap().contains("access: index by_age on field age"));
+    assert_eq!(ok(&t, &["query", "from people | sort age desc | limit 1"])["rows"][0]["id"], "p4");
+
+    // Writes after the index was created are reflected at once.
+    ok(&t, &["put", "people", "p2", r#"{"age":30}"#]);
+    ok(&t, &["del", "people", "p1"]);
+    assert_eq!(ok(&t, &["query", &format!("{q} | count")])["count"], 2);
+    let v = ok(&t, &["index", "verify"]);
+    assert_eq!(v["consistent"], true);
+    assert_eq!((&v["indexes"][0]["records"], &v["indexes"][0]["entries"]), (&3.into(), &3.into()));
+    assert_eq!(ok(&t, &["index", "build", "people", "by_age"])["state"], "ready", "nothing left to build");
+
+    let (code, _, stderr) = driply(&t, &["index", "create", "people", "by_age", "age"]);
+    assert_eq!(code, 1);
+    assert!(stderr.starts_with("error: conflict:"), "{stderr}");
+    assert_eq!(driply(&t, &["index", "create", "people", "x", "id"]).0, 1, "id cannot be indexed");
+    assert_eq!(driply(&t, &["index", "create", "people"]).0, 2, "usage error");
+
+    assert_eq!(ok(&t, &["index", "drop", "people", "by_age"])["dropped"], true);
+    assert_eq!(ok(&t, &["index", "drop", "people", "by_age"])["dropped"], false);
+    assert_eq!(ok(&t, &["query", q])["scanned"], 3);
+    assert_eq!(ok(&t, &["info"])["format_version"], 1);
+}

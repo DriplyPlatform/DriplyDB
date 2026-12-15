@@ -159,7 +159,7 @@ footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--li
   <h2>Where we are</h2>
   <div class="tiles">
     <div class="tile"><b>7</b><span>crates built, release build clean</span></div>
-    <div class="tile"><b>285</b><span>automated tests, all passing (every backend)</span></div>
+    <div class="tile"><b>305</b><span>automated tests, all passing (every backend)</span></div>
     <div class="tile"><b>5 of 18</b><span>specs with working code (DRIP-001 to 005)</span></div>
     <div class="tile"><b>0 of 6</b><span>phases with every exit gate met</span></div>
   </div>
@@ -264,11 +264,11 @@ footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--li
           <td>redb, SQLite and LMDB adapters behind one backend trait, with file-header detection. Key encoding and versioned value envelope as specified. Catalog rejects unknown versions and flags. Snapshot backup. Logical quota that preserves committed state. Corrupt files return errors. Byte-exact format tests and committed golden database files per backend. Process-kill recovery passes on all three.</td>
           <td>Restartable migration. Content-addressed blob store. Filesystem support matrix. Real disk-full test. Power-loss test.</td></tr>
         <tr><td class="id">DRIP-003<br>Transactions</td><td><span class="pill part">partly built</span></td>
-          <td>Snapshot readers, single writer, bounded admission. Compare-and-set. Full agent state protocol with leases, fencing and reconcile. Streams with commit-order sequences, dedup, durable offsets, guarded retention. Kill-recovery test. Fault injection at commit, mid-transaction and lost-acknowledgement on all three backends.</td>
+          <td>Snapshot readers, single writer, bounded admission. Compare-and-set. Full agent state protocol with leases, fencing and reconcile. Streams with commit-order sequences, dedup, durable offsets, guarded retention. Kill-recovery test. Fault injection at commit, mid-transaction and lost-acknowledgement on all three backends. Secondary index entries are written in the record's own transaction (ADR 0006), checked by a random model test on every backend, with and without encryption.</td>
           <td>Retry and dead-letter policy. Surfacing of long-running readers. Power-loss test.</td></tr>
         <tr><td class="id">DRIP-004<br>DriplyQL</td><td><span class="pill part">partly built</span></td>
-          <td>Grammar as specified. Missing versus null defined. Incompatible comparisons rejected. Stable sort with ID tie-break. Parameter binding. Point-lookup and limit pushdown. Explain. Golden AST tests and a randomized check against a reference model.</td>
-          <td>Secondary indexes and index selection. Prepared-plan cache. <code>search</code> and <code>as_of</code> stages. SQL adapter. Coverage-guided fuzzing. Differential tests against SQLite.</td></tr>
+          <td>Grammar as specified. Missing versus null defined. Incompatible comparisons rejected. Stable sort with ID tie-break. Parameter binding. Point-lookup and limit pushdown. Index selection for equality, ranges, <code>count</code> and <code>sort | limit</code> on single-field indexes, shown by <code>explain</code>, chosen only when the answer equals the scan's. Parsed-query cache. Golden AST tests, a randomized check against a reference model, and differential tests against SQLite and between backends, each also run with indexes.</td>
+          <td>Indexes over several fields, index statistics and cost-based choice. Caching the chosen access path (only parsing is cached). <code>search</code> and <code>as_of</code> stages. SQL adapter.</td></tr>
         <tr><td class="id">DRIP-005<br>Memory and context</td><td><span class="pill part">partly built</span></td>
           <td>Memory record with every specified field. Scoped keyword recall with expiry and deterministic ranking. Context pipeline with dedup, token budget, truncation flags and provenance.</td>
           <td>Vector and recent-candidate retrieval. Real tokenizer option. Consolidation that keeps evidence links. Index-lag reporting (there is no index yet).</td></tr>
@@ -331,8 +331,8 @@ footer { color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--li
       <p>Done: adapters for SQLite and LMDB, the same tests on all three, the benchmark matrix and a drafted decision record. Decided: redb is the default. Left: follow-ups (SQLite tuning, a cache-size default for redb; the redb reopen time and the read scaling are explained, see the ADR), and runs on Linux and a phone.</p></li>
     <li><h3>Harden the core</h3><span class="tag">DRIP-002, 003, 008 · closes P1</span>
       <p><strong>Done so far:</strong> golden fixtures for format v1, fault injection at commit boundaries, a first-draft threat model, mutation tests on the decoders and parser, a CI workflow file (written, never run), and compiler-enforced limits on <code>unsafe</code>. <strong>Left:</strong> run CI for the first time, a migration framework, coverage-guided fuzzing, a power-loss test on hardware, <code>cargo audit</code>, and tuning open time and point lookups against the targets.</p></li>
-    <li><h3>Secondary indexes and stream delivery</h3><span class="tag">DRIP-003, 004 · closes P2 core</span>
-      <p>Declared indexes with index selection in the planner, so filters stop being scans. Consumer retry, dead-letter policy and subscriptions. Prepared-plan cache.</p></li>
+    <li><h3>Secondary indexes and stream delivery <span class="pill part">indexes built</span></h3><span class="tag">DRIP-003, 004 · closes P2 core</span>
+      <p><strong>Done:</strong> declared single-field indexes (create, build over existing data with restart, drop, verify), kept in step with records on all three backends, index selection in the planner, a parsed-query cache (ADR 0006). At 100,000 records a filter on an indexed field is answered from the index instead of a full scan; numbers are in the README. Two owner decisions are open: indexes on encrypted databases (threat model T34) and the use of a feature flag instead of format v2. <strong>Left:</strong> consumer retry, dead-letter policy and subscriptions; multi-field indexes and statistics.</p></li>
     <li><h3>Search</h3><span class="tag">DRIP-005, 006 · P3</span>
       <p>Optional <code>driply-search</code> crate with Tantivy and USearch. Outbox-driven index worker with watermark and lag reporting. Wire the <code>search</code> stage into DriplyQL and vector candidates into recall. Grephi adapter. 100k then 1M document milestones.</p></li>
     <li><h3>SDKs and mobile</h3><span class="tag">DRIP-011 · P1–P4 mobile track</span>

@@ -47,6 +47,10 @@ the command line.
 What you must know (full list in [ADR 0003](docs/adr/0003-encryption-at-rest.md)):
 - **Record IDs, collection and stream names, value sizes and counts are not
   encrypted.** Do not put sensitive data in IDs or names.
+- **An index makes the indexed field readable.** In an encrypted database an index
+  stores that field's values unencrypted, so creating one is refused unless you pass
+  `--reveal-values` (`IndexOptions::reveal_values_in_encrypted_file`). See
+  [Secondary indexes](#secondary-indexes).
 - **A lost key means lost data.** There is no recovery.
 - `rekey` changes who can open the file; it is not revocation. To retire a leaked
   key, copy with `backup_with` (new data key) and destroy the old file.
@@ -74,6 +78,7 @@ tested. The Unix code has not been run yet. See T31 in `docs/threat-model.md`.
 ### What the tests cover
 
 296 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption; 11 are the S0 server spike in `driply-server`). The same storage and core tests run once per backend.
+305 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.
@@ -114,6 +119,10 @@ driply demo.drip put people p1 '{"name":"ann","age":30}'
 driply demo.drip put people p2 '{"name":"bob","age":25}'
 driply demo.drip query 'from people | filter age > $min | sort age desc | select name' min=20
 driply demo.drip explain 'from people | filter id == "p1"'
+driply demo.drip index create people by_age age       # filters and sorts on age stop scanning
+driply demo.drip explain 'from people | filter age > 20'
+driply demo.drip index list
+driply demo.drip index verify
 
 driply demo.drip append orders e1 '{"sku":"A1"}'      # idempotent on the event id
 driply demo.drip pending orders billing
@@ -161,9 +170,9 @@ let out = driply_ql::run(&r, "from people | filter age > $min | count",
 |---|---|
 | `driply-types` | Error categories, document `Value` and its binary codec, key encoding, versioned value envelope. No dependencies. |
 | `driply-storage` | Transactional ordered-KV contract (snapshot readers, one writer, bounded admission), the redb adapter, and optional SQLite and LMDB adapters. File-header detection of which engine wrote a file. |
-| `driply-core` | Catalog and format checks, records with compare-and-set, event streams, checkpoints, leased tasks with fencing tokens, logical quota, snapshot backup. |
+| `driply-core` | Catalog and format checks, records with compare-and-set, secondary indexes, event streams, checkpoints, leased tasks with fencing tokens, logical quota, snapshot backup. |
 | `driply-memory` | Memory records, scoped BM25 recall, token-budgeted context with provenance. |
-| `driply-ql` | DriplyQL parser, planner, bounded executor, `explain`. |
+| `driply-ql` | DriplyQL parser, planner with index selection, bounded executor, `explain`, parsed-query cache. |
 | `driply-cli` | The `driply` binary. |
 | `driply-bench` | DriplyBench workloads. Not linked into the runtime. |
 | `driply-server` | **S0 spike, not a server.** An OpenRaft 0.10.2 group of three in-process nodes whose state machine applies replicated commands to `driply-core` databases on redb. No network, TLS, tokens or roles. See `docs/server-design.md`. |
@@ -214,6 +223,50 @@ from <collection> | filter <field> <op> <value|$param> | select a, b
   stops the scan early.
 - `$params` are bound as values, never spliced into the query text.
 - `search` and `as_of` parse but are refused: they are gated extensions.
+- A filter or `sort ... | limit` on an indexed field reads through the index. The
+  answer is the same as without the index, only faster; `explain` shows which is used.
+
+### Secondary indexes
+
+An index on one field lets queries that filter or sort on that field read only the
+records they need. Details and limits are in
+[ADR 0006](docs/adr/0006-secondary-indexes.md).
+
+```
+driply app.drip index create people by_age age
+driply app.drip index list
+driply app.drip index verify          # compares every index with its records
+driply app.drip index drop people by_age
+```
+
+In Rust: `db.create_index("people", "by_age", "age", &IndexOptions::default())?`,
+`db.drop_index(..)`, `db.indexes(..)`, `db.verify_indexes()`.
+
+- **Kept up to date automatically.** The index entry is written in the same
+  transaction as the record, on every backend.
+- **Building over existing data** runs in batches and can be interrupted. An
+  unfinished index is listed as `building` and is not used by queries;
+  `index build` (`Db::build_index`) finishes it from where it stopped.
+- **What uses it:** leading filters with `== > >= < <=` (and `== null`, `!= null`),
+  several filters on the same field combined into one range, `count` after such
+  filters (answered from the index alone), and `sort f | limit n` directly after
+  the filters. Not used for `!=` a value, for a `sort` without `limit`, or behind
+  a stage that is not a filter.
+- **Same answers.** The index is used only when the result is certain to equal the
+  scan's, including errors. If some record holds a value of another type in that
+  field (which makes the scan fail the query), the scan is used and `explain` says so.
+- **Limits:** one field per index, top-level fields only, at most 16 per collection.
+  Strings are indexed by their first 64 bytes (longer values still give exact
+  answers). No statistics: with two usable indexes the planner prefers an equality
+  filter, then a range, without knowing which matches fewer records.
+- **Format:** the file stays format version 1. A file that has an index sets a
+  feature flag, and builds without index support refuse to open it until the
+  indexes are dropped.
+- **Encryption:** see above. Index entries hold the field's values unencrypted.
+- Index entries count toward the logical size and the quota.
+
+`driply_ql::PlanCache` keeps parsed queries by their text so a repeated query is
+parsed once. It does not cache which index is used; that is decided on every run.
 
 ### Memory
 
@@ -248,6 +301,34 @@ from one uncontrolled Windows workstation: use them to compare backends with eac
 other, not as absolute numbers. The spec's 10M-record and cold-cache runs have not
 been done.
 
+### Index against scan
+
+```
+cargo run --release -p driply-bench -- --index --records 100000 --reps 3 --commits 100
+```
+
+`--index` loads a collection, times four queries by scan, builds an index on the
+filtered field, times the same queries again, checks that both give the same
+answer and that the index verifies. 100,000 records with 128 B values, durable
+commits, median of 3 runs (`docs/bench/index-100k-128b.txt`):
+
+| | redb | SQLite | LMDB |
+|---|---|---|---|
+| filter `==` returning 100 records: scan → index (ms, p50) | 746 → 1.16 | 576 → 1.51 | 488 → 0.53 |
+| count of that filter: scan → index (ms, p50) | 768 → 0.17 | 534 → 0.29 | 412 → 0.09 |
+| count of a range holding 1% of records: scan → index (ms, p50) | 835 → 0.91 | 443 → 1.41 | 486 → 0.65 |
+| top 10 by `sort desc`: scan → index (ms, p50) | 1646 → 0.07 | 956 → 0.18 | 982 → 0.06 |
+| build the index over the existing records (s) | 14.1 | 6.2 | 2.8 |
+| file size without → with the index (MiB) | 68.0 → 68.0 | 52.4 → 63.6 | 88.3 → 99.7 |
+| one-record commit without → with (ms, p50) | 5.13 → 5.69 | 2.92 → 2.94 | 3.24 → 3.22 |
+| 10,000 records in one transaction without → with (ms) | 1847 → 3775 | 2284 → 2646 | 632 → 881 |
+
+The scan reads all 100,000 records for each query; the index reads 100, 0, 0 and
+10. The slowest 1% of index queries were much slower than the median (up to
+about 50 ms for the 100-record filter), which on this machine is mostly noise
+from other programs. The redb file does not grow because redb had already
+reserved the space. Same caveat as above: one uncontrolled Windows workstation.
+
 ## What is not built
 
 - Follow-ups to the backend decision. All three engines work and pass the same tests;
@@ -262,9 +343,12 @@ been done.
   names are not hidden, there is no key recovery, and the design has had no
   independent review.
 - Compression, adaptive tuning, Studio, import/export (DRIP-014, 015, 017, 018).
-- Secondary indexes: every non-ID filter is a bounded scan.
+- Indexes over several fields, nested fields or list elements; unique indexes; index
+  statistics (the planner picks by rule, not by cost). A filter on a field without an
+  index is still a bounded scan.
 - Dead-letter and retry policy for consumers; subscriptions.
-- Format migration (there is only one format version).
+- A real format migration (there is only one format version; the framework of ADR 0004
+  exists but has no step yet).
 - Power-loss testing and coverage-guided fuzzing. The CI workflow (`.github/workflows/ci.yml`) is written but has never run. No migration framework yet.
 
 The license is still a proposal in the spec (Apache-2.0), so no license file is

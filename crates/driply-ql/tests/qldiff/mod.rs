@@ -391,8 +391,25 @@ pub struct Stats {
     pub errors: usize,
     /// Successful queries whose rows were also compared with the unoptimized form.
     pub metamorphic: usize,
+    /// Queries on a database with indexes that the planner answered through an index.
+    pub index_plans: usize,
     pub in_write_txn: bool,
     pub bulk: bool,
+}
+
+/// Fields with an index in the databases opened "with indexes": every field a query
+/// can name except the pseudo-fields, which cannot be indexed.
+const INDEXED: &[(&str, &[&str])] = &[("r", &["n", "s", "b", "f", "v", "value", "x"]), ("q", &["n", "s"])];
+
+/// One query's answer without `scanned`, which an index is meant to change.
+struct Loose {
+    text: String,
+    /// With the input's execution options.
+    bounded: String,
+    /// The bounded run failed because it passed `max_scan_rows`.
+    over_bound: bool,
+    /// With default options, where the data sets here never reach the bound.
+    unbounded: String,
 }
 
 /// Rows and count only. `Debug` rather than `==` so NaN fields compare equal to themselves.
@@ -454,16 +471,33 @@ fn check_data<T: Read + ?Sized>(tx: &T, model: &Model, ids: &[String], page: usi
 
 /// `metamorphic`: also compare with the unoptimized form. That checks the planner,
 /// which all backends share, so it runs on the first backend only.
+#[allow(clippy::too_many_arguments)]
 fn run_queries<T: Read + ?Sized>(
     tx: &T,
     case: &Case,
     ctx: &str,
     metamorphic: bool,
+    indexed: bool,
     trace: &mut Vec<String>,
+    loose: &mut Vec<Loose>,
     stats: &mut Stats,
 ) {
     for q in &case.queries {
         let res = run(tx, &q.text, &q.params, &q.opts);
+        let answer = |r: &driply_core::Result<Output>| match r {
+            Ok(out) => format!("ok {}", show_rows(out)),
+            Err(e) => format!("err {e:?}"),
+        };
+        loose.push(Loose {
+            text: q.text.clone(),
+            bounded: answer(&res),
+            over_bound: matches!(&res, Err(driply_core::Error::QuotaExhausted(_))),
+            unbounded: answer(&run(tx, &q.text, &q.params, &ExecOptions::default())),
+        });
+        if indexed {
+            let plan = driply_ql::parse(&q.text).and_then(|p| driply_ql::explain(tx, &p, &q.params, &q.opts));
+            stats.index_plans += usize::from(plan.is_ok_and(|p| p.contains("access: index ")));
+        }
         stats.queries += 1;
         match &res {
             Ok(out) if out.count.is_some_and(|n| n > 0) || !out.rows.is_empty() => stats.nonempty += 1,
@@ -504,7 +538,7 @@ struct Open {
     _temp: Temp,
 }
 
-type Pool = Vec<(BackendKind, Rc<Open>)>;
+type Pool = Vec<((BackendKind, bool), Rc<Open>)>;
 
 thread_local! {
     // Never dropped by the thread-local destructor: at process exit on Windows/ASan that
@@ -519,9 +553,9 @@ pub fn close_databases() {
     OPEN.with(|open| open.borrow_mut().clear());
 }
 
-fn database(kind: BackendKind) -> Rc<Open> {
+fn database(kind: BackendKind, indexed: bool) -> Rc<Open> {
     OPEN.with(|open| {
-        if let Some((_, o)) = open.borrow().iter().find(|(k, _)| *k == kind) {
+        if let Some((_, o)) = open.borrow().iter().find(|(k, _)| *k == (kind, indexed)) {
             return o.clone();
         }
         let temp = Temp(
@@ -537,8 +571,16 @@ fn database(kind: BackendKind) -> Rc<Open> {
         drop(Temp(temp.0.clone(), kind));
         let db = Db::open(&temp.0, Options { backend: kind, durability: fast(kind), ..Options::default() })
             .unwrap_or_else(|e| panic!("open {}: {e}", kind.as_str()));
+        if indexed {
+            for (coll, fields) in INDEXED {
+                for field in *fields {
+                    db.create_index(coll, &format!("by_{field}"), field, &Default::default())
+                        .unwrap_or_else(|e| panic!("create index on {coll}.{field}: {e}"));
+                }
+            }
+        }
         let o = Rc::new(Open { db, _temp: temp });
-        open.borrow_mut().push((kind, o.clone()));
+        open.borrow_mut().push(((kind, indexed), o.clone()));
         o
     })
 }
@@ -560,12 +602,14 @@ fn run_on(
     ids: &[String],
     ctx: &str,
     metamorphic: bool,
+    indexed: bool,
     stats: &mut Stats,
-) -> Vec<String> {
-    let ctx = format!("{ctx}\nbackend: {}", kind.as_str());
-    let open = database(kind);
+) -> (Vec<String>, Vec<Loose>) {
+    let ctx = format!("{ctx}\nbackend: {}{}", kind.as_str(), if indexed { " with indexes" } else { "" });
+    let open = database(kind, indexed);
     let db = &open.db;
     let mut trace = Vec::new();
+    let mut loose = Vec::new();
     let mut model = Model::new();
     let mut fresh = true;
     if case.bulk > 0 {
@@ -606,15 +650,15 @@ fn run_on(
             // Queries see the transaction's own uncommitted writes.
             stats.in_write_txn = true;
             check_data(&tx, &model, ids, case.page, &ctx);
-            run_queries(&tx, case, &ctx, metamorphic, &mut trace, stats);
-            return trace;
+            run_queries(&tx, case, &ctx, metamorphic, indexed, &mut trace, &mut loose, stats);
+            return (trace, loose);
         }
         tx.commit().unwrap_or_else(|e| panic!("{ctx}: commit: {e}"));
     }
     let snap = db.read().unwrap_or_else(|e| panic!("{ctx}: begin read: {e}"));
     check_data(&snap, &model, ids, case.page, &ctx);
-    run_queries(&snap, case, &ctx, metamorphic, &mut trace, stats);
-    trace
+    run_queries(&snap, case, &ctx, metamorphic, indexed, &mut trace, &mut loose, stats);
+    (trace, loose)
 }
 
 fn describe(case: &Case) -> String {
@@ -641,9 +685,41 @@ pub fn check(data: &[u8], kinds: &[BackendKind], allow_bulk: bool) -> Stats {
     let ctx = describe(&case);
     let mut stats = Stats { bulk: case.bulk > 0, ..Stats::default() };
     let mut first: Option<(BackendKind, Vec<String>)> = None;
+    let mut index_plans = 0;
     for &kind in kinds {
         let mut s = Stats::default();
-        let trace = run_on(kind, &case, &ids, &ctx, first.is_none(), &mut s);
+        let (trace, loose) = run_on(kind, &case, &ids, &ctx, first.is_none(), false, &mut s);
+        // The same input on a database with indexes: the writes must give the same
+        // results and every query the same answer as without indexes.
+        let mut si = Stats::default();
+        let (itrace, iloose) = run_on(kind, &case, &ids, &ctx, first.is_none(), true, &mut si);
+        if first.is_none() {
+            index_plans = si.index_plans;
+        }
+        let writes = |t: &[String]| -> Vec<String> {
+            t.iter().filter(|l| l.starts_with("put ") || l.starts_with("delete ")).cloned().collect()
+        };
+        assert!(writes(&trace) == writes(&itrace), "{ctx}\n{}: writes differ with indexes", kind.as_str());
+        assert_eq!(loose.len(), iloose.len(), "{ctx}\nquery counts differ with indexes");
+        for (plain, with) in loose.iter().zip(&iloose) {
+            let qctx = format!("{ctx}\nbackend: {}\nquery: {}", kind.as_str(), plain.text);
+            assert!(
+                plain.unbounded == with.unbounded,
+                "{qctx}\nindexes change the answer\n without: {}\n    with: {}",
+                plain.unbounded,
+                with.unbounded
+            );
+            // With the input's own `max_scan_rows`, an index may answer a query whose scan
+            // would pass the bound. That is the only difference allowed, and the answer
+            // must then be the unbounded one. An index never fails where the scan succeeds.
+            let rescued = plain.over_bound && !with.over_bound && with.bounded == with.unbounded;
+            assert!(
+                plain.bounded == with.bounded || rescued,
+                "{qctx}\nindexes change the bounded answer\n without: {}\n    with: {}",
+                plain.bounded,
+                with.bounded
+            );
+        }
         match &first {
             None => {
                 stats = Stats { bulk: stats.bulk, ..s };
@@ -657,6 +733,7 @@ pub fn check(data: &[u8], kinds: &[BackendKind], allow_bulk: bool) -> Stats {
             }
         }
     }
+    stats.index_plans = index_plans;
     stats
 }
 

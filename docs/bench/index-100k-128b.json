@@ -1,0 +1,1361 @@
+{
+  "config": {
+    "backends": [
+      "redb",
+      "sqlite",
+      "lmdb"
+    ],
+    "commits_per_batch_size": 100,
+    "encrypted_at_rest": false,
+    "key_bytes": 16,
+    "process_per_run": true,
+    "reader_threads": [
+      1,
+      8,
+      32
+    ],
+    "records": 100000,
+    "repetitions": 3,
+    "seed": 15111065706836454659,
+    "value_bytes": 128
+  },
+  "environment": {
+    "arch": "x86_64",
+    "build_profile": "release",
+    "durability": "durable",
+    "logical_cpus": 12,
+    "memory_and_io_counters": "windows: GetProcessMemoryInfo, GetProcessIoCounters (WriteTransferCount)",
+    "os": "windows",
+    "scratch_dir": "C:\\Users\\AKARAP~1\\AppData\\Local\\Temp\\"
+  },
+  "results": {
+    "lmdb": {
+      "build index over existing records (s)": {
+        "max": 4.3135078,
+        "median": 2.8381912,
+        "min": 2.1988237,
+        "runs": [
+          4.3135078,
+          2.8381912,
+          2.1988237
+        ]
+      },
+      "disk size with index (MiB)": {
+        "max": 99.74224853515624,
+        "median": 99.74224853515624,
+        "min": 99.74224853515624,
+        "runs": [
+          99.74224853515624,
+          99.74224853515624,
+          99.74224853515624
+        ]
+      },
+      "disk size without index (MiB)": {
+        "max": 88.29302978515625,
+        "median": 88.29302978515625,
+        "min": 88.29302978515625,
+        "runs": [
+          88.29302978515625,
+          88.29302978515625,
+          88.29302978515625
+        ]
+      },
+      "index: count of filter == p50 (ms)": {
+        "max": 0.0954,
+        "median": 0.0904,
+        "min": 0.0895,
+        "runs": [
+          0.0954,
+          0.0904,
+          0.0895
+        ]
+      },
+      "index: count of filter == p95 (ms)": {
+        "max": 0.2393,
+        "median": 0.237,
+        "min": 0.1844,
+        "runs": [
+          0.2393,
+          0.1844,
+          0.237
+        ]
+      },
+      "index: count of filter == p99 (ms)": {
+        "max": 1.2034,
+        "median": 1.0595,
+        "min": 0.7312,
+        "runs": [
+          1.2034,
+          1.0595,
+          0.7312
+        ]
+      },
+      "index: count of filter ==, records read": {
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "runs": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "index: filter == (100 records) p50 (ms)": {
+        "max": 0.5561,
+        "median": 0.5296,
+        "min": 0.4998,
+        "runs": [
+          0.5561,
+          0.5296,
+          0.4998
+        ]
+      },
+      "index: filter == (100 records) p95 (ms)": {
+        "max": 1.5334,
+        "median": 1.1356000000000002,
+        "min": 0.9761,
+        "runs": [
+          1.5334,
+          1.1356000000000002,
+          0.9761
+        ]
+      },
+      "index: filter == (100 records) p99 (ms)": {
+        "max": 44.4478,
+        "median": 7.4114,
+        "min": 6.1442,
+        "runs": [
+          7.4114,
+          44.4478,
+          6.1442
+        ]
+      },
+      "index: filter == (100 records), records read": {
+        "max": 100.0,
+        "median": 100.0,
+        "min": 100.0,
+        "runs": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "index: filter range (1% of records) p50 (ms)": {
+        "max": 0.6724,
+        "median": 0.6507000000000001,
+        "min": 0.5958,
+        "runs": [
+          0.6507000000000001,
+          0.6724,
+          0.5958
+        ]
+      },
+      "index: filter range (1% of records) p95 (ms)": {
+        "max": 2.3203,
+        "median": 1.8013,
+        "min": 1.2384,
+        "runs": [
+          2.3203,
+          1.2384,
+          1.8013
+        ]
+      },
+      "index: filter range (1% of records) p99 (ms)": {
+        "max": 40.8369,
+        "median": 9.938,
+        "min": 6.0775999999999994,
+        "runs": [
+          6.0775999999999994,
+          40.8369,
+          9.938
+        ]
+      },
+      "index: filter range (1% of records), records read": {
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "runs": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "index: top 10 by sort desc p50 (ms)": {
+        "max": 0.0606,
+        "median": 0.0583,
+        "min": 0.0504,
+        "runs": [
+          0.0583,
+          0.0606,
+          0.0504
+        ]
+      },
+      "index: top 10 by sort desc p95 (ms)": {
+        "max": 0.2052,
+        "median": 0.089,
+        "min": 0.077,
+        "runs": [
+          0.089,
+          0.2052,
+          0.077
+        ]
+      },
+      "index: top 10 by sort desc p99 (ms)": {
+        "max": 0.9818,
+        "median": 0.26689999999999997,
+        "min": 0.25589999999999996,
+        "runs": [
+          0.25589999999999996,
+          0.9818,
+          0.26689999999999997
+        ]
+      },
+      "index: top 10 by sort desc, records read": {
+        "max": 10.0,
+        "median": 10.0,
+        "min": 10.0,
+        "runs": [
+          10.0,
+          10.0,
+          10.0
+        ]
+      },
+      "load without index (s)": {
+        "max": 29.7382809,
+        "median": 26.6863338,
+        "min": 26.1524812,
+        "runs": [
+          29.7382809,
+          26.1524812,
+          26.6863338
+        ]
+      },
+      "no index: 10,000 records in one transaction (ms)": {
+        "max": 646.3833,
+        "median": 632.358,
+        "min": 444.7142,
+        "runs": [
+          444.7142,
+          632.358,
+          646.3833
+        ]
+      },
+      "no index: single-record commit p50 (ms)": {
+        "max": 3.7686,
+        "median": 3.2346,
+        "min": 3.1399000000000004,
+        "runs": [
+          3.2346,
+          3.1399000000000004,
+          3.7686
+        ]
+      },
+      "no index: single-record commit p95 (ms)": {
+        "max": 12.7527,
+        "median": 11.53,
+        "min": 4.2175,
+        "runs": [
+          4.2175,
+          11.53,
+          12.7527
+        ]
+      },
+      "no index: single-record commit p99 (ms)": {
+        "max": 22.1879,
+        "median": 17.425199999999997,
+        "min": 17.1194,
+        "runs": [
+          17.425199999999997,
+          17.1194,
+          22.1879
+        ]
+      },
+      "scan: count of filter == p50 (ms)": {
+        "max": 467.7153,
+        "median": 411.6107,
+        "min": 369.5384,
+        "runs": [
+          369.5384,
+          467.7153,
+          411.6107
+        ]
+      },
+      "scan: count of filter == p95 (ms)": {
+        "max": 559.1207999999999,
+        "median": 549.3815,
+        "min": 519.7128,
+        "runs": [
+          549.3815,
+          559.1207999999999,
+          519.7128
+        ]
+      },
+      "scan: count of filter == p99 (ms)": {
+        "max": 599.4291000000001,
+        "median": 598.8814,
+        "min": 524.7524,
+        "runs": [
+          598.8814,
+          599.4291000000001,
+          524.7524
+        ]
+      },
+      "scan: count of filter ==, records read": {
+        "max": 100000.0,
+        "median": 100000.0,
+        "min": 100000.0,
+        "runs": [
+          100000.0,
+          100000.0,
+          100000.0
+        ]
+      },
+      "scan: filter == (100 records) p50 (ms)": {
+        "max": 511.1304,
+        "median": 488.0602,
+        "min": 396.8281,
+        "runs": [
+          396.8281,
+          511.1304,
+          488.0602
+        ]
+      },
+      "scan: filter == (100 records) p95 (ms)": {
+        "max": 753.9563,
+        "median": 621.5540000000001,
+        "min": 519.957,
+        "runs": [
+          519.957,
+          753.9563,
+          621.5540000000001
+        ]
+      },
+      "scan: filter == (100 records) p99 (ms)": {
+        "max": 778.1265000000001,
+        "median": 737.4437,
+        "min": 536.3738,
+        "runs": [
+          536.3738,
+          778.1265000000001,
+          737.4437
+        ]
+      },
+      "scan: filter == (100 records), records read": {
+        "max": 100000.0,
+        "median": 100000.0,
+        "min": 100000.0,
+        "runs": [
+          100000.0,
+          100000.0,
+          100000.0
+        ]
+      },
+      "scan: filter range (1% of records) p50 (ms)": {
+        "max": 549.5497,
+        "median": 485.8125,
+        "min": 400.5579,
+        "runs": [
+          400.5579,
+          549.5497,
+          485.8125
+        ]
+      },
+      "scan: filter range (1% of records) p95 (ms)": {
+        "max": 874.6442,
+        "median": 593.3232,
+        "min": 585.2262000000001,
+        "runs": [
+          585.2262000000001,
+          874.6442,
+          593.3232
+        ]
+      },
+      "scan: filter range (1% of records) p99 (ms)": {
+        "max": 950.2807,
+        "median": 655.2882,
+        "min": 617.6511,
+        "runs": [
+          655.2882,
+          950.2807,
+          617.6511
+        ]
+      },
+      "scan: filter range (1% of records), records read": {
+        "max": 100000.0,
+        "median": 100000.0,
+        "min": 100000.0,
+        "runs": [
+          100000.0,
+          100000.0,
+          100000.0
+        ]
+      },
+      "scan: top 10 by sort desc p50 (ms)": {
+        "max": 1067.8428,
+        "median": 981.7685,
+        "min": 885.1754,
+        "runs": [
+          981.7685,
+          885.1754,
+          1067.8428
+        ]
+      },
+      "scan: top 10 by sort desc p95 (ms)": {
+        "max": 1715.9468,
+        "median": 1299.6973,
+        "min": 1177.1337,
+        "runs": [
+          1715.9468,
+          1177.1337,
+          1299.6973
+        ]
+      },
+      "scan: top 10 by sort desc p99 (ms)": {
+        "max": 1759.2572,
+        "median": 1394.8558,
+        "min": 1380.3217000000002,
+        "runs": [
+          1759.2572,
+          1394.8558,
+          1380.3217000000002
+        ]
+      },
+      "scan: top 10 by sort desc, records read": {
+        "max": 100000.0,
+        "median": 100000.0,
+        "min": 100000.0,
+        "runs": [
+          100000.0,
+          100000.0,
+          100000.0
+        ]
+      },
+      "with index: 10,000 records in one transaction (ms)": {
+        "max": 971.9773,
+        "median": 881.2383,
+        "min": 642.9603000000001,
+        "runs": [
+          881.2383,
+          971.9773,
+          642.9603000000001
+        ]
+      },
+      "with index: single-record commit p50 (ms)": {
+        "max": 3.2735,
+        "median": 3.218,
+        "min": 3.0039,
+        "runs": [
+          3.218,
+          3.2735,
+          3.0039
+        ]
+      },
+      "with index: single-record commit p95 (ms)": {
+        "max": 13.47,
+        "median": 4.1464,
+        "min": 3.8327,
+        "runs": [
+          3.8327,
+          13.47,
+          4.1464
+        ]
+      },
+      "with index: single-record commit p99 (ms)": {
+        "max": 24.7003,
+        "median": 5.1044,
+        "min": 4.4662,
+        "runs": [
+          5.1044,
+          24.7003,
+          4.4662
+        ]
+      }
+    },
+    "redb": {
+      "build index over existing records (s)": {
+        "max": 14.5316657,
+        "median": 14.0513781,
+        "min": 13.2723649,
+        "runs": [
+          14.5316657,
+          14.0513781,
+          13.2723649
+        ]
+      },
+      "disk size with index (MiB)": {
+        "max": 68.00390625,
+        "median": 68.00390625,
+        "min": 68.00390625,
+        "runs": [
+          68.00390625,
+          68.00390625,
+          68.00390625
+        ]
+      },
+      "disk size without index (MiB)": {
+        "max": 68.00390625,
+        "median": 68.00390625,
+        "min": 68.00390625,
+        "runs": [
+          68.00390625,
+          68.00390625,
+          68.00390625
+        ]
+      },
+      "index: count of filter == p50 (ms)": {
+        "max": 0.174,
+        "median": 0.1649,
+        "min": 0.1561,
+        "runs": [
+          0.174,
+          0.1561,
+          0.1649
+        ]
+      },
+      "index: count of filter == p95 (ms)": {
+        "max": 0.4018,
+        "median": 0.2742,
+        "min": 0.2381,
+        "runs": [
+          0.4018,
+          0.2381,
+          0.2742
+        ]
+      },
+      "index: count of filter == p99 (ms)": {
+        "max": 7.4522,
+        "median": 0.7327,
+        "min": 0.418,
+        "runs": [
+          7.4522,
+          0.418,
+          0.7327
+        ]
+      },
+      "index: count of filter ==, records read": {
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "runs": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "index: filter == (100 records) p50 (ms)": {
+        "max": 1.5644,
+        "median": 1.1596,
+        "min": 1.0168,
+        "runs": [
+          1.5644,
+          1.0168,
+          1.1596
+        ]
+      },
+      "index: filter == (100 records) p95 (ms)": {
+        "max": 16.6792,
+        "median": 5.013400000000001,
+        "min": 3.7464,
+        "runs": [
+          16.6792,
+          3.7464,
+          5.013400000000001
+        ]
+      },
+      "index: filter == (100 records) p99 (ms)": {
+        "max": 60.7033,
+        "median": 52.6265,
+        "min": 24.8641,
+        "runs": [
+          60.7033,
+          52.6265,
+          24.8641
+        ]
+      },
+      "index: filter == (100 records), records read": {
+        "max": 100.0,
+        "median": 100.0,
+        "min": 100.0,
+        "runs": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "index: filter range (1% of records) p50 (ms)": {
+        "max": 0.932,
+        "median": 0.9065,
+        "min": 0.8896000000000001,
+        "runs": [
+          0.932,
+          0.8896000000000001,
+          0.9065
+        ]
+      },
+      "index: filter range (1% of records) p95 (ms)": {
+        "max": 5.2326,
+        "median": 4.8091,
+        "min": 1.7347,
+        "runs": [
+          5.2326,
+          4.8091,
+          1.7347
+        ]
+      },
+      "index: filter range (1% of records) p99 (ms)": {
+        "max": 55.8825,
+        "median": 35.0655,
+        "min": 5.3096000000000005,
+        "runs": [
+          55.8825,
+          35.0655,
+          5.3096000000000005
+        ]
+      },
+      "index: filter range (1% of records), records read": {
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "runs": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "index: top 10 by sort desc p50 (ms)": {
+        "max": 0.07540000000000001,
+        "median": 0.0668,
+        "min": 0.0649,
+        "runs": [
+          0.07540000000000001,
+          0.0668,
+          0.0649
+        ]
+      },
+      "index: top 10 by sort desc p95 (ms)": {
+        "max": 0.1821,
+        "median": 0.1305,
+        "min": 0.1207,
+        "runs": [
+          0.1207,
+          0.1821,
+          0.1305
+        ]
+      },
+      "index: top 10 by sort desc p99 (ms)": {
+        "max": 0.5881000000000001,
+        "median": 0.3878,
+        "min": 0.3713999999999999,
+        "runs": [
+          0.3878,
+          0.3713999999999999,
+          0.5881000000000001
+        ]
+      },
+      "index: top 10 by sort desc, records read": {
+        "max": 10.0,
+        "median": 10.0,
+        "min": 10.0,
+        "runs": [
+          10.0,
+          10.0,
+          10.0
+        ]
+      },
+      "load without index (s)": {
+        "max": 10.9565381,
+        "median": 9.8821889,
+        "min": 9.3525439,
+        "runs": [
+          9.8821889,
+          10.9565381,
+          9.3525439
+        ]
+      },
+      "no index: 10,000 records in one transaction (ms)": {
+        "max": 2002.4057000000005,
+        "median": 1847.228,
+        "min": 1411.6932,
+        "runs": [
+          1847.228,
+          2002.4057000000005,
+          1411.6932
+        ]
+      },
+      "no index: single-record commit p50 (ms)": {
+        "max": 5.2042,
+        "median": 5.1257,
+        "min": 4.9845999999999995,
+        "runs": [
+          5.1257,
+          4.9845999999999995,
+          5.2042
+        ]
+      },
+      "no index: single-record commit p95 (ms)": {
+        "max": 9.5702,
+        "median": 7.4051,
+        "min": 6.9113999999999995,
+        "runs": [
+          9.5702,
+          7.4051,
+          6.9113999999999995
+        ]
+      },
+      "no index: single-record commit p99 (ms)": {
+        "max": 49.647400000000005,
+        "median": 44.0814,
+        "min": 8.765600000000001,
+        "runs": [
+          44.0814,
+          49.647400000000005,
+          8.765600000000001
+        ]
+      },
+      "scan: count of filter == p50 (ms)": {
+        "max": 1284.3911,
+        "median": 768.0593,
+        "min": 690.0790999999999,
+        "runs": [
+          1284.3911,
+          690.0790999999999,
+          768.0593
+        ]
+      },
+      "scan: count of filter == p95 (ms)": {
+        "max": 1628.0343,
+        "median": 1259.5855,
+        "min": 889.4796,
+        "runs": [
+          1628.0343,
+          1259.5855,
+          889.4796
+        ]
+      },
+      "scan: count of filter == p99 (ms)": {
+        "max": 1688.2687999999998,
+        "median": 1650.1336,
+        "min": 897.3731,
+        "runs": [
+          1688.2687999999998,
+          1650.1336,
+          897.3731
+        ]
+      },
+      "scan: count of filter ==, records read": {
+        "max": 100000.0,
+        "median": 100000.0,
+        "min": 100000.0,
+        "runs": [
+          100000.0,
+          100000.0,
+          100000.0
+        ]
+      },
+      "scan: filter == (100 records) p50 (ms)": {
+        "max": 1298.6826,
+        "median": 745.4742,
+        "min": 742.1772,
+        "runs": [
+          1298.6826,
+          745.4742,
+          742.1772
+        ]
+      },
+      "scan: filter == (100 records) p95 (ms)": {
+        "max": 1649.2617,
+        "median": 1050.7358,
+        "min": 1008.0605,
+        "runs": [
+          1649.2617,
+          1050.7358,
+          1008.0605
+        ]
+      },
+      "scan: filter == (100 records) p99 (ms)": {
+        "max": 1811.6184,
+        "median": 1093.4712,
+        "min": 1016.6063,
+        "runs": [
+          1811.6184,
+          1093.4712,
+          1016.6063
+        ]
+      },
+      "scan: filter == (100 records), records read": {
+        "max": 100000.0,
+        "median": 100000.0,
+        "min": 100000.0,
+        "runs": [
+          100000.0,
+          100000.0,
+          100000.0
+        ]
+      },
+      "scan: filter range (1% of records) p50 (ms)": {
+        "max": 1479.4188,
+        "median": 834.9322999999999,
+        "min": 750.8683000000001,
+        "runs": [
+          1479.4188,
+          750.8683000000001,
+          834.9322999999999
+        ]
+      },
+      "scan: filter range (1% of records) p95 (ms)": {
+        "max": 1683.7143,
+        "median": 1226.2275,
+        "min": 875.8572999999999,
+        "runs": [
+          1683.7143,
+          875.8572999999999,
+          1226.2275
+        ]
+      },
+      "scan: filter range (1% of records) p99 (ms)": {
+        "max": 2193.9684,
+        "median": 1639.7321,
+        "min": 997.4279,
+        "runs": [
+          2193.9684,
+          997.4279,
+          1639.7321
+        ]
+      },
+      "scan: filter range (1% of records), records read": {
+        "max": 100000.0,
+        "median": 100000.0,
+        "min": 100000.0,
+        "runs": [
+          100000.0,
+          100000.0,
+          100000.0
+        ]
+      },
+      "scan: top 10 by sort desc p50 (ms)": {
+        "max": 1750.3267,
+        "median": 1645.4815,
+        "min": 1293.5591,
+        "runs": [
+          1750.3267,
+          1293.5591,
+          1645.4815
+        ]
+      },
+      "scan: top 10 by sort desc p95 (ms)": {
+        "max": 2160.2769999999996,
+        "median": 2067.3722,
+        "min": 1450.7641,
+        "runs": [
+          2160.2769999999996,
+          1450.7641,
+          2067.3722
+        ]
+      },
+      "scan: top 10 by sort desc p99 (ms)": {
+        "max": 2801.1254,
+        "median": 2314.0524,
+        "min": 1774.1573,
+        "runs": [
+          2801.1254,
+          1774.1573,
+          2314.0524
+        ]
+      },
+      "scan: top 10 by sort desc, records read": {
+        "max": 100000.0,
+        "median": 100000.0,
+        "min": 100000.0,
+        "runs": [
+          100000.0,
+          100000.0,
+          100000.0
+        ]
+      },
+      "with index: 10,000 records in one transaction (ms)": {
+        "max": 4052.106,
+        "median": 3774.6997,
+        "min": 3073.5245999999997,
+        "runs": [
+          4052.106,
+          3774.6997,
+          3073.5245999999997
+        ]
+      },
+      "with index: single-record commit p50 (ms)": {
+        "max": 5.8119,
+        "median": 5.6906,
+        "min": 5.1595,
+        "runs": [
+          5.6906,
+          5.1595,
+          5.8119
+        ]
+      },
+      "with index: single-record commit p95 (ms)": {
+        "max": 7.2663,
+        "median": 6.604900000000001,
+        "min": 6.2616,
+        "runs": [
+          6.604900000000001,
+          6.2616,
+          7.2663
+        ]
+      },
+      "with index: single-record commit p99 (ms)": {
+        "max": 33.97,
+        "median": 13.7816,
+        "min": 7.7154,
+        "runs": [
+          7.7154,
+          33.97,
+          13.7816
+        ]
+      }
+    },
+    "sqlite": {
+      "build index over existing records (s)": {
+        "max": 6.9249046,
+        "median": 6.1875671,
+        "min": 5.0026437,
+        "runs": [
+          6.9249046,
+          6.1875671,
+          5.0026437
+        ]
+      },
+      "disk size with index (MiB)": {
+        "max": 63.6204833984375,
+        "median": 63.6204833984375,
+        "min": 63.6204833984375,
+        "runs": [
+          63.6204833984375,
+          63.6204833984375,
+          63.6204833984375
+        ]
+      },
+      "disk size without index (MiB)": {
+        "max": 52.379302978515625,
+        "median": 52.379302978515625,
+        "min": 52.379302978515625,
+        "runs": [
+          52.379302978515625,
+          52.379302978515625,
+          52.379302978515625
+        ]
+      },
+      "index: count of filter == p50 (ms)": {
+        "max": 0.2948,
+        "median": 0.2924,
+        "min": 0.2837,
+        "runs": [
+          0.2924,
+          0.2948,
+          0.2837
+        ]
+      },
+      "index: count of filter == p95 (ms)": {
+        "max": 0.6266,
+        "median": 0.6222000000000001,
+        "min": 0.5056,
+        "runs": [
+          0.6266,
+          0.6222000000000001,
+          0.5056
+        ]
+      },
+      "index: count of filter == p99 (ms)": {
+        "max": 4.404800000000001,
+        "median": 3.5686,
+        "min": 2.181,
+        "runs": [
+          3.5686,
+          4.404800000000001,
+          2.181
+        ]
+      },
+      "index: count of filter ==, records read": {
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "runs": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "index: filter == (100 records) p50 (ms)": {
+        "max": 1.533,
+        "median": 1.5061,
+        "min": 1.4451,
+        "runs": [
+          1.533,
+          1.5061,
+          1.4451
+        ]
+      },
+      "index: filter == (100 records) p95 (ms)": {
+        "max": 25.6149,
+        "median": 8.3813,
+        "min": 8.241999999999999,
+        "runs": [
+          8.241999999999999,
+          25.6149,
+          8.3813
+        ]
+      },
+      "index: filter == (100 records) p99 (ms)": {
+        "max": 70.2424,
+        "median": 33.9406,
+        "min": 18.1311,
+        "runs": [
+          18.1311,
+          70.2424,
+          33.9406
+        ]
+      },
+      "index: filter == (100 records), records read": {
+        "max": 100.0,
+        "median": 100.0,
+        "min": 100.0,
+        "runs": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "index: filter range (1% of records) p50 (ms)": {
+        "max": 1.45,
+        "median": 1.4054,
+        "min": 1.3827,
+        "runs": [
+          1.4054,
+          1.45,
+          1.3827
+        ]
+      },
+      "index: filter range (1% of records) p95 (ms)": {
+        "max": 6.3941,
+        "median": 5.0242,
+        "min": 4.9351,
+        "runs": [
+          5.0242,
+          4.9351,
+          6.3941
+        ]
+      },
+      "index: filter range (1% of records) p99 (ms)": {
+        "max": 52.5553,
+        "median": 39.9403,
+        "min": 38.297,
+        "runs": [
+          39.9403,
+          52.5553,
+          38.297
+        ]
+      },
+      "index: filter range (1% of records), records read": {
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "runs": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "index: top 10 by sort desc p50 (ms)": {
+        "max": 0.1901,
+        "median": 0.1773,
+        "min": 0.17049999999999998,
+        "runs": [
+          0.17049999999999998,
+          0.1901,
+          0.1773
+        ]
+      },
+      "index: top 10 by sort desc p95 (ms)": {
+        "max": 0.522,
+        "median": 0.3932,
+        "min": 0.297,
+        "runs": [
+          0.522,
+          0.3932,
+          0.297
+        ]
+      },
+      "index: top 10 by sort desc p99 (ms)": {
+        "max": 2.1318,
+        "median": 1.9434,
+        "min": 1.6893,
+        "runs": [
+          1.6893,
+          1.9434,
+          2.1318
+        ]
+      },
+      "index: top 10 by sort desc, records read": {
+        "max": 10.0,
+        "median": 10.0,
+        "min": 10.0,
+        "runs": [
+          10.0,
+          10.0,
+          10.0
+        ]
+      },
+      "load without index (s)": {
+        "max": 16.8282439,
+        "median": 12.5226105,
+        "min": 12.292037,
+        "runs": [
+          12.5226105,
+          16.8282439,
+          12.292037
+        ]
+      },
+      "no index: 10,000 records in one transaction (ms)": {
+        "max": 2686.1061,
+        "median": 2283.5673,
+        "min": 2007.4687,
+        "runs": [
+          2007.4687,
+          2686.1061,
+          2283.5673
+        ]
+      },
+      "no index: single-record commit p50 (ms)": {
+        "max": 3.4298,
+        "median": 2.9207,
+        "min": 2.8421000000000003,
+        "runs": [
+          2.9207,
+          2.8421000000000003,
+          3.4298
+        ]
+      },
+      "no index: single-record commit p95 (ms)": {
+        "max": 5.0296,
+        "median": 4.4345,
+        "min": 3.6709,
+        "runs": [
+          4.4345,
+          3.6709,
+          5.0296
+        ]
+      },
+      "no index: single-record commit p99 (ms)": {
+        "max": 39.1496,
+        "median": 14.8808,
+        "min": 4.5771,
+        "runs": [
+          39.1496,
+          4.5771,
+          14.8808
+        ]
+      },
+      "scan: count of filter == p50 (ms)": {
+        "max": 613.6134,
+        "median": 533.538,
+        "min": 455.6043,
+        "runs": [
+          455.6043,
+          533.538,
+          613.6134
+        ]
+      },
+      "scan: count of filter == p95 (ms)": {
+        "max": 763.5889,
+        "median": 723.4516,
+        "min": 665.7723,
+        "runs": [
+          665.7723,
+          723.4516,
+          763.5889
+        ]
+      },
+      "scan: count of filter == p99 (ms)": {
+        "max": 897.6398,
+        "median": 860.4005999999999,
+        "min": 847.0254,
+        "runs": [
+          847.0254,
+          897.6398,
+          860.4005999999999
+        ]
+      },
+      "scan: count of filter ==, records read": {
+        "max": 100000.0,
+        "median": 100000.0,
+        "min": 100000.0,
+        "runs": [
+          100000.0,
+          100000.0,
+          100000.0
+        ]
+      },
+      "scan: filter == (100 records) p50 (ms)": {
+        "max": 579.3252,
+        "median": 575.7503,
+        "min": 444.6064,
+        "runs": [
+          444.6064,
+          575.7503,
+          579.3252
+        ]
+      },
+      "scan: filter == (100 records) p95 (ms)": {
+        "max": 886.435,
+        "median": 822.0777,
+        "min": 676.6332000000001,
+        "runs": [
+          676.6332000000001,
+          886.435,
+          822.0777
+        ]
+      },
+      "scan: filter == (100 records) p99 (ms)": {
+        "max": 897.0654999999999,
+        "median": 842.6767,
+        "min": 807.2966,
+        "runs": [
+          807.2966,
+          897.0654999999999,
+          842.6767
+        ]
+      },
+      "scan: filter == (100 records), records read": {
+        "max": 100000.0,
+        "median": 100000.0,
+        "min": 100000.0,
+        "runs": [
+          100000.0,
+          100000.0,
+          100000.0
+        ]
+      },
+      "scan: filter range (1% of records) p50 (ms)": {
+        "max": 456.2524,
+        "median": 443.0344,
+        "min": 439.6756,
+        "runs": [
+          439.6756,
+          443.0344,
+          456.2524
+        ]
+      },
+      "scan: filter range (1% of records) p95 (ms)": {
+        "max": 746.0251,
+        "median": 603.2039,
+        "min": 603.0204,
+        "runs": [
+          746.0251,
+          603.0204,
+          603.2039
+        ]
+      },
+      "scan: filter range (1% of records) p99 (ms)": {
+        "max": 899.1226,
+        "median": 688.9326,
+        "min": 687.1304,
+        "runs": [
+          899.1226,
+          687.1304,
+          688.9326
+        ]
+      },
+      "scan: filter range (1% of records), records read": {
+        "max": 100000.0,
+        "median": 100000.0,
+        "min": 100000.0,
+        "runs": [
+          100000.0,
+          100000.0,
+          100000.0
+        ]
+      },
+      "scan: top 10 by sort desc p50 (ms)": {
+        "max": 1152.0359,
+        "median": 955.6834,
+        "min": 932.0745,
+        "runs": [
+          1152.0359,
+          955.6834,
+          932.0745
+        ]
+      },
+      "scan: top 10 by sort desc p95 (ms)": {
+        "max": 1624.5972,
+        "median": 1420.2659,
+        "min": 1005.8384,
+        "runs": [
+          1624.5972,
+          1005.8384,
+          1420.2659
+        ]
+      },
+      "scan: top 10 by sort desc p99 (ms)": {
+        "max": 2159.9216,
+        "median": 1847.9563,
+        "min": 1055.9807,
+        "runs": [
+          2159.9216,
+          1055.9807,
+          1847.9563
+        ]
+      },
+      "scan: top 10 by sort desc, records read": {
+        "max": 100000.0,
+        "median": 100000.0,
+        "min": 100000.0,
+        "runs": [
+          100000.0,
+          100000.0,
+          100000.0
+        ]
+      },
+      "with index: 10,000 records in one transaction (ms)": {
+        "max": 3721.4768,
+        "median": 2645.6779,
+        "min": 2512.6881000000003,
+        "runs": [
+          3721.4768,
+          2645.6779,
+          2512.6881000000003
+        ]
+      },
+      "with index: single-record commit p50 (ms)": {
+        "max": 3.3904,
+        "median": 2.9377,
+        "min": 2.9291,
+        "runs": [
+          3.3904,
+          2.9377,
+          2.9291
+        ]
+      },
+      "with index: single-record commit p95 (ms)": {
+        "max": 6.8335,
+        "median": 4.3267,
+        "min": 4.2391,
+        "runs": [
+          4.3267,
+          4.2391,
+          6.8335
+        ]
+      },
+      "with index: single-record commit p99 (ms)": {
+        "max": 13.4158,
+        "median": 5.2579,
+        "min": 5.0169999999999995,
+        "runs": [
+          5.2579,
+          5.0169999999999995,
+          13.4158
+        ]
+      }
+    }
+  },
+  "tool": "driply-bench",
+  "version": "0.2.0-alpha"
+}

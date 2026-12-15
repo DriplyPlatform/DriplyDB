@@ -6,7 +6,8 @@
 #![forbid(unsafe_code)]
 
 use driply_core::{
-    now_ms, BackendKind, Db, Encryption, Error, Options, Read, Result, StateRead, StreamRead, Task, TaskStatus, Value,
+    now_ms, BackendKind, Db, Encryption, Error, IndexInfo, IndexOptions, Options, Read, Result, StateRead, StreamRead,
+    Task, TaskStatus, Value,
 };
 use driply_memory::{ContextRequest, Kind, MemoryRecord};
 use driply_ql::{ExecOptions, Params};
@@ -47,6 +48,18 @@ records
   scan <collection> [limit]
   query <driplyql> [name=value ...]      e.g. query 'from people | filter age > $min' min=21
   explain <driplyql> [name=value ...]
+
+indexes (one field each; they make `filter` and `sort ... | limit` on that field fast)
+  index create <collection> <name> <field> [--reveal-values]
+                                         declare and build. In an ENCRYPTED database the
+                                         indexed field's values are stored unencrypted
+                                         (inside storage keys) and --reveal-values is
+                                         required to accept that
+  index build <collection> <name>        finish a build that was interrupted
+  index drop <collection> <name>
+  index list [collection]
+  index verify                           check every index against its records; exit
+                                         status 1 if one does not match
 
 events
   append <stream> <event-id> <value>     idempotent on event-id
@@ -197,6 +210,53 @@ fn run(db: &Db, cmd: &str, args: &[&str]) -> Result<Outcome> {
             let query = driply_ql::parse(text)?;
             let plan = driply_ql::explain(&db.read()?, &query, &query_params(rest)?, &ExecOptions::default())?;
             return Ok(Outcome::Text(plan));
+        }
+
+        ("index", ["create", c, name, field, rest @ ..]) if matches!(rest, [] | ["--reveal-values"]) => {
+            let options = IndexOptions { reveal_values_in_encrypted_file: !rest.is_empty() };
+            db.create_index(c, name, field, &options)?;
+            json!({ "created": name, "collection": c, "field": field, "state": "ready" })
+        }
+        ("index", ["build", c, name]) => {
+            db.build_index(c, name)?;
+            json!({ "built": name, "collection": c, "state": "ready" })
+        }
+        ("index", ["drop", c, name]) => json!({ "dropped": db.drop_index(c, name)? }),
+        ("index", ["list", ..]) if args.len() <= 2 => {
+            let r = db.read()?;
+            let collections = match opt(1) {
+                Some(c) => vec![c.to_string()],
+                None => r.collections()?,
+            };
+            let mut all: Vec<IndexInfo> = Vec::new();
+            for c in &collections {
+                all.extend(driply_core::IndexRead::indexes(&r, c)?);
+            }
+            Json::Array(
+                all.iter()
+                    .map(|i| json!({ "collection": i.collection, "name": i.name, "field": i.field, "state": i.state.as_str() }))
+                    .collect(),
+            )
+        }
+        ("index", ["verify"]) => {
+            let checks = db.verify_indexes()?;
+            if let Some(bad) = checks.iter().find(|c| !c.is_consistent()) {
+                return Err(Error::corrupt(format!(
+                    "index {}.{} does not match its records: {} records without their entry, {} entries without their record ({}). Drop it and create it again",
+                    bad.collection,
+                    bad.name,
+                    bad.missing,
+                    bad.stale,
+                    bad.examples.join("; ")
+                )));
+            }
+            json!({
+                "consistent": true,
+                "indexes": checks.iter().map(|c| json!({
+                    "collection": c.collection, "name": c.name, "state": c.state.as_str(),
+                    "records": c.records, "entries": c.entries,
+                })).collect::<Vec<_>>(),
+            })
         }
 
         ("append", [s, id, v]) => {

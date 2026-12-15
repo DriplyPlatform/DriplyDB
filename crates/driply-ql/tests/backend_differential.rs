@@ -47,6 +47,7 @@ fn redb_and_sqlite_agree_on_random_queries() {
             total.empty += s.empty;
             total.errors += s.errors;
             total.metamorphic += s.metamorphic;
+            total.index_plans += s.index_plans;
         }
     }
     // A comparison of empty answers or of errors alone proves little: require a real
@@ -57,6 +58,8 @@ fn redb_and_sqlite_agree_on_random_queries() {
     assert!(t.nonempty * 3 > t.queries, "only {} of {} queries returned rows ({t:?})", t.nonempty, t.queries);
     assert!(t.errors * 10 > t.queries, "only {} of {} queries failed ({t:?})", t.errors, t.queries);
     assert!(t.empty > 0 && t.metamorphic * 4 > t.queries, "weak coverage: {t:?}");
+    // The indexed databases must really answer through indexes, or the comparison is empty.
+    assert!(t.index_plans * 20 > t.queries, "only {} of {} queries used an index ({t:?})", t.index_plans, t.queries);
     assert!(in_write_txn * 10 > inputs, "only {in_write_txn} of {inputs} inputs queried inside a write transaction");
 }
 

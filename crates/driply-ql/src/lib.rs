@@ -28,11 +28,12 @@ mod parser;
 
 pub use parser::parse;
 
-use driply_core::{Read, Record};
+use driply_core::{IndexEntry, IndexInfo, IndexKind, IndexOp, IndexRange, IndexRead, IndexState, Read, Record};
 use driply_types::{Error, Result, Value};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +153,28 @@ enum Access {
     /// `filter id == "..."` first: one key lookup, no scan.
     Point(String),
     Scan,
+    /// Read through a secondary index instead of scanning the collection.
+    Index(IndexPlan),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct IndexPlan {
+    name: String,
+    field: String,
+    /// The part of the index the covered filters select.
+    range: IndexRange,
+    /// Positions in `pushed` of the filters the range stands for.
+    covered: Vec<usize>,
+    /// `sort field | limit n` right after the filters: read in index order
+    /// (descending when the flag is set) and stop after `n` matches.
+    ordered: Option<(bool, u64)>,
+}
+
+impl IndexPlan {
+    /// The answer to `count` is the number of index entries: no record is read.
+    fn counts_entries(&self, plan: &Plan) -> bool {
+        plan.count_while_reading && self.covered.len() == plan.pushed.len() && self.range.is_exact()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -166,6 +189,8 @@ struct Plan {
     count_while_reading: bool,
     /// Remaining stages, applied in memory in order.
     rest: Vec<Op>,
+    /// Why an index that looked usable was not used, for `explain`.
+    notes: Vec<String>,
 }
 
 fn bind(param: &Param, params: &Params) -> Result<Value> {
@@ -257,7 +282,133 @@ fn plan(query: &Query, params: &Params, opts: &ExecOptions) -> Result<Plan> {
         _ => None,
     };
     let count_while_reading = matches!(rest.first(), Some(Op::Count));
-    Ok(Plan { collection: query.collection.clone(), access, pushed, stop_after, count_while_reading, rest })
+    Ok(Plan {
+        collection: query.collection.clone(),
+        access,
+        pushed,
+        stop_after,
+        count_while_reading,
+        rest,
+        notes: Vec::new(),
+    })
+}
+
+/// Replace a scan by an index read where the answer is certain to be the same.
+///
+/// The scan is the definition of the result, including its errors: a filter that
+/// meets a field of another type fails the query. An index read skips records, so
+/// it is only chosen when no skipped record could have failed a filter:
+/// * the filter turned into an index range must come after nothing but filters that
+///   cannot fail (on `id` or `_version`, against `null`, or on an indexed field);
+/// * a filter on an indexed field cannot fail when the index shows that the field
+///   holds only values of the compared type, null, or nothing. That is checked here
+///   with two bounded reads, so the choice is made per execution.
+///
+/// Choice when several indexes qualify: a sorted read of the sort field's own range,
+/// then the first equality filter, then the first range filter, then a sorted read
+/// of the whole index for `sort | limit`. There are no statistics.
+fn choose_index<T: Read + ?Sized>(tx: &T, plan: &mut Plan) -> Result<()> {
+    if plan.access != Access::Scan || plan.stop_after == Some(0) {
+        return Ok(());
+    }
+    let ready: Vec<IndexInfo> =
+        tx.indexes(&plan.collection)?.into_iter().filter(|i| i.state == IndexState::Ready).collect();
+    if ready.is_empty() {
+        return Ok(());
+    }
+    struct Candidate {
+        name: String,
+        field: String,
+        range: IndexRange,
+        covered: Vec<usize>,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut all_safe = true;
+    for (i, p) in plan.pushed.iter().enumerate() {
+        if matches!(p.field.as_str(), "id" | "_version") {
+            continue; // type-checked when the query was planned
+        }
+        let index = ready.iter().find(|x| x.field == p.field);
+        if !matches!(p.rhs, Value::Null) {
+            // Can fail on a record holding another type, unless an index rules that out.
+            let clean = match index {
+                None => false,
+                Some(ix) => match tx.open_index(&plan.collection, &ix.name)? {
+                    Some(h) => tx.index_holds_only(&h, IndexKind::of(Some(&p.rhs)))?,
+                    None => false,
+                },
+            };
+            if !clean {
+                if let Some(ix) = index {
+                    plan.notes.push(format!(
+                        "index {} not used for `{} {} {}`: some record holds a {} of another type, which the scan must report",
+                        ix.name,
+                        p.field,
+                        p.op.symbol(),
+                        show(&p.rhs),
+                        p.field
+                    ));
+                }
+                all_safe = false;
+                break;
+            }
+        }
+        let Some(ix) = index else { continue };
+        let op = match p.op {
+            Cmp::Eq => IndexOp::Eq,
+            Cmp::Ne => IndexOp::Ne,
+            Cmp::Gt => IndexOp::Gt,
+            Cmp::Ge => IndexOp::Ge,
+            Cmp::Lt => IndexOp::Lt,
+            Cmp::Le => IndexOp::Le,
+        };
+        let Some(range) = IndexRange::for_filter(op, &p.rhs) else { continue };
+        match candidates.iter_mut().find(|c| c.name == ix.name) {
+            Some(c) => {
+                c.range = c.range.intersect(&range);
+                c.covered.push(i);
+            }
+            None => {
+                candidates.push(Candidate { name: ix.name.clone(), field: ix.field.clone(), range, covered: vec![i] })
+            }
+        }
+    }
+    // `sort f | limit n` directly after the filters can stop early in index order, but
+    // only if no filter can fail on a record the early stop never reads.
+    let sorted = match (plan.rest.first(), plan.rest.get(1)) {
+        (Some(Op::Sort { field, descending }), Some(Op::Limit(n))) if all_safe => {
+            ready.iter().find(|x| &x.field == field).map(|ix| (ix, *descending, *n))
+        }
+        _ => None,
+    };
+    let chosen = if let Some(pos) = sorted.and_then(|(ix, ..)| candidates.iter().position(|c| c.name == ix.name)) {
+        let c = candidates.swap_remove(pos);
+        let (_, descending, n) = sorted.expect("checked above");
+        Some(IndexPlan {
+            name: c.name,
+            field: c.field,
+            range: c.range,
+            covered: c.covered,
+            ordered: Some((descending, n)),
+        })
+    } else if let Some(pos) =
+        candidates.iter().position(|c| c.range.is_single_value()).or(if candidates.is_empty() { None } else { Some(0) })
+    {
+        let c = candidates.swap_remove(pos);
+        Some(IndexPlan { name: c.name, field: c.field, range: c.range, covered: c.covered, ordered: None })
+    } else {
+        sorted.map(|(ix, descending, n)| IndexPlan {
+            name: ix.name.clone(),
+            field: ix.field.clone(),
+            range: IndexRange::all(),
+            covered: Vec::new(),
+            ordered: Some((descending, n)),
+        })
+    };
+    if let Some(ip) = chosen {
+        plan.access = Access::Index(ip);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -347,65 +498,228 @@ fn check_deadline(opts: &ExecOptions) -> Result<()> {
     }
 }
 
-/// Execute a parsed query against a read or write transaction.
-pub fn execute<T: Read + ?Sized>(tx: &T, query: &Query, params: &Params, opts: &ExecOptions) -> Result<Output> {
-    let plan = plan(query, params, opts)?;
-    check_deadline(opts)?;
-    let mut rows: Vec<Row> = Vec::new();
-    let (mut scanned, mut matched) = (0u64, 0u64);
+/// Rows kept so far, and how much was read to find them.
+struct Collector<'p> {
+    plan: &'p Plan,
+    rows: Vec<Row>,
+    matched: u64,
+    scanned: u64,
+}
 
-    let mut accept = |row: Row, rows: &mut Vec<Row>| -> Result<bool> {
-        for p in &plan.pushed {
+impl Collector<'_> {
+    /// Apply the leading filters to one record that was read.
+    fn accept(&mut self, row: Row) -> Result<()> {
+        self.scanned += 1;
+        for p in &self.plan.pushed {
             if !matches(&row, p)? {
-                return Ok(false);
+                return Ok(());
             }
         }
-        matched += 1;
-        if !plan.count_while_reading {
-            rows.push(row);
+        self.matched += 1;
+        if !self.plan.count_while_reading {
+            self.rows.push(row);
         }
-        Ok(plan.stop_after.is_some_and(|n| matched >= n))
+        Ok(())
+    }
+}
+
+fn sort_rows(rows: Vec<Row>, by: &str, descending: bool) -> Vec<Row> {
+    let mut keyed: Vec<(Option<Value>, Row)> = rows.into_iter().map(|r| (field(&r, by), r)).collect();
+    keyed.sort_by(|(ka, ra), (kb, rb)| {
+        let primary = sort_cmp(ka, kb);
+        let primary = if descending { primary.reverse() } else { primary };
+        primary.then_with(|| ra.id.cmp(&rb.id))
+    });
+    keyed.into_iter().map(|(_, r)| r).collect()
+}
+
+fn read_scan<'p, T: Read + ?Sized>(tx: &T, plan: &'p Plan, opts: &ExecOptions) -> Result<Collector<'p>> {
+    let mut c = Collector { plan, rows: Vec::new(), matched: 0, scanned: 0 };
+    if plan.stop_after == Some(0) {
+        return Ok(c);
+    }
+    let mut after: Option<String> = None;
+    loop {
+        check_deadline(opts)?;
+        // Ask for one row beyond the bound so "exactly at the bound" still succeeds.
+        let room = (opts.max_scan_rows as u64 + 1).saturating_sub(c.scanned);
+        let page = tx.scan(&plan.collection, after.as_deref(), room.min(1000) as usize)?;
+        let Some(last) = page.last() else { break };
+        after = Some(last.id.clone());
+        let full_page = page.len() == 1000;
+        for rec in page {
+            if c.scanned + 1 > opts.max_scan_rows as u64 {
+                return Err(Error::QuotaExhausted(format!(
+                    "query would read more than {} records; narrow it, add a leading `limit`, or raise max_scan_rows",
+                    opts.max_scan_rows
+                )));
+            }
+            c.accept(to_row(rec))?;
+            if plan.stop_after.is_some_and(|n| c.matched >= n) {
+                return Ok(c);
+            }
+        }
+        if !full_page {
+            break;
+        }
+    }
+    Ok(c)
+}
+
+/// Read through an index. `None` means the read would pass `max_scan_rows` index
+/// entries: the caller then runs the scan, which gives the answer or the error the
+/// query has without an index.
+fn read_index<'p, T: Read + ?Sized>(
+    tx: &T,
+    plan: &'p Plan,
+    ip: &IndexPlan,
+    opts: &ExecOptions,
+) -> Result<Option<Collector<'p>>> {
+    let Some(index) = tx.open_index(&plan.collection, &ip.name)? else { return Ok(None) };
+    let max = opts.max_scan_rows as u64;
+    let mut c = Collector { plan, rows: Vec::new(), matched: 0, scanned: 0 };
+    let mut entries = 0u64;
+    // One page of index entries, counted against the bound.
+    let mut page = |range: &IndexRange, after: Option<&[u8]>, want: u64| -> Result<Option<Vec<IndexEntry>>> {
+        check_deadline(opts)?;
+        let room = (max + 1).saturating_sub(entries).min(want);
+        let got = tx.index_entries(&index, range, after, room as usize, false)?;
+        entries += got.len() as u64;
+        Ok((entries <= max).then_some(got))
+    };
+    let fetch = |id: &str| -> Result<Row> {
+        match tx.get(&plan.collection, id)? {
+            Some(rec) => Ok(to_row(rec)),
+            None => Err(Error::corrupt(format!(
+                "index {} of {} points at record {id:?}, which does not exist; check the index with verify",
+                ip.name, plan.collection
+            ))),
+        }
     };
 
-    match &plan.access {
-        Access::Point(id) => {
-            // An ID that could never be stored simply matches nothing.
-            if driply_types::validate_id("record id", id).is_ok() {
-                if let Some(rec) = tx.get(&plan.collection, id)? {
-                    scanned = 1;
-                    accept(to_row(rec), &mut rows)?;
-                }
-            }
-        }
-        Access::Scan if plan.stop_after == Some(0) => {}
-        Access::Scan => {
-            let mut after: Option<String> = None;
-            'scan: loop {
-                check_deadline(opts)?;
-                // Ask for one row beyond the bound so "exactly at the bound" still succeeds.
-                let room = (opts.max_scan_rows as u64 + 1).saturating_sub(scanned);
-                let page = tx.scan(&plan.collection, after.as_deref(), room.min(1000) as usize)?;
-                let Some(last) = page.last() else { break };
-                after = Some(last.id.clone());
-                let full_page = page.len() == 1000;
-                for rec in page {
-                    scanned += 1;
-                    if scanned > opts.max_scan_rows as u64 {
-                        return Err(Error::QuotaExhausted(format!(
-                            "query would read more than {} records; narrow it, add a leading `limit`, or raise max_scan_rows",
-                            opts.max_scan_rows
-                        )));
-                    }
-                    if accept(to_row(rec), &mut rows)? {
-                        break 'scan;
-                    }
-                }
-                if !full_page {
-                    break;
-                }
+    if ip.counts_entries(plan) {
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let Some(p) = page(&ip.range, after.as_deref(), 1000)? else { return Ok(None) };
+            c.matched += p.len() as u64;
+            match p.last() {
+                Some(last) if p.len() == 1000 => after = Some(last.key.clone()),
+                _ => return Ok(Some(c)),
             }
         }
     }
+
+    if let Some((descending, n)) = ip.ordered {
+        // Walk the distinct values in sort order. Inside one value the entries are in id
+        // order, which is the tie-break `sort` uses in both directions.
+        let mut range = ip.range.clone();
+        while c.matched < n {
+            check_deadline(opts)?;
+            let peek = tx.index_entries(&index, &range, None, 1, descending)?;
+            let Some(first) = peek.first() else { break };
+            let value_key = first.value_key().to_vec();
+            let group = range.only_value(&value_key);
+            // Long strings share an entry prefix: those rows are ordered here instead.
+            let mut unordered: Option<Vec<Row>> = first.is_truncated().then(Vec::new);
+            let mut after: Option<Vec<u8>> = None;
+            'group: loop {
+                // Ask for no more entries than rows still wanted, so a small `limit` stays
+                // inside a small read bound.
+                let want = if unordered.is_some() { 256 } else { (n - c.matched).min(256) };
+                let Some(p) = page(&group, after.as_deref(), want)? else { return Ok(None) };
+                for e in &p {
+                    let row = fetch(&e.id)?;
+                    match &mut unordered {
+                        Some(rows) => rows.push(row),
+                        None => {
+                            c.accept(row)?;
+                            if c.matched >= n {
+                                break 'group;
+                            }
+                        }
+                    }
+                }
+                match p.last() {
+                    Some(last) if p.len() as u64 == want => after = Some(last.key.clone()),
+                    _ => break,
+                }
+            }
+            for row in sort_rows(unordered.unwrap_or_default(), &ip.field, descending) {
+                if c.matched >= n {
+                    break;
+                }
+                c.accept(row)?;
+            }
+            range = if descending { range.below_value(&value_key) } else { range.above_value(&value_key) };
+        }
+        return Ok(Some(c));
+    }
+
+    // Filter only. The scan returns rows in id order, so this must too. Entries of one
+    // value already are; a range of values is collected and put in id order first.
+    let mut after: Option<Vec<u8>> = None;
+    let mut ids: Vec<String> = Vec::new();
+    loop {
+        // With a `limit` on one value, ask for no more entries than rows still wanted.
+        let want = match plan.stop_after {
+            Some(n) if ip.range.is_single_value() => n.saturating_sub(c.matched).clamp(1, 1000),
+            _ => 1000,
+        };
+        let Some(p) = page(&ip.range, after.as_deref(), want)? else { return Ok(None) };
+        let more = p.len() as u64 == want;
+        after = p.last().map(|e| e.key.clone());
+        if ip.range.is_single_value() {
+            for e in &p {
+                c.accept(fetch(&e.id)?)?;
+                if plan.stop_after.is_some_and(|n| c.matched >= n) {
+                    return Ok(Some(c));
+                }
+            }
+        } else {
+            ids.extend(p.into_iter().map(|e| e.id));
+        }
+        if !more {
+            break;
+        }
+    }
+    ids.sort();
+    for (i, id) in ids.iter().enumerate() {
+        if i % 1000 == 0 {
+            check_deadline(opts)?;
+        }
+        c.accept(fetch(id)?)?;
+        if plan.stop_after.is_some_and(|n| c.matched >= n) {
+            break;
+        }
+    }
+    Ok(Some(c))
+}
+
+/// Execute a parsed query against a read or write transaction.
+pub fn execute<T: Read + ?Sized>(tx: &T, query: &Query, params: &Params, opts: &ExecOptions) -> Result<Output> {
+    let mut plan = plan(query, params, opts)?;
+    check_deadline(opts)?;
+    choose_index(tx, &mut plan)?;
+    let plan = &plan;
+
+    let read = match &plan.access {
+        Access::Point(id) => {
+            let mut c = Collector { plan, rows: Vec::new(), matched: 0, scanned: 0 };
+            // An ID that could never be stored simply matches nothing.
+            if driply_types::validate_id("record id", id).is_ok() {
+                if let Some(rec) = tx.get(&plan.collection, id)? {
+                    c.accept(to_row(rec))?;
+                }
+            }
+            c
+        }
+        Access::Scan => read_scan(tx, plan, opts)?,
+        Access::Index(ip) => match read_index(tx, plan, ip, opts)? {
+            Some(c) => c,
+            None => read_scan(tx, plan, opts)?,
+        },
+    };
+    let Collector { mut rows, matched, scanned, .. } = read;
 
     let mut count = None;
     for op in &plan.rest {
@@ -425,15 +739,7 @@ pub fn execute<T: Read + ?Sized>(tx: &T, query: &Query, params: &Params, opts: &
                     row.fields.retain(|k, _| fields.iter().any(|f| f == k));
                 }
             }
-            Op::Sort { field: f, descending } => {
-                let mut keyed: Vec<(Option<Value>, Row)> = rows.into_iter().map(|r| (field(&r, f), r)).collect();
-                keyed.sort_by(|(ka, ra), (kb, rb)| {
-                    let primary = sort_cmp(ka, kb);
-                    let primary = if *descending { primary.reverse() } else { primary };
-                    primary.then_with(|| ra.id.cmp(&rb.id))
-                });
-                rows = keyed.into_iter().map(|(_, r)| r).collect();
-            }
+            Op::Sort { field: f, descending } => rows = sort_rows(rows, f, *descending),
             Op::Limit(n) => rows.truncate(usize::try_from(*n).unwrap_or(usize::MAX)),
             Op::Count => {
                 count = Some(if plan.count_while_reading { matched } else { rows.len() as u64 });
@@ -449,6 +755,57 @@ pub fn run<T: Read + ?Sized>(tx: &T, text: &str, params: &Params, opts: &ExecOpt
     execute(tx, &parse(text)?, params, opts)
 }
 
+/// Remembers parsed queries by their text, so a query run many times is tokenized and
+/// parsed once. Parameters are bound, and the access path (scan, point lookup or
+/// index) is chosen, on every run: that choice depends on the parameter values and on
+/// what the indexes hold at that moment, so it is not cached.
+///
+/// Holds at most `capacity` queries; when full it is emptied and starts again.
+pub struct PlanCache {
+    parsed: Mutex<HashMap<String, Arc<Query>>>,
+    capacity: usize,
+}
+
+impl PlanCache {
+    pub fn new(capacity: usize) -> PlanCache {
+        PlanCache { parsed: Mutex::new(HashMap::new()), capacity: capacity.max(1) }
+    }
+
+    /// The parsed form of `text`, from the cache when it was parsed before. Text that
+    /// does not parse is not remembered.
+    pub fn parse(&self, text: &str) -> Result<Arc<Query>> {
+        if let Some(q) = self.parsed.lock().ok().and_then(|m| m.get(text).cloned()) {
+            return Ok(q);
+        }
+        let query = Arc::new(parse(text)?);
+        if let Ok(mut m) = self.parsed.lock() {
+            if m.len() >= self.capacity {
+                m.clear();
+            }
+            m.insert(text.to_string(), query.clone());
+        }
+        Ok(query)
+    }
+
+    pub fn run<T: Read + ?Sized>(&self, tx: &T, text: &str, params: &Params, opts: &ExecOptions) -> Result<Output> {
+        execute(tx, &*self.parse(text)?, params, opts)
+    }
+
+    pub fn len(&self) -> usize {
+        self.parsed.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Default for PlanCache {
+    fn default() -> Self {
+        PlanCache::new(256)
+    }
+}
+
 fn show(v: &Value) -> String {
     match v {
         Value::Null => "null".into(),
@@ -462,7 +819,8 @@ fn show(v: &Value) -> String {
 /// Describe how a query would run, without running it. The output is the actual
 /// plan the executor uses plus a worst-case read bound.
 pub fn explain<T: Read + ?Sized>(tx: &T, query: &Query, params: &Params, opts: &ExecOptions) -> Result<String> {
-    let plan = plan(query, params, opts)?;
+    let mut plan = plan(query, params, opts)?;
+    choose_index(tx, &mut plan)?;
     let exists = tx.collection_exists(&plan.collection)?;
     let mut out = String::new();
     let _ =
@@ -477,7 +835,43 @@ pub fn explain<T: Read + ?Sized>(tx: &T, query: &Query, params: &Params, opts: &
             let _ = writeln!(out, "access: ordered scan by id, bounded at {} records", opts.max_scan_rows);
             opts.max_scan_rows as u64
         }
+        Access::Index(ip) => {
+            let _ = writeln!(
+                out,
+                "access: index {} on field {}, bounded at {} index entries",
+                ip.name, ip.field, opts.max_scan_rows
+            );
+            for &i in &ip.covered {
+                let p = &plan.pushed[i];
+                let _ = writeln!(out, "  index range from: filter {} {} {}", p.field, p.op.symbol(), show(&p.rhs));
+            }
+            if ip.covered.is_empty() {
+                let _ = writeln!(out, "  index range: the whole index");
+            }
+            let _ = if ip.counts_entries(&plan) {
+                writeln!(out, "  count index entries; no record is read")
+            } else if let Some((descending, n)) = ip.ordered {
+                writeln!(
+                    out,
+                    "  read records in index order ({}), stop after {n} matching records",
+                    if descending { "desc" } else { "asc" }
+                )
+            } else if ip.range.is_single_value() {
+                writeln!(out, "  read the matching records, which the index lists in id order")
+            } else {
+                writeln!(out, "  collect matching ids from the index, then read those records in id order")
+            };
+            let _ = writeln!(out, "  if the bound is passed, run the ordered scan by id instead");
+            if ip.counts_entries(&plan) {
+                0
+            } else {
+                opts.max_scan_rows as u64
+            }
+        }
     };
+    for note in &plan.notes {
+        let _ = writeln!(out, "note: {note}");
+    }
     for p in &plan.pushed {
         let _ = writeln!(out, "  while reading: filter {} {} {}", p.field, p.op.symbol(), show(&p.rhs));
     }
