@@ -826,6 +826,7 @@ name = "driply-memory"
 version = "0.2.0-alpha"
 dependencies = [
  "driply-core",
+ "driply-search",
  "driply-types",
 ]
 
