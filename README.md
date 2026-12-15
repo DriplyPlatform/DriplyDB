@@ -22,7 +22,8 @@ cargo build --release
 
 To build without a C compiler, leave out the backends that need one:
 `cargo build --release -p driply-cli --no-default-features` gives a redb-only
-`driply` (the GNU Rust toolchain works for that).
+`driply` (the GNU Rust toolchain works for that), and
+`cargo build --release -p driply-vault --no-default-features` the same for `driply-vault`.
 
 ### Encryption at rest
 
@@ -75,6 +76,47 @@ default permissions instead, set `Options::owner_only = false` (CLI:
 `--no-owner-only`). Key files are always owner-only. The Windows behaviour is
 tested. The Unix code has not been run yet. See T31 in `docs/threat-model.md`.
 
+### Keys in the OS keystore (`driply-vault`)
+
+`driply-vault` keeps a database key in this machine's keystore instead of a file:
+Windows Credential Manager, the macOS Keychain, or the Linux Secret Service (GNOME
+Keyring, KWallet).
+
+```
+driply-vault store orders --generate          # a new random key, kept under the name "orders"
+driply-vault store orders --from-key-file my.key   # or copy an existing key file into the keystore
+driply-vault check orders --db orders.drip    # is it there, and does it open this database?
+driply-vault remove orders --yes
+```
+
+A key is never taken from the command line and never printed: `store` reads it
+from a prompt (without echo), from standard input (`--stdin`), or from a key file.
+`store` will not overwrite a key unless you add `--replace`.
+
+In Rust, every key source (keystore, key file, passphrase) implements
+`driply_vault::KeyProvider`, whose `encryption()` gives the value for
+`Options::encryption`:
+
+```rust
+let key = driply_vault::KeystoreKey::new("orders")?;
+let db = Db::open("orders.drip", Options { encryption: Some(key.encryption()?), ..Options::default() })?;
+```
+
+What you must know (details in [ADR 0009](docs/adr/0009-vault-keys-rotation-identities.md)
+and T50 to T57 in `docs/threat-model.md`):
+- The keystore protects a key from **other** users and from a copied disk, not from
+  programs you run yourself.
+- **A key kept only in the keystore is lost with it** (reinstall, new machine,
+  `remove`). `--generate` warns about this. Keep a copy: make the key with `driply
+  keygen` into a file you store offline, then `store --from-key-file`.
+- A headless Linux server usually has no Secret Service; `driply-vault` says so,
+  and you use a key file there (the server's choice too, ADR 0005).
+- Tested on Windows (create, read, open an encrypted database, remove). On Linux
+  only the "no Secret Service" path was run; macOS has not been run. CI skips the
+  round trip where no keystore works.
+- Key rotation, agent identities and audited key access are designed (ADR 0009),
+  not built.
+
 ### What the tests cover
 
 296 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption; 11 are the S0 server spike in `driply-server`). The same storage and core tests run once per backend.
@@ -82,6 +124,7 @@ tested. The Unix code has not been run yet. See T31 in `docs/threat-model.md`.
 324 tests (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 329 tests (44 of them in the C ABI crate, 84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 300 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
+294 tests on Windows (9 of them for `driply-vault`; 84 run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.
@@ -425,6 +468,7 @@ The settings can also live in a JSON file passed as `--config mcp.json`:
 | `driply-ffi` | The C ABI: handles, error codes, JSON values, generated `driply.h`. The only way in for non-Rust languages. |
 | `driply-studio` | The `driply-studio` binary: read-only web page for one database file, on 127.0.0.1 (DRIP-017). |
 | `driply-mcp` | Read-only MCP server over stdio for AI agents (`driply-mcp` binary, ADR 0010). |
+| `driply-vault` | Where a database key comes from (OS keystore, key file, passphrase) behind one trait, and the `driply-vault` binary. Optional; core does not depend on it. |
 | `driply-bench` | DriplyBench workloads. Not linked into the runtime. |
 | `driply-server` | **S0 spike, not a server.** An OpenRaft 0.10.2 group of three in-process nodes whose state machine applies replicated commands to `driply-core` databases on redb. No network, TLS, tokens or roles. See `docs/server-design.md`. |
 
@@ -600,7 +644,8 @@ reserved the space. Same caveat as above: one uncontrolled Windows workstation.
 - Authentication and an audit log (DRIP-008, DRIP-016). The host process is fully
   trusted. Encryption at rest exists with limits, see below and ADR 0003: IDs and
   names are not hidden, there is no key recovery, and the design has had no
-  independent review.
+  independent review. Keys can be kept in the OS keystore (`driply-vault`); data-key
+  rotation, agent identities and audited key access are designed (ADR 0009), not built.
 - Compression, adaptive tuning, Studio, import/export (DRIP-014, 015, 017, 018).
 - Indexes over several fields, nested fields or list elements; unique indexes; index
   statistics (the planner picks by rule, not by cost). A filter on a field without an

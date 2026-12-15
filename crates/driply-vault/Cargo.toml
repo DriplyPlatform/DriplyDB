@@ -1,0 +1,48 @@
+[package]
+name = "driply-vault"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Where a Driply database key comes from: OS keystores, key files, passphrases (DRIP-016, first part)"
+
+[[bin]]
+name = "driply-vault"
+path = "src/main.rs"
+
+[features]
+# Only used by `driply-vault check --db`, to open SQLite or LMDB databases. Off, the crate
+# builds with no C compiler (same rule as driply-cli, ADR 0002).
+default = ["sqlite", "lmdb"]
+sqlite = ["driply-core/sqlite"]
+lmdb = ["driply-core/lmdb"]
+
+[dependencies]
+driply-core.workspace = true
+serde_json.workspace = true
+zeroize = "1.9.2"
+getrandom = "0.4.4"
+# Reads a secret from the terminal without echoing it.
+rpassword = "7.5.5"
+
+# Windows and macOS: the cross-platform keystore API of the keyring-rs project
+# (open-source-cooperative; version 4 split it into keyring-core plus one crate per platform).
+# The platform crates hold the OS calls, so this crate needs no `unsafe`.
+[target."cfg(any(windows, target_os = \"macos\"))".dependencies]
+keyring-core = "1.1.0"
+
+# Windows Credential Manager (generic credentials, protected by DPAPI for the signed-in user).
+# The default `search` feature pulls in regex and is not needed.
+[target."cfg(windows)".dependencies]
+windows-native-keyring-store = { version = "1.1.0", default-features = false }
+
+# macOS login Keychain (links Apple's Security framework; no C compiler needed).
+[target."cfg(target_os = \"macos\")".dependencies]
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
+
+# Linux and FreeBSD: the freedesktop Secret Service (GNOME Keyring, KWallet) over D-Bus, used
+# directly rather than through keyring-rs: its adapter (zbus-secret-service-keyring-store 1.0.1)
+# is still on zbus 5, whose sub-crates RustSec lists as unmaintained (RUSTSEC-2026-0370 to 0372),
+# which would fail `cargo audit` in CI. secret-service 6 is on zbus 6, pure Rust; `crypto-rust`
+# keeps OpenSSL out of the build.
+[target."cfg(any(target_os = \"linux\", target_os = \"freebsd\"))".dependencies]
+secret-service = { version = "6.0.0", features = ["crypto-rust"] }
