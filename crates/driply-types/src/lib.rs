@@ -366,7 +366,11 @@ pub mod tag {
     pub const META: u8 = 0x01;
     pub const COLLECTION_NAME: u8 = 0x02;
     pub const STREAM_NAME: u8 = 0x03;
+    /// Catalog entry of a secondary index: `tag | workspace | collection id | index name`.
+    pub const INDEX_NAME: u8 = 0x04;
     pub const RECORD: u8 = 0x10;
+    /// Secondary index entry: `tag | workspace | index id | encoded field value | record id`.
+    pub const INDEX: u8 = 0x11;
     pub const EVENT: u8 = 0x20;
     pub const EVENT_ID: u8 = 0x21;
     pub const STREAM_HEAD: u8 = 0x22;
@@ -608,6 +612,8 @@ mod golden_format {
             ],
             [0x01, 0x02, 0x03, 0x10, 0x20, 0x21, 0x22, 0x23, 0x30, 0x31]
         );
+        // Added with secondary indexes (ADR 0006). Only files that declare an index use them.
+        assert_eq!([tag::INDEX_NAME, tag::INDEX], [0x04, 0x11]);
         // tag, workspace u64 BE, u32 BE, u64 BE, then the variable tail.
         let key = KeyBuf::new(tag::RECORD, 1).u32(2).u64(3).tail(b"id").build();
         assert_eq!(hex(&key), "1000000000000000010000000200000000000000036964");
