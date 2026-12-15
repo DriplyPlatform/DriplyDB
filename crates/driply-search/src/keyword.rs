@@ -4,8 +4,9 @@
 //! the keyword index when Tantivy is not compiled in, and a simple reference for
 //! testing the Tantivy one. It is meant for small collections.
 
-use crate::doc::{acl_permits, tokenize};
+use crate::doc::acl_permits;
 use crate::part::{doc_key, split_key, Candidate, DocInput, Filter, IndexPart, KeywordIndex, PartStats, Watermark};
+use crate::text::tokenize;
 use driply_types::{Error, Result};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::RwLock;

@@ -1,0 +1,16 @@
+# Benchmark helper, NOT part of the Driply workspace and not built by CI.
+# Embeds a JSON-lines corpus with a real model (bge-m3 through ONNX Runtime) so that
+# `examples/real_recall.rs` can measure exact vs USearch recall on real embeddings.
+# It downloads ONNX Runtime at build time and the model (about 2.3 GB) at first run;
+# keep both outside the repository (see docs/bench/search-real-embeddings.md).
+[package]
+name = "embed-corpus"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+fastembed = "7.8.2"
+serde_json = "1"

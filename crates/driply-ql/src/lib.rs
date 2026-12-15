@@ -20,7 +20,14 @@
 //! * Row order is only defined after `sort`; ties break on record ID.
 //! * User input goes in `$parameters`, which are bound as values and never
 //!   spliced into query text.
-//! * `search` and `as_of` parse but are gated extensions, refused at planning.
+//! * `search parameter` must be the first stage. It needs a search index, given to
+//!   [`execute_with`] as a [`SearchSource`] (`driply-search` provides one); without
+//!   one it is refused. It yields the best matches in relevance order with their
+//!   score in the field `_score`: as many as a `limit` directly after it asks for,
+//!   otherwise [`DEFAULT_SEARCH_TOP`]. Later stages work on those rows only. Every
+//!   match is read again from the query's own snapshot and dropped if it was deleted,
+//!   changed since it was indexed, or is not readable by the caller.
+//! * `as_of` parses but is a gated extension, refused at planning.
 
 #![forbid(unsafe_code)]
 
@@ -28,7 +35,10 @@ mod parser;
 
 pub use parser::parse;
 
-use driply_core::{IndexEntry, IndexInfo, IndexKind, IndexOp, IndexRange, IndexRead, IndexState, Read, Record};
+use driply_core::{
+    IndexEntry, IndexInfo, IndexKind, IndexOp, IndexRange, IndexRead, IndexState, NameCache, Read, Record,
+};
+use driply_storage::KvRead;
 use driply_types::{Error, Result, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -126,6 +136,66 @@ pub struct Output {
     pub count: Option<u64>,
     /// Records read from storage to answer the query.
     pub scanned: u64,
+    /// For a `search` query: how far the search index was behind the database. Its
+    /// matches are always re-checked, so lag means missing results, never wrong ones.
+    pub index_lag: Option<IndexLag>,
+}
+
+// ---------------------------------------------------------------------------
+// Search
+// ---------------------------------------------------------------------------
+
+/// Matches a `search` stage asks for when no `limit` follows it directly.
+pub const DEFAULT_SEARCH_TOP: u64 = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IndexLag {
+    /// Committed changes the index has not applied yet.
+    pub events_behind: u64,
+    /// The index is being refilled from the database: results are incomplete.
+    pub rebuilding: bool,
+}
+
+/// One match from a search index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchHit {
+    /// Record ID in the searched collection.
+    pub id: String,
+    /// Higher is better; only comparable within one answer.
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchOutput {
+    /// Best first.
+    pub hits: Vec<SearchHit>,
+    pub lag: IndexLag,
+}
+
+/// A search index the `search` stage can use. `driply-search` implements it (cargo
+/// feature `ql`). DriplyQL itself has no search engine and no dependency on one.
+pub trait SearchSource {
+    /// The best `limit` records of `collection` for `text`, each checked against `tx`
+    /// (the query's own transaction): it exists, has not changed since it was indexed,
+    /// and the caller may read it. `text` is a plain list of words, not a query language.
+    fn search(&self, tx: &dyn Read, collection: &str, text: &str, limit: usize) -> Result<SearchOutput>;
+    /// One line for `explain`: which index and engines.
+    fn describe(&self) -> String;
+}
+
+/// Hands the query's transaction, whatever its type, to a [`SearchSource`].
+struct TxView<'a, T: ?Sized>(&'a T);
+
+impl<T: Read + ?Sized> Read for TxView<'_, T> {
+    fn kv(&self) -> &dyn KvRead {
+        self.0.kv()
+    }
+    fn workspace(&self) -> u64 {
+        self.0.workspace()
+    }
+    fn name_cache(&self) -> Option<&NameCache> {
+        self.0.name_cache()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -155,6 +225,11 @@ enum Access {
     Scan,
     /// Read through a secondary index instead of scanning the collection.
     Index(IndexPlan),
+    /// The best `top` matches of a search index, in relevance order.
+    Search {
+        text: String,
+        top: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -219,7 +294,20 @@ fn plan(query: &Query, params: &Params, opts: &ExecOptions) -> Result<Plan> {
         }
     }
     let mut ops = Vec::with_capacity(query.stages.len());
+    let mut search: Option<String> = None;
     for (i, stage) in query.stages.iter().enumerate() {
+        if let Stage::Search(param) = stage {
+            if i != 0 {
+                return Err(Error::invalid(format!("`search` must be the first stage, not stage {}", i + 1)));
+            }
+            match bind(param, params)? {
+                Value::Str(text) => search = Some(text),
+                other => {
+                    return Err(Error::invalid(format!("`search` takes a string, not {}", other.type_name())));
+                }
+            }
+            continue;
+        }
         if matches!(ops.last(), Some(Op::Count)) {
             return Err(Error::invalid(format!("stage {} follows `count`, which must be last", i + 1)));
         }
@@ -253,12 +341,26 @@ fn plan(query: &Query, params: &Params, opts: &ExecOptions) -> Result<Plan> {
             Stage::Sort { field, descending } => Op::Sort { field: field.clone(), descending: *descending },
             Stage::Limit(n) => Op::Limit(*n),
             Stage::Count => Op::Count,
-            Stage::Search(_) => {
-                return Err(Error::invalid("`search` is a gated extension and is not enabled in this build"))
-            }
+            Stage::Search(_) => unreachable!("handled above"),
             Stage::AsOf(_) => {
                 return Err(Error::invalid("`as_of` is a gated extension and is not enabled in this build"))
             }
+        });
+    }
+    if let Some(text) = search {
+        // Every later stage works on the matches, in the order written.
+        let top = match ops.first() {
+            Some(Op::Limit(n)) => *n,
+            _ => DEFAULT_SEARCH_TOP,
+        };
+        return Ok(Plan {
+            collection: query.collection.clone(),
+            access: Access::Search { text, top },
+            pushed: Vec::new(),
+            stop_after: None,
+            count_while_reading: false,
+            rest: ops,
+            notes: Vec::new(),
         });
     }
     let split = ops.iter().position(|op| !matches!(op, Op::Filter(_))).unwrap_or(ops.len());
@@ -697,12 +799,67 @@ fn read_index<'p, T: Read + ?Sized>(
 
 /// Execute a parsed query against a read or write transaction.
 pub fn execute<T: Read + ?Sized>(tx: &T, query: &Query, params: &Params, opts: &ExecOptions) -> Result<Output> {
+    execute_with(tx, query, params, opts, None)
+}
+
+fn no_search_index() -> Error {
+    Error::invalid("`search` needs a search index; this query was run without one (see execute_with)")
+}
+
+/// Read the matches of a `search` stage. Each is read from `tx`; the source has already
+/// checked it against the same transaction.
+fn read_search<'p, T: Read + ?Sized>(
+    tx: &T,
+    plan: &'p Plan,
+    text: &str,
+    top: u64,
+    opts: &ExecOptions,
+    source: Option<&dyn SearchSource>,
+) -> Result<(Collector<'p>, IndexLag)> {
+    let source = source.ok_or_else(no_search_index)?;
+    if top > opts.max_scan_rows as u64 {
+        return Err(Error::QuotaExhausted(format!(
+            "`search` would read {top} records, more than max_scan_rows ({}); lower the limit after it",
+            opts.max_scan_rows
+        )));
+    }
+    let mut c = Collector { plan, rows: Vec::new(), matched: 0, scanned: 0 };
+    if top == 0 {
+        return Ok((c, IndexLag::default()));
+    }
+    let found = source.search(&TxView(tx), &plan.collection, text, top as usize)?;
+    for hit in found.hits.into_iter().take(top as usize) {
+        check_deadline(opts)?;
+        // The source checked this record in the same snapshot; a record missing here
+        // would mean a source that does not keep that promise, so it is left out.
+        let Some(rec) = tx.get(&plan.collection, &hit.id)? else { continue };
+        let mut row = to_row(rec);
+        row.fields.insert("_score".to_string(), Value::Float(hit.score));
+        c.accept(row)?;
+    }
+    Ok((c, found.lag))
+}
+
+/// Like [`execute`], with a search index for the `search` stage.
+pub fn execute_with<T: Read + ?Sized>(
+    tx: &T,
+    query: &Query,
+    params: &Params,
+    opts: &ExecOptions,
+    search: Option<&dyn SearchSource>,
+) -> Result<Output> {
     let mut plan = plan(query, params, opts)?;
     check_deadline(opts)?;
     choose_index(tx, &mut plan)?;
     let plan = &plan;
 
+    let mut index_lag = None;
     let read = match &plan.access {
+        Access::Search { text, top } => {
+            let (c, lag) = read_search(tx, plan, text, *top, opts, search)?;
+            index_lag = Some(lag);
+            c
+        }
         Access::Point(id) => {
             let mut c = Collector { plan, rows: Vec::new(), matched: 0, scanned: 0 };
             // An ID that could never be stored simply matches nothing.
@@ -747,12 +904,23 @@ pub fn execute<T: Read + ?Sized>(tx: &T, query: &Query, params: &Params, opts: &
             }
         }
     }
-    Ok(Output { rows, count, scanned })
+    Ok(Output { rows, count, scanned, index_lag })
 }
 
 /// Parse and execute in one step.
 pub fn run<T: Read + ?Sized>(tx: &T, text: &str, params: &Params, opts: &ExecOptions) -> Result<Output> {
     execute(tx, &parse(text)?, params, opts)
+}
+
+/// Like [`run`], with a search index for the `search` stage.
+pub fn run_with<T: Read + ?Sized>(
+    tx: &T,
+    text: &str,
+    params: &Params,
+    opts: &ExecOptions,
+    search: Option<&dyn SearchSource>,
+) -> Result<Output> {
+    execute_with(tx, &parse(text)?, params, opts, search)
 }
 
 /// Remembers parsed queries by their text, so a query run many times is tokenized and
@@ -791,6 +959,18 @@ impl PlanCache {
         execute(tx, &*self.parse(text)?, params, opts)
     }
 
+    /// Like [`PlanCache::run`], with a search index for the `search` stage.
+    pub fn run_with<T: Read + ?Sized>(
+        &self,
+        tx: &T,
+        text: &str,
+        params: &Params,
+        opts: &ExecOptions,
+        search: Option<&dyn SearchSource>,
+    ) -> Result<Output> {
+        execute_with(tx, &*self.parse(text)?, params, opts, search)
+    }
+
     pub fn len(&self) -> usize {
         self.parsed.lock().map(|m| m.len()).unwrap_or(0)
     }
@@ -819,6 +999,17 @@ fn show(v: &Value) -> String {
 /// Describe how a query would run, without running it. The output is the actual
 /// plan the executor uses plus a worst-case read bound.
 pub fn explain<T: Read + ?Sized>(tx: &T, query: &Query, params: &Params, opts: &ExecOptions) -> Result<String> {
+    explain_with(tx, query, params, opts, None)
+}
+
+/// Like [`explain`], with the search index the query would run with.
+pub fn explain_with<T: Read + ?Sized>(
+    tx: &T,
+    query: &Query,
+    params: &Params,
+    opts: &ExecOptions,
+    search: Option<&dyn SearchSource>,
+) -> Result<String> {
     let mut plan = plan(query, params, opts)?;
     choose_index(tx, &mut plan)?;
     let exists = tx.collection_exists(&plan.collection)?;
@@ -827,6 +1018,19 @@ pub fn explain<T: Read + ?Sized>(tx: &T, query: &Query, params: &Params, opts: &
         writeln!(out, "source: {}{}", plan.collection, if exists { "" } else { " (no such collection: empty result)" });
     let _ = writeln!(out, "catalog version: {}", tx.catalog_version()?);
     let worst = match &plan.access {
+        Access::Search { text, top } => {
+            let source = search.ok_or_else(no_search_index)?;
+            let _ = writeln!(out, "access: search {} for {text:?}", source.describe());
+            let _ = writeln!(out, "  the best {top} matches, best first (ties by id), each with its score in _score");
+            let _ = writeln!(
+                out,
+                "  each match is read again in this snapshot and dropped if it was deleted, changed since it was indexed, or is not readable by the caller"
+            );
+            if *top > opts.max_scan_rows as u64 {
+                let _ = writeln!(out, "  refused: {top} is more than max_scan_rows ({})", opts.max_scan_rows);
+            }
+            *top
+        }
         Access::Point(id) => {
             let _ = writeln!(out, "access: point lookup id == {id:?}");
             1

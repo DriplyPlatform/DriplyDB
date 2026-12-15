@@ -30,28 +30,36 @@ mod fusion;
 mod index;
 mod keyword;
 mod part;
+#[cfg(feature = "ql")]
+mod ql;
 mod snapshot;
 #[cfg(feature = "tantivy")]
 mod tantivy_index;
+mod text;
 #[cfg(feature = "usearch")]
 mod usearch_engine;
 mod vector;
 mod worker;
 
 pub use doc::{
-    chunk_text, delete_document, get_document, put_document, tokenize, Access, Chunk, Document, Embedder, HashEmbedder,
-    META_COLLECTION, OUTBOX_STREAM, PUBLIC,
+    chunk_text, delete_document, get_document, note_change, put_document, Access, Chunk, Document, Embedder,
+    HashEmbedder, META_COLLECTION, OUTBOX_STREAM, PUBLIC,
 };
 pub use fusion::{reciprocal_rank_fusion, Fused};
 pub use index::{
-    ChunkRef, Diagnostics, Hit, KeywordEngine, Lag, PartStatus, Protection, SearchConfig, SearchIndex, SearchRequest,
-    SearchResponse, Status, SyncReport, VectorConfig, VectorEngine,
+    ChunkRef, Decoder, Diagnostics, Hit, KeywordEngine, Lag, PartStatus, Protection, SearchConfig, SearchIndex,
+    SearchRequest, SearchResponse, Status, SyncReport, VectorConfig, VectorEngine,
 };
 pub use keyword::BasicKeywordIndex;
 pub use part::{Candidate, DocInput, Filter, IndexPart, KeywordIndex, PartStats, VectorIndex, Watermark};
+#[cfg(feature = "ql")]
+pub use ql::QlSearch;
 pub use snapshot::{IndexKey, Storage};
 #[cfg(feature = "tantivy")]
 pub use tantivy_index::TantivyKeywordIndex;
+pub use text::{analyze, tokenize, Token, MAX_WORD_CHARS, TOKENIZER};
+#[doc(hidden)]
+pub use text::{analyze_with, Segmentation, BIGRAM_MARK};
 #[cfg(feature = "usearch")]
 pub use vector::UsearchVectorIndex;
 pub use vector::{ExactEngine, ExactVectorIndex, VectorEngineImpl, VectorStore};
