@@ -2,9 +2,14 @@
 
 use driply_types::Error;
 
-/// Version of this C ABI. It changes only when an existing function or structure
-/// changes incompatibly; adding functions does not change it.
+/// Version of this C ABI (the major number). It changes only when an existing
+/// function, structure or documented JSON shape changes incompatibly.
 pub const DRIPLY_ABI_VERSION: u32 = 1;
+/// Minor version: grows by one each time functions are added, so a caller can tell
+/// whether a library has the functions it needs. 0: the first release. 1: secondary
+/// indexes (`driply_index_*`), `driply_explain`, `driply_import` and
+/// `driply_import_dry_run`. Back to 0 if `DRIPLY_ABI_VERSION` ever changes.
+pub const DRIPLY_ABI_MINOR: u32 = 1;
 
 /// Success.
 pub const DRIPLY_OK: i32 = 0;

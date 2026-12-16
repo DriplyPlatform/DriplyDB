@@ -11,3 +11,7 @@ bench-results.json
 # Built by hand only (see its Cargo.toml); not part of the workspace.
 /crates/driply-search/tools/*/Cargo.lock
 /crates/driply-search/tools/*/target
+# Python: wheels built by sdk/python/scripts/build_wheel.py, virtual environments, caches
+/dist
+.venv/
+__pycache__/

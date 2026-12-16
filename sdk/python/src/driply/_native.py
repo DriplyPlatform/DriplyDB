@@ -10,14 +10,17 @@ import ctypes
 import os
 import sys
 import threading
-from ctypes import POINTER, Structure, byref, c_char_p, c_int32, c_size_t, c_uint32, c_uint64, c_void_p
+from ctypes import CFUNCTYPE, POINTER, Structure, byref, c_char_p, c_int32, c_size_t, c_uint32, c_uint64, c_void_p
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional, Tuple
 
 from .errors import BY_STATUS, DriplyError, LibraryNotFoundError
 
-#: The C ABI version this SDK was written against.
+#: The C ABI version this SDK was written against (the major number: must match).
 ABI_VERSION = 1
+#: The lowest minor ABI version this SDK works with. Minor version 1 added
+#: secondary indexes, explain and import.
+ABI_MINOR = 1
 
 KEY_NONE, KEY_RAW, KEY_PASSPHRASE = 0, 1, 2
 
@@ -94,6 +97,11 @@ _OUT_U64 = POINTER(c_uint64)
 _OUT_I32 = POINTER(c_int32)
 _OUT_BUF = POINTER(Buf)
 
+#: ``driply_progress_fn``: ``void (*)(void *user_data, const uint8_t *json, size_t len)``.
+PROGRESS_FN = CFUNCTYPE(None, c_void_p, c_void_p, c_size_t)
+#: A null `driply_progress_fn` (ctypes does not accept None for a function pointer).
+NO_PROGRESS = PROGRESS_FN()
+
 # name -> argument types. Every one of these returns a status (int32).
 _STATUS_FUNCTIONS: dict[str, list[Any]] = {
     "driply_open": [Str, Str, c_int32, Str, _OUT_U64],
@@ -124,6 +132,15 @@ _STATUS_FUNCTIONS: dict[str, list[Any]] = {
     "driply_task_lease": [_H, Str, Str, c_uint64, c_uint64, Str, _OUT_BUF],
     "driply_task_finish": [_H, Str, c_uint64, Str, Str, _OUT_BUF],
     "driply_task_reconcile": [_H, Str, Str, Str, _OUT_BUF],
+    # ABI minor version 1
+    "driply_index_create": [_H, Str, Str, Str, Str],
+    "driply_index_build": [_H, Str, Str],
+    "driply_index_drop": [_H, Str, Str, _OUT_I32],
+    "driply_index_list": [_H, Str, _OUT_BUF],
+    "driply_index_verify": [_H, Str, _OUT_BUF],
+    "driply_explain": [_H, Str, Str, Str, _OUT_BUF],
+    "driply_import": [_H, Str, PROGRESS_FN, c_void_p, _OUT_BUF],
+    "driply_import_dry_run": [_H, Str, _OUT_BUF],
 }
 
 _lib: Optional[ctypes.CDLL] = None
@@ -153,6 +170,17 @@ def lib() -> ctypes.CDLL:
             raise LibraryNotFoundError(
                 f"{path} implements DriplyDB C ABI version {found}; this SDK needs version {ABI_VERSION}"
             )
+        # driply_abi_minor() arrived in minor version 1; a library without it is 0.
+        minor = 0
+        if hasattr(loaded, "driply_abi_minor"):
+            loaded.driply_abi_minor.argtypes = []
+            loaded.driply_abi_minor.restype = c_uint32
+            minor = loaded.driply_abi_minor()
+        if minor < ABI_MINOR:
+            raise LibraryNotFoundError(
+                f"{path} implements DriplyDB C ABI {found}.{minor}; this SDK needs {ABI_VERSION}.{ABI_MINOR} or newer "
+                "(the library is older than this package)"
+            )
         for name, argtypes in _STATUS_FUNCTIONS.items():
             function = getattr(loaded, name)
             function.argtypes = argtypes
@@ -167,14 +195,41 @@ def lib() -> ctypes.CDLL:
         return loaded
 
 
+def _error(library: ctypes.CDLL, status: int) -> DriplyError:
+    # The message is kept per thread by the library, so it is ours to read.
+    message = (library.driply_last_error_message() or b"").decode("utf-8", "replace")
+    return BY_STATUS.get(status, DriplyError)(message or f"DriplyDB error {status}")
+
+
 def call(name: str, *args: Any) -> None:
     """Call a status-returning function; raise the matching exception on failure."""
     library = lib()
     status = getattr(library, name)(*args)
     if status != 0:
-        # The message is kept per thread by the library, so it is ours to read.
-        message = (library.driply_last_error_message() or b"").decode("utf-8", "replace")
-        raise BY_STATUS.get(status, DriplyError)(message or f"DriplyDB error {status}")
+        raise _error(library, status)
+
+
+def call_json_and_error(name: str, *args: Any) -> Tuple[Optional[bytes], Optional[DriplyError]]:
+    """Like :func:`call_json`, for the functions that may return JSON (a report)
+    together with an error: both are returned instead of raising."""
+    library = lib()
+    buf = Buf(None, 0)
+    try:
+        status = getattr(library, name)(*args, byref(buf))
+        data = ctypes.string_at(buf.ptr, buf.len) if buf.ptr else None
+        return data, (None if status == 0 else _error(library, status))
+    finally:
+        library.driply_buf_free(byref(buf))
+
+
+def progress_callback(receive: Callable[[bytes], None]) -> Any:
+    """Wrap ``receive`` as a ``driply_progress_fn``. Keep the result alive for as
+    long as the library may call it."""
+
+    def on_progress(_user_data: Any, data: Any, length: int) -> None:
+        receive(ctypes.string_at(data, length))
+
+    return PROGRESS_FN(on_progress)
 
 
 def call_json(name: str, *args: Any, found: bool = False) -> Optional[bytes]:
@@ -194,3 +249,9 @@ def call_json(name: str, *args: Any, found: bool = False) -> Optional[bytes]:
 
 def library_version() -> str:
     return (lib().driply_version() or b"").decode("utf-8")
+
+
+def library_abi() -> Tuple[int, int]:
+    """(major, minor) ABI version of the loaded library."""
+    loaded = lib()
+    return int(loaded.driply_abi_version()), int(loaded.driply_abi_minor())

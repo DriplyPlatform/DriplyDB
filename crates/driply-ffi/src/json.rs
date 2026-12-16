@@ -204,6 +204,18 @@ impl Fields {
         self.map.into_iter().map(|(k, v)| Ok((k, from_json(v)?))).collect()
     }
 
+    /// Every remaining key with a string value (a name-to-name map such as column types).
+    pub fn into_strings(self) -> Result<Vec<(String, String)>> {
+        let what = self.what;
+        self.map
+            .into_iter()
+            .map(|(k, v)| match v {
+                Json::String(s) => Ok((k, s)),
+                _ => Err(Error::invalid(format!("{what}: \"{k}\" must be a string"))),
+            })
+            .collect()
+    }
+
     pub fn finish(self) -> Result<()> {
         match self.map.keys().next() {
             None => Ok(()),

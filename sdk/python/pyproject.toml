@@ -4,11 +4,15 @@ build-backend = "hatchling.build"
 
 [project]
 name = "driply"
-version = "0.2.0a0"
+# From the Rust workspace's Cargo.toml (hatch_build.py): 0.2.0-alpha -> 0.2.0a0.
+dynamic = ["version"]
 description = "Python SDK for DriplyDB, an embedded database for AI agents (ctypes over the DriplyDB C ABI)"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = []
+# No `license` field on purpose: the project's license is not decided yet (the
+# spec proposes Apache-2.0, pending review, and the repository has no license
+# file). Add `license = "<SPDX expression>"` and `license-files` once it is.
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Programming Language :: Python :: 3",
@@ -19,8 +23,18 @@ classifiers = [
 [dependency-groups]
 dev = ["pytest>=8"]
 
+[tool.hatch.metadata.hooks.custom]
+# hatch_build.py: CargoVersionHook
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/driply"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+# hatch_build.py: BundleNativeLibraryHook. A wheel bundles the native library
+# (driply/_lib/) and is tagged py3-none-<platform>.
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "hatch_build.py", "README.md", "scripts"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

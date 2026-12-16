@@ -114,6 +114,91 @@ jobs:
           export DRIPLY_LIBRARY="${{ github.workspace }}/target/ffi/$lib"
           uv run --project sdk/python --python 3.11 pytest sdk/python/tests
 
+  # Wheels of the Python package `driply`, each bundling the native library, so
+  # `pip install driply` needs no Rust and no compiler (ADR 0007, section 11).
+  # One wheel per platform serves every Python 3 (ctypes, not a compiled extension):
+  # tagged py3-none-<platform>. Each wheel is installed into clean virtual
+  # environments (oldest and newest supported Python) and the SDK's tests run against
+  # the INSTALLED copy (DRIPLY_EXPECT_BUNDLED=1 checks it loads its own library).
+  # NOTHING IS PUBLISHED: the wheels are kept as workflow artifacts for 7 days only.
+  # NOT YET RUN on Linux or macOS; the Windows steps were run by hand.
+  python-wheels:
+    name: Python wheel (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x86_64, os: windows-latest, plat: win_amd64, deployment: "" }
+          - { name: macos-arm64, os: macos-latest, plat: macosx_11_0_arm64, deployment: "11.0" }
+          - { name: macos-x86_64, os: macos-15-intel, plat: macosx_10_12_x86_64, deployment: "10.12" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v5
+      - name: Build the library (ffi profile, SQLite) and the wheel
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.deployment }}" ]; then export MACOSX_DEPLOYMENT_TARGET="${{ matrix.deployment }}"; fi
+          uv run --no-project --python 3.12 python sdk/python/scripts/build_wheel.py --plat ${{ matrix.plat }} --out dist
+          ls -l dist
+      - name: Show what the library links to (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          unzip -o -q dist/*.whl -d wheel-contents
+          otool -L wheel-contents/driply/_lib/libdriply_ffi.dylib
+          otool -l wheel-contents/driply/_lib/libdriply_ffi.dylib | grep -A3 -E 'LC_BUILD_VERSION|LC_VERSION_MIN'
+      - name: Install into clean virtual environments and test the installed package
+        shell: bash
+        run: |
+          for py in 3.9 3.13; do
+            uv venv --python "$py" "venv-$py"
+            uv pip install --python "venv-$py" dist/*.whl pytest
+            if [ "$RUNNER_OS" = Windows ]; then python="venv-$py/Scripts/python.exe"; else python="venv-$py/bin/python"; fi
+            DRIPLY_EXPECT_BUNDLED=1 "$python" -m pytest sdk/python/tests -p no:cacheprovider
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.name }}
+          path: dist/*.whl
+          retention-days: 7
+
+  # The Linux wheel is built inside the manylinux_2_28 image (AlmaLinux 8, glibc 2.28)
+  # so it runs on any x86_64 Linux with glibc 2.28 or newer; `auditwheel repair` checks
+  # that the library uses nothing outside that policy and gives the wheel its tag.
+  python-wheel-linux:
+    name: Python wheel (manylinux_2_28 x86_64)
+    runs-on: ubuntu-latest
+    container: quay.io/pypa/manylinux_2_28_x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust and uv
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          /opt/python/cp312-cp312/bin/python -m pip install --quiet uv
+          echo "/opt/python/cp312-cp312/bin" >> "$GITHUB_PATH"
+      - name: Build the library (ffi profile, SQLite) and the wheel
+        run: python sdk/python/scripts/build_wheel.py --out raw-dist
+      - name: auditwheel (check the library's dependencies; manylinux tag)
+        run: |
+          auditwheel show raw-dist/*.whl
+          auditwheel repair --plat manylinux_2_28_x86_64 --wheel-dir dist raw-dist/*.whl
+          ls -l dist
+      - name: Install into clean virtual environments and test the installed package
+        run: |
+          for py in cp39-cp39 cp313-cp313; do
+            /opt/python/$py/bin/python -m venv "venv-$py"
+            "venv-$py/bin/python" -m pip install --quiet dist/*.whl pytest
+            DRIPLY_EXPECT_BUNDLED=1 "venv-$py/bin/python" -m pytest sdk/python/tests -p no:cacheprovider
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-manylinux_2_28_x86_64
+          path: dist/*.whl
+          retention-days: 7
+
   # Memory-safety check of the C ABI: its tests, misuse included, under the address
   # sanitizer. Run by hand on Windows (40 tests, no finding); NOT YET RUN on Linux.
   ffi-sanitizer:
@@ -126,7 +211,7 @@ jobs:
       - name: ABI tests with -Zsanitizer=address
         env:
           RUSTFLAGS: -D warnings -Zsanitizer=address
-        run: cargo test -p driply-ffi --target x86_64-unknown-linux-gnu --lib --test abi --test misuse
+        run: cargo test -p driply-ffi --target x86_64-unknown-linux-gnu --lib --test abi --test admin --test misuse
 
   # DRIP-011 P0: the engine and the C ABI must keep type-checking for the two mobile
   # targets. This is `cargo check` only: nothing is linked (that needs the Android NDK

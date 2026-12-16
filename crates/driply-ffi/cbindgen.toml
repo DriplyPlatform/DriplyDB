@@ -13,7 +13,7 @@ no_includes = true
 sys_includes = ["stddef.h", "stdint.h"]
 header = """
 /*
- * driply.h - the C ABI of DriplyDB, version 1.
+ * driply.h - the C ABI of DriplyDB, version 1 (minor version: DRIPLY_ABI_MINOR).
  *
  * GENERATED from crates/driply-ffi/src by cbindgen. Do not edit by hand; see
  * crates/driply-ffi/cbindgen.toml. The design is in docs/adr/0007-c-abi.md.
@@ -46,12 +46,13 @@ header = """
 """
 
 [export]
-include = ["DriplyStr", "DriplyBuf", "DriplyHandle"]
+include = ["DriplyStr", "DriplyBuf", "DriplyHandle", "DriplyProgressFn"]
 
 [export.rename]
 "DriplyStr" = "driply_str"
 "DriplyBuf" = "driply_buf"
 "DriplyHandle" = "driply_handle"
+"DriplyProgressFn" = "driply_progress_fn"
 
 [parse]
 parse_deps = false

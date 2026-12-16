@@ -1,5 +1,5 @@
 /*
- * driply.h - the C ABI of DriplyDB, version 1.
+ * driply.h - the C ABI of DriplyDB, version 1 (minor version: DRIPLY_ABI_MINOR).
  *
  * GENERATED from crates/driply-ffi/src by cbindgen. Do not edit by hand; see
  * crates/driply-ffi/cbindgen.toml. The design is in docs/adr/0007-c-abi.md.
@@ -50,9 +50,15 @@
 // `key_kind`: a UTF-8 passphrase, stretched with Argon2id.
 #define DRIPLY_KEY_PASSPHRASE 2
 
-// Version of this C ABI. It changes only when an existing function or structure
-// changes incompatibly; adding functions does not change it.
+// Version of this C ABI (the major number). It changes only when an existing
+// function, structure or documented JSON shape changes incompatibly.
 #define DRIPLY_ABI_VERSION 1
+
+// Minor version: grows by one each time functions are added, so a caller can tell
+// whether a library has the functions it needs. 0: the first release. 1: secondary
+// indexes (`driply_index_*`), `driply_explain`, `driply_import` and
+// `driply_import_dry_run`. Back to 0 if `DRIPLY_ABI_VERSION` ever changes.
+#define DRIPLY_ABI_MINOR 1
 
 // Success.
 #define DRIPLY_OK 0
@@ -104,6 +110,16 @@ typedef struct driply_str {
 // A database or transaction handle. 0 is never a valid handle.
 typedef uint64_t driply_handle;
 
+// Called by `driply_import` after every committed batch, on the thread that
+// called `driply_import`. `progress_json` is `len` bytes of UTF-8 JSON
+// `{"rows_read", "inserted", "overwritten", "skipped", "rejected", "batches"}`
+// followed by a zero byte; it is valid only during the call, so copy what you
+// need. `user_data` is the pointer given to `driply_import`, passed through
+// untouched. The callback must return normally (no exception, longjmp or unwind
+// across it) and must not close the database being imported into. It cannot stop
+// the import.
+typedef void (*driply_progress_fn)(void *user_data, const uint8_t *progress_json, size_t len);
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -112,6 +128,12 @@ extern "C" {
 // Check it once after loading: a different number means this header does not
 // describe the library.
 uint32_t driply_abi_version(void);
+
+// The minor ABI version this library implements (`DRIPLY_ABI_MINOR` at build
+// time). It grows when functions are added; a caller that needs a function from
+// minor version N checks that this is at least N. Added in minor version 1: a
+// library without this function is minor version 0.
+uint32_t driply_abi_minor(void);
 
 // The DriplyDB version, for example "0.2.0-alpha". A static zero-terminated
 // string; do not free it.
@@ -375,6 +397,101 @@ int32_t driply_task_reconcile(driply_handle target,
                               struct driply_str id,
                               struct driply_str status,
                               struct driply_str outcome_json,
+                              struct driply_buf *out_json);
+
+// Declare an index called `name` on `field` of `collection` and build it over the
+// records already there; returns when queries can use it. `DRIPLY_CONFLICT` if the
+// name is taken or the field already has an index.
+//
+// `options_json` is optional: `build` (bool, default true; false only declares the
+// index, which writes then maintain but queries do not use until
+// `driply_index_build` finishes it) and `reveal_values_in_encrypted_file`.
+//
+// On an ENCRYPTED database the call is refused unless `options_json` holds
+// `"reveal_values_in_encrypted_file": true`. An index stores the indexed values (the
+// first 64 bytes of long strings) in storage keys, which encryption does not cover:
+// anyone who can read the file can read them. Set it only for fields where that is
+// acceptable.
+int32_t driply_index_create(driply_handle db,
+                            struct driply_str collection,
+                            struct driply_str name,
+                            struct driply_str field,
+                            struct driply_str options_json);
+
+// Finish building an index, from wherever an earlier build stopped (a crash, or
+// `"build": false`). Does nothing for an index that is already ready.
+int32_t driply_index_build(driply_handle db, struct driply_str collection, struct driply_str name);
+
+// Remove an index and all its entries. Writes 1 to `out_existed` (which may be
+// null) if it existed. If interrupted, the index stays in the "dropping" state,
+// unused, and calling this again finishes the job.
+int32_t driply_index_drop(driply_handle db,
+                          struct driply_str collection,
+                          struct driply_str name,
+                          int32_t *out_existed);
+
+// List indexes: `{"indexes": [{"collection", "name", "field", "state"}, ...]}`,
+// where `state` is "building", "ready" or "dropping". `collection` is optional:
+// without it, the indexes of every collection.
+int32_t driply_index_list(driply_handle target,
+                          struct driply_str collection,
+                          struct driply_buf *out_json);
+
+// Check indexes against their records, in one snapshot: `{"ok": true when every
+// index is consistent, "indexes": [{"collection", "name", "state", "consistent",
+// "records", "entries", "missing", "stale", "examples"}, ...]}`. An inconsistent
+// index is reported, not an error. `collection` is optional: without it, every
+// collection. Reads every record of the collections checked.
+int32_t driply_index_verify(driply_handle target,
+                            struct driply_str collection,
+                            struct driply_buf *out_json);
+
+// Describe how a DriplyQL query would run, without running it: `{"plan": "<text>"}`.
+// The text names the access path (point lookup, ordered scan or an index) and a
+// worst-case read bound; it is meant for people and its wording may change.
+// Arguments as for `driply_query`.
+int32_t driply_explain(driply_handle target,
+                       struct driply_str query,
+                       struct driply_str params_json,
+                       struct driply_str options_json,
+                       struct driply_buf *out_json);
+
+// Import a file into a collection (JSON Lines, a JSON array, CSV, or a SQLite
+// table when the library was built with the `sqlite` feature).
+//
+// `options_json` is required: `source` (file path) and `collection`; optional:
+// `format` ("auto" (default), "jsonl", "json", "csv", "sqlite"), `id` ("field:NAME",
+// "row", "pk", "rowid"; default: the field `id`, or a SQLite primary key),
+// `conflict` ("fail" (default), "skip", "overwrite"), `job` (name of the import's
+// checkpoint; default the collection), `max_errors` (rejected rows tolerated,
+// default 0), `batch_rows`, `batch_bytes`, `max_record_bytes`, `verify` (default
+// true), `restart`, `rejects_file`, `table` (SQLite), `csv` (`delimiter`,
+// `header`, `infer_rows`, `null_token`) and `types` (column name to "string",
+// "int", "float", "bool" or "json").
+//
+// Rows are written in batches; each batch and the job's checkpoint are committed
+// together. If the import stops (error, crash, kill), calling it again with the
+// same options continues after the last committed batch, with no duplicates;
+// `"restart": true` starts over instead. After the last batch the source and the
+// collection are read again and compared (`verify`).
+//
+// `progress` may be null. `out_json` receives the report (`status`, `rows_read`,
+// `inserted`, `skipped`, `rejected`, `rejects`, `verification`, ...). Unlike other
+// functions, `out_json` may hold a report ALSO when an error is returned (what was
+// committed before the import stopped), so free it either way.
+int32_t driply_import(driply_handle db,
+                      struct driply_str options_json,
+                      driply_progress_fn progress,
+                      void *user_data,
+                      struct driply_buf *out_json);
+
+// Read the whole source and report what `driply_import` would do with the same
+// options, writing nothing: rows that would be rejected, IDs already taken, the
+// estimated size against the quota the database was opened with. The report's
+// `would_fail` lists the reasons the real import would stop (empty: it would not).
+// As with `driply_import`, `out_json` may hold a report also when an error is returned.
+int32_t driply_import_dry_run(driply_handle db,
+                              struct driply_str options_json,
                               struct driply_buf *out_json);
 
 #ifdef __cplusplus

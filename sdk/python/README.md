@@ -4,7 +4,20 @@ A small Python package for DriplyDB, the embedded database for AI agents. It is
 plain Python (`ctypes`) on top of the DriplyDB C library `driply_ffi`; nothing is
 compiled when you install it. Python 3.9 or newer.
 
-Status: alpha, like the engine. Not published to PyPI.
+Status: alpha, like the engine. **Not published to PyPI or anywhere else** (the
+owner decides when). License: not decided yet, so the package declares none.
+
+## Install
+
+A wheel bundles the native library, so installing it needs no Rust and no
+compiler. Wheels are built for Windows x86_64, Linux x86_64 (manylinux_2_28: glibc
+2.28 or newer) and macOS (arm64, and x86_64). One wheel per platform serves every
+Python 3.9+. Until wheels are published, build one from the repository root:
+
+```
+python sdk/python/scripts/build_wheel.py      # needs cargo, a C compiler and uv
+pip install dist/driply-*.whl
+```
 
 ## Use
 
@@ -34,6 +47,27 @@ with driply.open("app.drip") as db:
     for hit in db.recall("when is the deploy", scope="team").hits:
         print(hit.score, hit.memory.content)
 ```
+
+Secondary indexes, query plans and data import:
+
+```python
+with driply.open("app.drip") as db:
+    db.create_index("people", "by_age", "age")       # built over existing records
+    print(db.explain("from people | filter age == 36"))   # says which index is used
+    print(db.indexes(), db.verify_indexes().ok)
+
+    # JSON Lines, JSON array, CSV, or a SQLite table. Restartable: run the same call
+    # again after a crash and it continues after the last committed batch.
+    report = db.import_file("people.csv", "people", id="field:email", conflict="skip",
+                            types={"age": "int"}, progress=lambda p: print(p.inserted))
+    print(report.inserted, report.rejected, report.verified)
+    print(db.import_dry_run("more.jsonl", "people").would_fail)   # writes nothing
+```
+
+On an encrypted database `create_index` is refused unless you pass
+`reveal_values_in_encrypted_file=True`: an index keeps the field's values where
+encryption does not reach, readable by anyone who can read the file. If an import
+fails, the exception's `report` says what was committed before it stopped.
 
 Also available: `scan` / `records`, `delete`, streams (`append`, `events`, `ack`),
 checkpoints (`checkpoint`, `get_checkpoint`), leased tasks (`create_task`,
@@ -75,7 +109,7 @@ The package looks for `driply_ffi.dll` / `libdriply_ffi.so` / `libdriply_ffi.dyl
 this order:
 
 1. the file named by the `DRIPLY_LIBRARY` environment variable;
-2. `driply/_lib/` inside the installed package (for a future bundled wheel);
+2. `driply/_lib/` inside the installed package (where a wheel puts it);
 3. when run from a checkout of the DriplyDB repository, the newest build under
    `target/ffi`, `target/release` or `target/debug`.
 
@@ -85,8 +119,8 @@ Build the library from the repository root:
 cargo build -p driply-ffi --profile ffi
 ```
 
-The package checks the library's ABI version on load and refuses a library it was
-not written for.
+The package checks the library's ABI version on load (major 1, minor 1 or newer)
+and refuses a library it was not written for.
 
 ## Tests
 
@@ -96,3 +130,13 @@ From the repository root, with [uv](https://docs.astral.sh/uv/):
 cargo build -p driply-ffi --profile ffi
 uv run --project sdk/python pytest sdk/python/tests
 ```
+
+Against an installed wheel instead (what CI does on every platform):
+
+```
+python sdk/python/scripts/build_wheel.py
+uv venv wheel-test && uv pip install --python wheel-test dist/driply-*.whl pytest
+DRIPLY_EXPECT_BUNDLED=1 wheel-test/bin/python -m pytest sdk/python/tests   # Scripts\python.exe on Windows
+```
+
+Search (`driply-search`) is not in the C ABI or this package yet; see ADR 0007.

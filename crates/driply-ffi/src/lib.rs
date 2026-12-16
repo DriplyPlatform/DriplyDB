@@ -18,6 +18,7 @@
 #![deny(unsafe_code)]
 
 mod abi;
+mod admin;
 mod error;
 mod json;
 mod ops;

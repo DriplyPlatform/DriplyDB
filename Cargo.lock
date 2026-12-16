@@ -868,6 +868,7 @@ version = "0.2.0-alpha"
 dependencies = [
  "cbindgen",
  "driply-core",
+ "driply-import",
  "driply-memory",
  "driply-ql",
  "driply-types",

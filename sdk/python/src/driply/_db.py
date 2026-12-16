@@ -7,9 +7,19 @@ import os
 from ctypes import byref, c_int32, c_uint64
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Type, Union
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Type, Union
 
 from . import _native as native
+from ._admin import (
+    ImportProgress,
+    ImportReport,
+    IndexInfo,
+    IndexReport,
+    import_options,
+    index_infos,
+    index_report,
+    progress_from_json,
+)
 from ._values import Value, decode, encode
 from .errors import InvalidInputError
 
@@ -152,6 +162,28 @@ def _name(what: str, value: Any) -> native.Str:
     return native.text(value)
 
 
+def _query_args(
+    text: str,
+    params: Optional[Mapping[str, Value]],
+    max_scan_rows: Optional[int],
+    timeout_ms: Optional[int],
+    allowed_collections: Optional[Sequence[str]],
+) -> "tuple[native.Str, native.Str, native.Str]":
+    """The query, params and options arguments shared by ``driply_query`` and ``driply_explain``."""
+    options: Dict[str, Any] = {}
+    if max_scan_rows is not None:
+        options["max_scan_rows"] = max_scan_rows
+    if timeout_ms is not None:
+        options["timeout_ms"] = timeout_ms
+    if allowed_collections is not None:
+        options["allowed_collections"] = list(allowed_collections)
+    return (
+        _name("query", text),
+        native.text(encode(dict(params)) if params else None),
+        native.text(json.dumps(options) if options else None),
+    )
+
+
 class _Operations:
     """Data operations shared by :class:`Database` (each call is its own
     transaction) and :class:`Transaction` (calls are applied together on commit)."""
@@ -216,22 +248,37 @@ class _Operations:
         Put user input in ``params``; it is bound as values and never becomes part
         of the query text.
         """
-        options: Dict[str, Any] = {}
-        if max_scan_rows is not None:
-            options["max_scan_rows"] = max_scan_rows
-        if timeout_ms is not None:
-            options["timeout_ms"] = timeout_ms
-        if allowed_collections is not None:
-            options["allowed_collections"] = list(allowed_collections)
-        data = native.call_json(
-            "driply_query",
-            self._handle,
-            _name("query", text),
-            native.text(encode(dict(params)) if params else None),
-            native.text(json.dumps(options) if options else None),
-        )
+        data = native.call_json("driply_query", self._handle, *_query_args(text, params, max_scan_rows, timeout_ms, allowed_collections))
         out = decode(data or b"{}")
         return QueryResult([Row(**row) for row in out["rows"]], out["count"], out["scanned"])
+
+    def explain(
+        self,
+        text: str,
+        params: Optional[Mapping[str, Value]] = None,
+        *,
+        max_scan_rows: Optional[int] = None,
+        allowed_collections: Optional[Sequence[str]] = None,
+    ) -> str:
+        """How :meth:`query` would run ``text``, without running it: the access path
+        (point lookup, ordered scan, or which index) and a worst-case read bound.
+        Meant for people; the wording may change between versions."""
+        data = native.call_json("driply_explain", self._handle, *_query_args(text, params, max_scan_rows, None, allowed_collections))
+        return str(json.loads(data or b"{}").get("plan", ""))
+
+    # --- secondary indexes (reads) ---
+
+    def indexes(self, collection: Optional[str] = None) -> List[IndexInfo]:
+        """The secondary indexes of ``collection``, or of every collection."""
+        name = native.ABSENT if collection is None else _name("collection", collection)
+        return index_infos(native.call_json("driply_index_list", self._handle, name))
+
+    def verify_indexes(self, collection: Optional[str] = None) -> IndexReport:
+        """Check indexes against their records (of ``collection``, or of every
+        collection) in one snapshot. Reads every record checked. Problems are
+        reported in the result (``ok`` is False), not raised."""
+        name = native.ABSENT if collection is None else _name("collection", collection)
+        return index_report(native.call_json("driply_index_verify", self._handle, name))
 
     # --- streams ---
 
@@ -485,6 +532,174 @@ class Database(_Operations):
             kind, key_arg = _key_args(key, passphrase)
             native.call("driply_backup_with_key", self._handle, dest_arg, kind, key_arg, byref(pairs))
         return pairs.value
+
+    # --- secondary indexes (changes) ---
+    #
+    # These take the database, not a transaction: they work in batches, each its
+    # own transaction, so other writers get their turn in between.
+
+    def create_index(
+        self,
+        collection: str,
+        name: str,
+        field: str,
+        *,
+        build: bool = True,
+        reveal_values_in_encrypted_file: bool = False,
+    ) -> None:
+        """Create a secondary index called ``name`` on ``field`` of ``collection``
+        and build it over the records already there; queries that filter or sort
+        on ``field`` can then use it. :class:`ConflictError` if the name is taken or
+        the field already has an index.
+
+        ``build=False`` only declares it: writes maintain it from then on, but
+        queries use it once :meth:`build_index` has finished it.
+
+        On an encrypted database the index is refused unless
+        ``reveal_values_in_encrypted_file=True``: an index stores the field's values
+        (the first 64 bytes of long strings) where encryption does not reach, so
+        anyone who can read the file can read them. Only say True for fields where
+        that is acceptable.
+        """
+        if not isinstance(reveal_values_in_encrypted_file, bool) or not isinstance(build, bool):
+            raise InvalidInputError("build and reveal_values_in_encrypted_file must be True or False")
+        options: Dict[str, Any] = {}
+        if not build:
+            options["build"] = False
+        if reveal_values_in_encrypted_file:
+            options["reveal_values_in_encrypted_file"] = True
+        native.call(
+            "driply_index_create",
+            self._handle,
+            _name("collection", collection),
+            _name("name", name),
+            _name("field", field),
+            native.text(json.dumps(options) if options else None),
+        )
+
+    def build_index(self, collection: str, name: str) -> None:
+        """Finish building an index (after ``build=False``, or a build that was
+        interrupted). Does nothing for an index that is ready."""
+        native.call("driply_index_build", self._handle, _name("collection", collection), _name("name", name))
+
+    def drop_index(self, collection: str, name: str) -> bool:
+        """Remove an index and its entries. Returns whether it existed."""
+        existed = c_int32(0)
+        native.call("driply_index_drop", self._handle, _name("collection", collection), _name("name", name), byref(existed))
+        return bool(existed.value)
+
+    # --- data import ---
+
+    def import_file(
+        self,
+        source: PathLike,
+        collection: str,
+        *,
+        format: Optional[str] = None,
+        id: Optional[str] = None,
+        conflict: Optional[str] = None,
+        job: Optional[str] = None,
+        max_errors: Optional[int] = None,
+        batch_rows: Optional[int] = None,
+        batch_bytes: Optional[int] = None,
+        max_record_bytes: Optional[int] = None,
+        verify: Optional[bool] = None,
+        restart: Optional[bool] = None,
+        rejects_file: Optional[PathLike] = None,
+        table: Optional[str] = None,
+        delimiter: Optional[str] = None,
+        header: Optional[bool] = None,
+        infer_rows: Optional[int] = None,
+        null_token: Optional[str] = None,
+        types: Optional[Mapping[str, str]] = None,
+        progress: Optional[Callable[[ImportProgress], None]] = None,
+    ) -> ImportReport:
+        """Import a file into ``collection``: JSON Lines, a JSON array, CSV, or (when
+        the library has SQLite) a table of a SQLite file.
+
+        ``format``: "jsonl", "json", "csv", "sqlite"; by default from the file
+        extension. ``id``: where record IDs come from: "field:NAME", "row" (the row
+        number), "pk" or "rowid" (SQLite); by default the field ``id`` (or the SQLite
+        primary key). ``conflict``: what to do with an ID that already exists:
+        "fail" (default), "skip" or "overwrite". ``max_errors``: how many bad rows
+        to tolerate (default 0). CSV: ``delimiter``, ``header``, ``infer_rows``,
+        ``null_token``; ``types`` maps column names to "string", "int", "float",
+        "bool" or "json". ``table``: the SQLite table.
+
+        Rows are committed in batches (``batch_rows``, ``batch_bytes``), each with
+        the job's checkpoint. If the import stops (an error, a crash, the process
+        killed), calling this again with the same arguments continues after the
+        last committed batch, with no duplicates; ``restart=True`` starts over.
+        Afterwards the source and the collection are read again and compared
+        (``verify``, default on).
+
+        ``progress`` is called after every committed batch with an
+        :class:`ImportProgress`. It cannot stop the import; an exception it raises
+        is re-raised once the import has finished.
+
+        On failure the error raised has a ``report`` attribute: the
+        :class:`ImportReport` of what was committed before it stopped (or None).
+        """
+        options = import_options(source, collection, dict(
+            format=format, id=id, conflict=conflict, job=job, max_errors=max_errors, batch_rows=batch_rows,
+            batch_bytes=batch_bytes, max_record_bytes=max_record_bytes, verify=verify, restart=restart,
+            rejects_file=rejects_file, table=table, delimiter=delimiter, header=header, infer_rows=infer_rows,
+            null_token=null_token, types=types,
+        ))
+        raised: List[BaseException] = []
+
+        def receive(data: bytes) -> None:
+            if progress is None or raised:
+                return
+            try:
+                progress(progress_from_json(data))
+            except BaseException as e:  # noqa: B902 - re-raised below, after the library returns
+                raised.append(e)
+
+        callback = native.progress_callback(receive) if progress is not None else native.NO_PROGRESS
+        data, error = native.call_json_and_error("driply_import", self._handle, native.text(options), callback, None)
+        report = ImportReport.from_json(data) if data else None
+        if error is not None:
+            error.report = report
+            raise error
+        if raised:
+            raise raised[0]
+        assert report is not None
+        return report
+
+    def import_dry_run(
+        self,
+        source: PathLike,
+        collection: str,
+        *,
+        format: Optional[str] = None,
+        id: Optional[str] = None,
+        conflict: Optional[str] = None,
+        job: Optional[str] = None,
+        max_errors: Optional[int] = None,
+        max_record_bytes: Optional[int] = None,
+        table: Optional[str] = None,
+        delimiter: Optional[str] = None,
+        header: Optional[bool] = None,
+        infer_rows: Optional[int] = None,
+        null_token: Optional[str] = None,
+        types: Optional[Mapping[str, str]] = None,
+    ) -> ImportReport:
+        """Read the whole source and report what :meth:`import_file` would do with
+        the same arguments, writing nothing: rejected rows, IDs already taken
+        (``conflicts``), the estimated size against this database's quota, and in
+        ``would_fail`` the reasons the real import would stop (empty: it would not)."""
+        options = import_options(source, collection, dict(
+            format=format, id=id, conflict=conflict, job=job, max_errors=max_errors, max_record_bytes=max_record_bytes,
+            table=table, delimiter=delimiter, header=header, infer_rows=infer_rows, null_token=null_token, types=types,
+        ))
+        data, error = native.call_json_and_error("driply_import_dry_run", self._handle, native.text(options))
+        report = ImportReport.from_json(data) if data else None
+        if error is not None:
+            error.report = report
+            raise error
+        assert report is not None
+        return report
 
     @property
     def closed(self) -> bool:
