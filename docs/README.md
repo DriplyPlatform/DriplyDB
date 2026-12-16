@@ -26,6 +26,7 @@
 | [0007](adr/0007-c-abi.md) | C ABI for other languages: numeric handles, JSON values, per-thread error message, transactions on a worker thread, generated header; Python SDK over ctypes | Proposed 15 Dec 2026 (0006 is taken by the secondary-indexes branch) |
 | [0010](adr/0010-mcp-server.md) | Read-only MCP server over stdio (`driply-mcp`, rmcp 3.14.0, MCP 2026-07-28 and 2025-11-25): redb opened read-only, closed-by-default allow-list, operator-supplied keys, bounded answers | Proposed 15 Dec 2026 |
 | [0009](adr/0009-vault-keys-rotation-identities.md) | Vault: database keys from the OS keystore, key files or passphrases behind one trait (built); data-key rotation with a key ID per value, agent identities, audited key access (designed) | Part 1 built 15 Dec 2026; rest proposed, awaiting review |
+| [0011](adr/0011-change-feed-and-snapshots.md) | Change feed in `driply-core`: commit sequence numbers and a bounded log written in the same transaction (feature flag bit 1, format stays v1), values referenced not copied; positions carry a random token per commit so a restored or rolled-back database is detected; long-lived read snapshots with a deadline, a limit and a list of open readers | Proposed 16 Dec 2026 |
 
 ## Reproducing the benchmark files
 

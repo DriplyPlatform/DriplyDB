@@ -9,19 +9,19 @@
 //!   inside `BEGIN` before returning, so a reader sees exactly the commits that
 //!   preceded `read()`.
 
-use crate::{file_bytes, Backend, BackendKind, BackendOptions, Durability, KvRead, KvWrite, WriterSlot};
+use crate::{file_bytes, Backend, BackendKind, BackendOptions, Durability, KvRead, KvWrite, OwnedRead, WriterSlot};
 use driply_types::{Error, Result};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Connections kept for reuse; more may exist briefly under heavy read load.
 const MAX_POOLED_READERS: usize = 64;
 
 pub struct SqliteBackend {
     writer: Mutex<Connection>,
-    readers: Mutex<Vec<Connection>>,
+    readers: Arc<Mutex<Vec<Connection>>>,
     path: PathBuf,
     pending_writers: AtomicUsize,
     opts: BackendOptions,
@@ -97,7 +97,7 @@ impl SqliteBackend {
             .map_err(map_err)?;
         Ok(SqliteBackend {
             writer: Mutex::new(writer),
-            readers: Mutex::new(Vec::new()),
+            readers: Arc::new(Mutex::new(Vec::new())),
             path,
             pending_writers: AtomicUsize::new(0),
             opts,
@@ -135,20 +135,13 @@ impl Backend for SqliteBackend {
     }
 
     fn read(&self) -> Result<Box<dyn KvRead + '_>> {
-        let pooled = self.readers.lock().map_err(poisoned)?.pop();
-        let conn = match pooled {
-            Some(c) => c,
-            None => Self::connect(&self.path, &self.opts, false, self.vfs.as_deref())?,
-        };
-        // A deferred transaction takes its snapshot at the first read.
-        conn.execute_batch("BEGIN").map_err(map_err)?;
-        let pinned =
-            conn.prepare_cached("SELECT 1 FROM kv LIMIT 1").and_then(|mut s| s.query_row([], |_| Ok(())).optional());
-        if let Err(e) = pinned {
-            let _ = conn.execute_batch("ROLLBACK");
-            return Err(map_err(e));
-        }
-        Ok(Box::new(SqliteRead { conn: Some(conn), pool: &self.readers }))
+        Ok(self.pinned_reader()?)
+    }
+
+    /// A pooled connection inside a read transaction. It keeps the WAL from being
+    /// checkpointed past its snapshot until it is dropped.
+    fn snapshot(&self) -> Result<OwnedRead> {
+        Ok(self.pinned_reader()?)
     }
 
     fn write(&self) -> Result<Box<dyn KvWrite + '_>> {
@@ -163,12 +156,31 @@ impl Backend for SqliteBackend {
     }
 }
 
-struct SqliteRead<'a> {
-    conn: Option<Connection>,
-    pool: &'a Mutex<Vec<Connection>>,
+impl SqliteBackend {
+    fn pinned_reader(&self) -> Result<Box<SqliteRead>> {
+        let pooled = self.readers.lock().map_err(poisoned)?.pop();
+        let conn = match pooled {
+            Some(c) => c,
+            None => Self::connect(&self.path, &self.opts, false, self.vfs.as_deref())?,
+        };
+        // A deferred transaction takes its snapshot at the first read.
+        conn.execute_batch("BEGIN").map_err(map_err)?;
+        let pinned =
+            conn.prepare_cached("SELECT 1 FROM kv LIMIT 1").and_then(|mut s| s.query_row([], |_| Ok(())).optional());
+        if let Err(e) = pinned {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(map_err(e));
+        }
+        Ok(Box::new(SqliteRead { conn: Some(conn), pool: self.readers.clone() }))
+    }
 }
 
-impl KvRead for SqliteRead<'_> {
+struct SqliteRead {
+    conn: Option<Connection>,
+    pool: Arc<Mutex<Vec<Connection>>>,
+}
+
+impl KvRead for SqliteRead {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         get(self.conn.as_ref().expect("live reader"), key)
     }
@@ -177,7 +189,7 @@ impl KvRead for SqliteRead<'_> {
     }
 }
 
-impl Drop for SqliteRead<'_> {
+impl Drop for SqliteRead {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
             if conn.execute_batch("ROLLBACK").is_ok() {

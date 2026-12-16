@@ -5,7 +5,7 @@
 //! consumer reads after its stored offset, processes, then acknowledges. Event IDs
 //! make producers idempotent.
 
-use crate::{Read, WriteTxn, MAX_SCAN_LIMIT};
+use crate::{Change, Read, WriteTxn, MAX_SCAN_LIMIT};
 use driply_types::{
     decode_envelope, encode_envelope, prefix_end, tag, validate_id, validate_name, Error, KeyBuf, Result, Value,
 };
@@ -128,6 +128,7 @@ impl WriteTxn<'_> {
         self.put_tracked(&event_key(self.ws, sid, seq), &encode_envelope(seq, &body), None)?;
         self.put_tracked(&id_key, &seq.to_be_bytes(), None)?;
         self.kv.put(&hkey, &seq.to_be_bytes())?;
+        self.note(Change::EventAppended { stream: stream.to_string(), event_id: event_id.to_string(), seq })?;
         Ok(Appended { seq, duplicate: false })
     }
 
@@ -159,7 +160,8 @@ impl WriteTxn<'_> {
     fn set_offset(&mut self, stream: &str, consumer: &str, seq: u64) -> Result<()> {
         validate_id("consumer", consumer)?;
         let sid = self.ensure_name(tag::STREAM_NAME, "stream", stream)?;
-        self.kv.put(&consumer_key(self.ws, sid, consumer), &seq.to_be_bytes())
+        self.kv.put(&consumer_key(self.ws, sid, consumer), &seq.to_be_bytes())?;
+        self.note(Change::ConsumerMoved { stream: stream.to_string(), consumer: consumer.to_string(), offset: seq })
     }
 
     /// Retention: delete events with `seq <= through`, at most [`MAX_SCAN_LIMIT`]
@@ -196,6 +198,10 @@ impl WriteTxn<'_> {
             let event = decode_event(stored)?;
             self.delete_tracked(key, stored.len())?;
             self.delete_tracked(&event_id_key(self.ws, sid, &event.event_id), 8)?;
+        }
+        if let Some((key, _)) = doomed.last() {
+            let last = u64::from_be_bytes(key[key.len() - 8..].try_into().map_err(|_| Error::corrupt("event key"))?);
+            self.note(Change::EventsTrimmed { stream: stream.to_string(), through: last })?;
         }
         Ok(doomed.len())
     }

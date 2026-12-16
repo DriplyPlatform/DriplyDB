@@ -11,7 +11,7 @@
 
 #![allow(unsafe_code)] // the one place: opening an LMDB environment, see the SAFETY comment
 
-use crate::{file_bytes, Backend, BackendKind, BackendOptions, Durability, KvRead, KvWrite, WriterSlot};
+use crate::{file_bytes, Backend, BackendKind, BackendOptions, Durability, KvRead, KvWrite, OwnedRead, WriterSlot};
 use driply_types::{Error, Result};
 use heed::types::Bytes;
 use heed::{CommitOrAbort, Database, Env, EnvFlags, EnvOpenOptions, MdbError, RoTxn, RwTxn, WithoutTls};
@@ -200,6 +200,14 @@ impl Backend for LmdbBackend {
 
     fn read(&self) -> Result<Box<dyn KvRead + '_>> {
         let txn = self.env().read_txn().map_err(map_err)?;
+        Ok(Box::new(LmdbRead { txn, db: self.db }))
+    }
+
+    /// A read transaction holding its own handle on the environment. It takes one of
+    /// the 1024 reader slots, and no page freed after it is reused until it is dropped.
+    /// Dropping the backend waits for it, so the owner drops snapshots first (core does).
+    fn snapshot(&self) -> Result<OwnedRead> {
+        let txn = self.env().clone().static_read_txn().map_err(map_err)?;
         Ok(Box::new(LmdbRead { txn, db: self.db }))
     }
 

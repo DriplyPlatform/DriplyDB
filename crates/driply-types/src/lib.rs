@@ -377,6 +377,12 @@ pub mod tag {
     pub const CONSUMER: u8 = 0x23;
     pub const CHECKPOINT: u8 = 0x30;
     pub const TASK: u8 = 0x31;
+    /// Change feed commit header: `tag | workspace | commit seq` (ADR 0011).
+    pub const FEED_COMMIT: u8 = 0x40;
+    /// Change feed entry: `tag | workspace | commit seq | index in commit (u32)`.
+    pub const FEED_CHANGE: u8 = 0x41;
+    /// Registered change feed consumer: `tag | workspace | name`.
+    pub const FEED_CONSUMER: u8 = 0x42;
 }
 
 /// Builds logical keys: `tag | workspace u64 BE | fixed-width parts | variable tail`.

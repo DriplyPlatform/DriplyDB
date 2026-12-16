@@ -132,7 +132,8 @@ impl Encryption {
     }
 }
 
-fn random<const N: usize>() -> Result<[u8; N]> {
+/// `N` bytes from the operating system's random source.
+pub fn random<const N: usize>() -> Result<[u8; N]> {
     let mut b = [0u8; N];
     getrandom::fill(&mut b).map_err(|e| Error::Io(format!("operating system random source failed: {e}")))?;
     Ok(b)

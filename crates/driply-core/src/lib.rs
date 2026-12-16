@@ -10,32 +10,41 @@
 #![forbid(unsafe_code)]
 
 mod events;
+mod feed;
 mod index;
 mod migrate;
+mod snapshot;
 mod state;
 
 pub use driply_storage::{owner_only, BackendKind, Durability, Encryption, KdfParams, KeySource, Secret};
 pub use driply_types::{Error, Result, Value};
 pub use events::{Appended, Event, StreamRead};
+pub use feed::{
+    Change, DatabaseId, FeedBatch, FeedCommit, FeedConsumer, FeedPosition, FeedRead, FeedRetention, FeedStatus,
+    FEATURE_CHANGE_FEED,
+};
 pub use index::{
     indexed_value, DropProgress, IndexCheck, IndexEntry, IndexHandle, IndexInfo, IndexKind, IndexOp, IndexOptions,
     IndexRange, IndexRead, IndexState, FEATURE_SECONDARY_INDEXES, INDEX_VALUE_PREFIX_BYTES, MAX_INDEXES_PER_COLLECTION,
 };
 pub use migrate::{MigrationPlan, MigrationPolicy, MigrationStep};
+pub use snapshot::{ReaderInfo, Snapshot};
 pub use state::{Checkpoint, StateRead, Task, TaskStatus};
 
 use driply_storage::{detect, open_backend, Backend, BackendOptions, Detected, KvRead, KvWrite};
 use driply_types::{decode_envelope, encode_envelope, prefix_end, tag, validate_id, validate_name, KeyBuf};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 /// On-disk logical format written by this build. Other versions are rejected.
 pub const FORMAT_VERSION: u64 = 1;
 /// Feature-flag bits this build understands. Bit 0: the file declares secondary indexes
-/// (ADR 0006). A build that does not know a set bit refuses the file.
-pub const KNOWN_FEATURE_FLAGS: u64 = FEATURE_SECONDARY_INDEXES;
+/// (ADR 0006). Bit 1: the file keeps a change feed (ADR 0011). A build that does not know a
+/// set bit refuses the file.
+pub const KNOWN_FEATURE_FLAGS: u64 = FEATURE_SECONDARY_INDEXES | FEATURE_CHANGE_FEED;
 /// Hard cap on rows returned by a single scan call.
 pub const MAX_SCAN_LIMIT: usize = 10_000;
 
@@ -75,6 +84,10 @@ pub struct Options {
     /// Existing files are never changed. Default on. See
     /// `driply_storage::BackendOptions::owner_only` and docs/threat-model.md T31.
     pub owner_only: bool,
+    /// Most [`Snapshot`]s that may be open at once on this handle (ADR 0011).
+    pub max_snapshots: usize,
+    /// Longest lifetime a [`Snapshot`] may ask for (ADR 0011).
+    pub max_snapshot_ttl: Duration,
 }
 
 impl Default for Options {
@@ -92,6 +105,8 @@ impl Default for Options {
             encryption: None,
             verify_on_open: b.verify_on_open,
             owner_only: b.owner_only,
+            max_snapshots: 64,
+            max_snapshot_ttl: Duration::from_secs(600),
         }
     }
 }
@@ -147,7 +162,10 @@ impl NameCache {
 }
 
 pub struct Db {
-    names: NameCache,
+    names: Arc<NameCache>,
+    /// Declared before `backend`, so it is dropped first: it closes every snapshot, which
+    /// the engine needs before it can close.
+    readers: snapshot::Readers,
     backend: Box<dyn Backend>,
     workspace: u64,
     quota: Option<u64>,
@@ -255,10 +273,18 @@ impl Db {
         let backend = match backup_to {
             // `check` refuses (newer, too old, wrong workspace) before any copy is made.
             Some(dest) if migrate::check(&*backend, plan, migrate, options.workspace)?.is_some() => {
-                let tmp =
-                    Db { names: NameCache::default(), backend, workspace: 0, quota: None, options: options.clone() };
-                tmp.backup(dest)?;
-                tmp.backend
+                let snap = backend.read()?;
+                backup_from(
+                    &*snap,
+                    backend.kind(),
+                    backend.is_encrypted(),
+                    0,
+                    &options,
+                    dest,
+                    options.encryption.clone(),
+                )?;
+                drop(snap);
+                backend
             }
             _ => backend,
         };
@@ -333,20 +359,30 @@ impl Db {
                 }
             }
         }
-        Ok(Db { names: NameCache::default(), backend, workspace, quota: options.quota_bytes, options: options.clone() })
+        Ok(Db {
+            names: Arc::default(),
+            readers: snapshot::Readers::default(),
+            backend,
+            workspace,
+            quota: options.quota_bytes,
+            options: options.clone(),
+        })
     }
 
     pub fn workspace(&self) -> u64 {
         self.workspace
     }
 
-    /// Snapshot read transaction. Keep it short: a long-lived snapshot pins old pages.
+    /// Snapshot read transaction. Keep it short: an open reader makes the engine keep old
+    /// data. For a view that must outlive the call, use [`Db::snapshot`].
     pub fn read(&self) -> Result<ReadTxn<'_>> {
-        Ok(ReadTxn { kv: self.backend.read()?, ws: self.workspace, names: Some(&self.names) })
+        let guard = self.readers.txn();
+        Ok(ReadTxn { kv: self.backend.read()?, ws: self.workspace, names: Some(&self.names), _guard: Some(guard) })
     }
 
     /// The single write transaction. Blocks while another writer is active.
     pub fn write(&self) -> Result<WriteTxn<'_>> {
+        self.readers.reap();
         Ok(WriteTxn {
             kv: self.backend.write()?,
             ws: self.workspace,
@@ -354,8 +390,10 @@ impl Db {
             used: None,
             delta: 0,
             encrypted: self.backend.is_encrypted(),
-            index_flag: None,
+            flags: None,
             index_defs: HashMap::new(),
+            feed_changes: Vec::new(),
+            feed_slots: HashMap::new(),
         })
     }
 
@@ -419,87 +457,78 @@ impl Db {
     /// (pass `Some`), and how a copy is made under a different key. Passing `None`
     /// from an encrypted database writes a PLAINTEXT copy: only do that on purpose.
     pub fn backup_with(&self, dest: impl AsRef<Path>, encryption: Option<Encryption>) -> Result<u64> {
-        let dest = dest.as_ref();
-        if dest.exists() {
-            return Err(Error::invalid(format!("backup target already exists: {}", dest.display())));
-        }
-        // An index stores the indexed field's values inside storage keys, which encryption
-        // does not cover (ADR 0006, threat model T34). Indexes made in a plaintext file were
-        // never approved for that, so they are not carried into an encrypted copy.
-        if encryption.is_some()
-            && !self.backend.is_encrypted()
-            && index::any_index(&*self.backend.read()?, self.workspace)?
-        {
-            return Err(Error::invalid(
-                "this plaintext database has secondary indexes, and an index keeps the indexed values readable \
+        let snapshot = self.backend.read()?;
+        backup_from(
+            &*snapshot,
+            self.backend.kind(),
+            self.backend.is_encrypted(),
+            self.workspace,
+            &self.options,
+            dest.as_ref(),
+            encryption,
+        )
+    }
+}
+
+/// The body of `Db::backup_with` and `Snapshot::backup_with`: copy `snapshot` to `dest`.
+pub(crate) fn backup_from(
+    snapshot: &dyn KvRead,
+    kind: BackendKind,
+    source_encrypted: bool,
+    ws: u64,
+    options: &Options,
+    dest: &Path,
+    encryption: Option<Encryption>,
+) -> Result<u64> {
+    if dest.exists() {
+        return Err(Error::invalid(format!("backup target already exists: {}", dest.display())));
+    }
+    // An index stores the indexed field's values inside storage keys, which encryption
+    // does not cover (ADR 0006, threat model T34). Indexes made in a plaintext file were
+    // never approved for that, so they are not carried into an encrypted copy.
+    if encryption.is_some() && !source_encrypted && index::any_index(snapshot, ws)? {
+        return Err(Error::invalid(
+            "this plaintext database has secondary indexes, and an index keeps the indexed values readable \
                  in an encrypted file. Drop the indexes, make the encrypted copy, then create them again in the \
                  copy with the option that accepts this",
-            ));
+        ));
+    }
+    // Build the copy under a temporary name and move it into place only once it is
+    // complete and closed. Writing straight to `dest` would leave a database that
+    // opens fine but holds only part of the data after an error or a crash.
+    let tmp = snapshot::partial_name(dest);
+    let discard = |p: &Path| {
+        let _ = std::fs::remove_file(p);
+        for side in kind.sidecar_files(p) {
+            let _ = std::fs::remove_file(side);
         }
-        // Build the copy under a temporary name and move it into place only once it is
-        // complete and closed. Writing straight to `dest` would leave a database that
-        // opens fine but holds only part of the data after an error or a crash.
-        let mut tmp_name = dest.as_os_str().to_owned();
-        tmp_name.push(".partial");
-        let tmp = PathBuf::from(tmp_name);
-        let kind = self.backend.kind();
-        let discard = |p: &Path| {
-            let _ = std::fs::remove_file(p);
-            for side in kind.sidecar_files(p) {
-                let _ = std::fs::remove_file(side);
-            }
-        };
-        discard(&tmp); // left by an earlier interrupted attempt
-        let copied = match self.copy_into(&tmp, encryption) {
-            Ok(n) => n,
-            Err(e) => {
-                discard(&tmp);
-                return Err(e);
-            }
-        };
-        let finish = || -> Result<()> {
-            // The backend is closed by now. Make the bytes durable before the name appears.
-            std::fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
-            for side in kind.sidecar_files(&tmp) {
-                let _ = std::fs::remove_file(side); // lock files only; data lives in the main file
-            }
-            if dest.exists() {
-                return Err(Error::invalid(format!("backup target already exists: {}", dest.display())));
-            }
-            std::fs::rename(&tmp, dest)?;
-            Ok(())
-        };
-        if let Err(e) = finish() {
+    };
+    discard(&tmp); // left by an earlier interrupted attempt
+    let target_options = Options { encryption, ..options.clone() };
+    let copied = match snapshot::copy_snapshot(snapshot, kind, &target_options, &tmp) {
+        Ok(n) => n,
+        Err(e) => {
             discard(&tmp);
             return Err(e);
         }
-        Ok(copied)
-    }
-
-    /// Copy one snapshot into a new database at `target_path`, closing it before returning.
-    fn copy_into(&self, target_path: &Path, encryption: Option<Encryption>) -> Result<u64> {
-        let snapshot = self.backend.read()?;
-        let target_options = Options { encryption, ..self.options.clone() };
-        let target = open_backend(self.backend.kind(), target_path, Self::backend_options(&target_options, true))?;
-        let mut out = target.write()?;
-        let (mut start, end, mut copied) = (vec![0u8], vec![0xFFu8], 0u64);
-        loop {
-            let page = snapshot.scan(&start, &end, 1000, false)?;
-            for (k, v) in &page {
-                out.put(k, v)?;
-            }
-            copied += page.len() as u64;
-            match page.last() {
-                Some((k, _)) if page.len() == 1000 => {
-                    start = k.clone();
-                    start.push(0);
-                }
-                _ => break,
-            }
+    };
+    let finish = || -> Result<()> {
+        // The backend is closed by now. Make the bytes durable before the name appears.
+        std::fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
+        for side in kind.sidecar_files(&tmp) {
+            let _ = std::fs::remove_file(side); // lock files only; data lives in the main file
         }
-        out.commit()?;
-        Ok(copied)
+        if dest.exists() {
+            return Err(Error::invalid(format!("backup target already exists: {}", dest.display())));
+        }
+        std::fs::rename(&tmp, dest)?;
+        Ok(())
+    };
+    if let Err(e) = finish() {
+        discard(&tmp);
+        return Err(e);
     }
+    Ok(copied)
 }
 
 // ---------------------------------------------------------------------------
@@ -510,6 +539,8 @@ pub struct ReadTxn<'a> {
     kv: Box<dyn KvRead + 'a>,
     ws: u64,
     names: Option<&'a NameCache>,
+    /// Lists this transaction in `Db::readers` while it is open.
+    _guard: Option<snapshot::TxnGuard<'a>>,
 }
 
 pub struct WriteTxn<'a> {
@@ -519,10 +550,14 @@ pub struct WriteTxn<'a> {
     used: Option<u64>,
     delta: i64,
     encrypted: bool,
-    /// Whether the file declares any index (the feature flag), read once per transaction.
-    index_flag: Option<bool>,
+    /// The file's feature flags, read once per transaction when first needed.
+    flags: Option<u64>,
     /// Index definitions per collection id, read once per transaction and collection.
     index_defs: HashMap<u32, Rc<Vec<index::IndexDef>>>,
+    /// What this transaction changed, for the change feed (only when it is on).
+    feed_changes: Vec<feed::Change>,
+    /// Position in `feed_changes` of the change to each thing, so a later change replaces it.
+    feed_slots: HashMap<(i64, String, String), usize>,
 }
 
 fn name_key(tag: u8, ws: u64, name: &str) -> Vec<u8> {
@@ -661,6 +696,16 @@ impl Read for WriteTxn<'_> {
 }
 
 impl WriteTxn<'_> {
+    /// The file's feature flags (`meta/feature_flags`), read once per transaction.
+    pub(crate) fn feature_flags(&mut self) -> Result<u64> {
+        if let Some(f) = self.flags {
+            return Ok(f);
+        }
+        let f = read_u64(&*self.kv, &meta_key("feature_flags"))?.unwrap_or(0);
+        self.flags = Some(f);
+        Ok(f)
+    }
+
     /// Charge `added` bytes and credit `removed` bytes against the quota.
     /// Called before the write it describes, so a refused write changes nothing.
     fn account(&mut self, added: usize, removed: usize) -> Result<()> {
@@ -740,8 +785,10 @@ impl WriteTxn<'_> {
             current.checked_add(1).ok_or_else(|| Error::corrupt(format!("{collection}/{id} has no version left")))?;
         let stored = encode_envelope(version, &value.encode()?);
         let defs = self.index_defs(cid)?;
+        let change = feed::Change::RecordPut { collection: collection.to_string(), id: id.to_string(), version };
         if defs.is_empty() {
             self.put_tracked(&key, &stored, old.map(|o| o.len()))?;
+            self.note(change)?;
             return Ok(version);
         }
         // Record and index entries change together. Everything is charged against the
@@ -755,6 +802,7 @@ impl WriteTxn<'_> {
         self.account(key.len() + stored.len() + changes.added(), removed + changes.removed())?;
         self.kv.put(&key, &stored)?;
         self.apply_index_changes(changes)?;
+        self.note(change)?;
         Ok(version)
     }
 
@@ -780,27 +828,37 @@ impl WriteTxn<'_> {
         match self.kv.get(&key)? {
             None => Ok(false),
             Some(old) => {
+                let (version, payload) = decode_envelope(&old)?;
+                let change =
+                    feed::Change::RecordDeleted { collection: collection.to_string(), id: id.to_string(), version };
                 let defs = self.index_defs(cid)?;
                 if defs.is_empty() {
                     self.delete_tracked(&key, old.len())?;
+                    self.note(change)?;
                     return Ok(true);
                 }
-                let old_value = Value::decode(decode_envelope(&old)?.1)?;
+                let old_value = Value::decode(payload)?;
                 let changes = self.index_changes(&defs, id, Some(&old_value), None)?;
                 self.account(0, key.len() + old.len() + changes.removed())?;
                 self.kv.delete(&key)?;
                 self.apply_index_changes(changes)?;
+                self.note(change)?;
                 Ok(true)
             }
         }
     }
 
     /// Atomically and (by default) durably publish every change made in this transaction.
+    /// With the change feed on, a transaction that changed something gets the next commit
+    /// sequence number and its feed entries, in this same commit.
     pub fn commit(mut self) -> Result<()> {
         if self.delta != 0 {
             let used =
                 i64::try_from(self.used.unwrap_or(0)).unwrap_or(i64::MAX).saturating_add(self.delta).max(0) as u64;
             write_u64(&mut *self.kv, &meta_key("used_bytes"), used)?;
+        }
+        if !self.feed_changes.is_empty() {
+            feed::record_commit(&mut *self.kv, self.ws, &self.feed_changes)?;
         }
         self.kv.commit()
     }
@@ -829,7 +887,7 @@ mod name_cache_tests {
         let cache = NameCache::default();
         let mut data = HashMap::new();
         data.insert(name_key(tag::COLLECTION_NAME, 7, "people"), 5u32.to_be_bytes().to_vec());
-        let txn = ReadTxn { kv: Box::new(Counting(&reads, data)), ws: 7, names: Some(&cache) };
+        let txn = ReadTxn { kv: Box::new(Counting(&reads, data)), ws: 7, names: Some(&cache), _guard: None };
 
         for _ in 0..3 {
             assert_eq!(txn.lookup_name(tag::COLLECTION_NAME, "people").unwrap(), Some(5));
@@ -850,7 +908,7 @@ mod name_cache_tests {
         let reads = Cell::new(0);
         let mut data = HashMap::new();
         data.insert(name_key(tag::COLLECTION_NAME, 7, "people"), 5u32.to_be_bytes().to_vec());
-        let txn = ReadTxn { kv: Box::new(Counting(&reads, data)), ws: 7, names: None };
+        let txn = ReadTxn { kv: Box::new(Counting(&reads, data)), ws: 7, names: None, _guard: None };
         for _ in 0..3 {
             txn.lookup_name(tag::COLLECTION_NAME, "people").unwrap();
         }

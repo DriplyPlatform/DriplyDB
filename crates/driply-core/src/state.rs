@@ -11,7 +11,7 @@
 //! If the worker cannot tell whether the action happened, it records `Uncertain`
 //! and something reconciles later. Driply does not promise exactly-once effects.
 
-use crate::{Read, WriteTxn};
+use crate::{Change, Read, WriteTxn};
 use driply_types::{decode_envelope, encode_envelope, tag, validate_id, Error, KeyBuf, Result, Value};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -153,6 +153,7 @@ impl WriteTxn<'_> {
             .ok_or_else(|| Error::corrupt(format!("checkpoint for {agent:?} has no version left")))?;
         let stored = encode_envelope(next, &payload.encode()?);
         self.put_tracked(&key, &stored, old.map(|o| o.len()))?;
+        self.note(Change::Checkpoint { agent: agent.to_string(), version: next })?;
         Ok(next)
     }
 
@@ -168,7 +169,8 @@ impl WriteTxn<'_> {
     fn store_task(&mut self, task: &mut Task, old_len: Option<usize>) -> Result<()> {
         task.version = task.version.checked_add(1).ok_or_else(|| Error::corrupt("task has no version left"))?;
         let stored = encode_task(task)?;
-        self.put_tracked(&task_key(self.ws, &task.id), &stored, old_len)
+        self.put_tracked(&task_key(self.ws, &task.id), &stored, old_len)?;
+        self.note(Change::Task { id: task.id.clone(), version: task.version })
     }
 
     /// Create a pending task. `Conflict` if the ID is taken.
