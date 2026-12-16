@@ -6,7 +6,7 @@ agent memory with recall, checkpoints and leased tasks. Written in TypeScript;
 types included. The database engine is Rust, loaded as a native addon.
 
 Status: alpha, like the engine. **Not published to npm.** Design and reasons:
-[ADR 0011](../../docs/adr/0011-node-sdk.md).
+[ADR 0012](../../docs/adr/0012-node-sdk.md).
 
 ## Use
 

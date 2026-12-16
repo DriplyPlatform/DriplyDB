@@ -146,9 +146,7 @@ and T50 to T59 in `docs/threat-model.md`):
 
 ### What the tests cover
 
-488 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption; 10 more check the change feed and snapshots on every backend, with and without encryption). The same storage and core tests run once per backend.
-488 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
-484 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
+542 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption; 10 more check the change feed and snapshots on every backend, with and without encryption). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.
@@ -187,8 +185,7 @@ file always opens with the engine that wrote it, detected from its header. Files
 are not interchangeable between engines. The comparison and the proposed decision
 are in [docs/adr/0001-storage-backend.md](docs/adr/0001-storage-backend.md); all project records are indexed in [docs/README.md](docs/README.md).
 
-Binaries land in `target/release/`: `driply` (CLI), `driply-studio` and `driply-bench`.
-Binaries land in `target/release/`: `driply` (CLI), `driply-mcp` (MCP server) and `driply-bench`.
+Binaries land in `target/release/`: `driply` (CLI), `driply-mcp` (MCP server), `driply-studio`, `driply-vault` and `driply-bench`.
 
 ## Try it
 
@@ -407,7 +404,7 @@ on a device.
 
 `sdk/node` is a TypeScript package (`@driply/node`, not published) over a native
 addon, `crates/driply-node`, built with napi-rs directly on the engine crates
-(ADR 0011). Every method returns a promise and the work runs on the addon's own
+(ADR 0012). Every method returns a promise and the work runs on the addon's own
 threads, so Node's JavaScript thread is never blocked. 64-bit integers come back
 exactly (as a `bigint` when a JavaScript number cannot hold them) and bytes as
 `Uint8Array`. Errors are `DriplyError` subclasses with the same codes as the C ABI.
@@ -526,7 +523,7 @@ The settings can also live in a JSON file passed as `--config mcp.json`:
 | `driply-search` | Optional. Keyword, vector and hybrid search over documents kept as ordinary records. The index is derived data that can always be rebuilt. Nothing else depends on it. |
 | `driply-cli` | The `driply` binary. |
 | `driply-ffi` | The C ABI: handles, error codes, JSON values, generated `driply.h`. The way in for C, Python and future mobile SDKs. |
-| `driply-node` | Node.js addon (napi-rs) behind the TypeScript SDK in `sdk/node`: async calls on its own threads, exact 64-bit integers and bytes (ADR 0011). |
+| `driply-node` | Node.js addon (napi-rs) behind the TypeScript SDK in `sdk/node`: async calls on its own threads, exact 64-bit integers and bytes (ADR 0012). |
 | `driply-studio` | The `driply-studio` binary: read-only web page for one database file, on 127.0.0.1 (DRIP-017). |
 | `driply-mcp` | Read-only MCP server over stdio for AI agents (`driply-mcp` binary, ADR 0010). |
 | `driply-vault` | Where a database key comes from (OS keystore, key file, passphrase) behind one trait, and the `driply-vault` binary. Optional; core does not depend on it. |
@@ -774,37 +771,21 @@ reserved the space. Same caveat as above: one uncontrolled Windows workstation.
   redb is the accepted default (ADR 0001); SQLite is untuned.
 - Search (`driply-search`, ADR 0008): keyword (Thai segmented), exact vector and hybrid
   search, the DriplyQL `search` stage and hybrid memory recall are built. Not built: the
-  Grephi adapter, a change feed instead of the outbox, an embedding model inside Driply
-  (the caller supplies vectors), and runs at 1 million documents (DRIP-005, DRIP-006).
-- A real server: `driply-server` is the S0 spike only. Replication beyond the spike,
-  sync and the offline mesh (DRIP-007, DRIP-013).
-- Search is a first version (`driply-search`, ADR 0008): keyword, exact vector and hybrid search
-  with an index worker; USearch is opt-in and its recall is unproven. Not built: the DriplyQL
-  `search` stage, vector candidates in memory recall, Thai word segmentation, the Grephi adapter,
-  and runs at 1 million documents (DRIP-005, DRIP-006).
-- A production server: `driply-server` is an unsupported pilot (Raft log not encrypted,
-  fixed membership, one group, no security review yet). Sync and the offline mesh (DRIP-007, DRIP-013).
-- Flutter, Kotlin, Swift and TypeScript SDKs; linked Android/iOS libraries and any
-  test on a device (DRIP-011). The C ABI and a Python SDK exist (ADR 0007) and are
-  verified on Windows only.
-- A real server: `driply-server` is the S0 spike only. Replication beyond the spike,
-  sync and the offline mesh (DRIP-007, DRIP-013).
-- Flutter, Kotlin and Swift SDKs; linked Android/iOS libraries and any
-  test on a device (DRIP-011). The C ABI and a Python SDK exist (ADR 0007), and a
-  TypeScript SDK for Node.js (ADR 0011, not published to npm); all verified on Windows only.
+  Grephi adapter, a switch from the outbox to the core change feed, an embedding model
+  inside Driply (the caller supplies vectors), and runs at 1 million documents (DRIP-005,
+  DRIP-006). Search is not yet in the C ABI, the Python or the Node SDK.
+- A production server: `driply-server` is an unsupported pilot (S1, first part: Raft log
+  not encrypted, fixed membership, one group, no backups, no security review yet). Sync
+  and the offline mesh (DRIP-007, DRIP-013).
+- Flutter, Kotlin and Swift SDKs; linked Android/iOS libraries and any test on a device
+  (DRIP-011). The C ABI and a Python SDK exist (ADR 0007), and a TypeScript SDK for
+  Node.js (ADR 0012); all verified on Windows only, and nothing is published to PyPI or npm.
 - SQL, Redis and PostgreSQL adapters (DRIP-012). MCP exists read-only over stdio only
   (no HTTP transport, redb files only).
 - Import from servers (PostgreSQL, Redis, MongoDB, Qdrant) and Parquet, export, and
   an all-or-nothing import through a staging collection (DRIP-018). File import
   (JSON, CSV, SQLite) is built, see "Importing data".
-- Search (DRIP-006) in `driply-search` (see [Search](#search-optional-crate)). Not built:
-  an embedding model inside Driply (the caller supplies vectors), the Grephi adapter, and
-  the 1M-document milestone.
-- Server, replication, sync (DRIP-007, DRIP-013).
-- Flutter/Kotlin/Swift and TypeScript SDKs, Android/iOS builds (DRIP-011). Search
-  through the C ABI and the Python SDK. Published Python wheels (built, not uploaded).
-- SQL, MCP, Redis and PostgreSQL adapters (DRIP-012).
-- Authentication and an audit log (DRIP-008, DRIP-016). The host process is fully
+- Authentication and an audit log in the embedded library (DRIP-008, DRIP-016; the server pilot has both). The host process is fully
   trusted. Encryption at rest exists with limits, see above and ADR 0003: IDs and
   names are not hidden, there is no key recovery, and the design has had no
   independent review. Keys can be kept in the OS keystore (`driply-vault`); data-key

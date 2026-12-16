@@ -257,7 +257,7 @@ jobs:
       - run: cargo check -p driply-ffi --target aarch64-apple-ios
 
   # The Node.js SDK (sdk/node) over its napi-rs addon (crates/driply-node),
-  # docs/adr/0011-node-sdk.md. Builds the addon the way it would ship (profile "ffi":
+  # docs/adr/0012-node-sdk.md. Builds the addon the way it would ship (profile "ffi":
   # optimized, panics unwind so a bug becomes an InternalError), runs the TypeScript
   # build, the type tests and the Node tests on each platform, and lays out the
   # per-platform npm package. Nothing is published: every package.json is private.

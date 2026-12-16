@@ -25,7 +25,7 @@
       "x86_64-unknown-linux-gnu",
       "aarch64-apple-darwin"
     ],
-    "packages": "npm/<platform>: per-platform packages. A release would add them as optionalDependencies of this package (docs/adr/0011-node-sdk.md); they are left out until the @driply npm scope is registered, so an install can never fetch a stranger's package of that name."
+    "packages": "npm/<platform>: per-platform packages. A release would add them as optionalDependencies of this package (docs/adr/0012-node-sdk.md); they are left out until the @driply npm scope is registered, so an install can never fetch a stranger's package of that name."
   },
   "scripts": {
     "build:native": "node scripts/build-native.mjs",

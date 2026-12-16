@@ -6,7 +6,7 @@
 //
 // The "ffi" profile is release with panic = "unwind": a bug inside DriplyDB then
 // becomes an InternalError in JavaScript instead of ending the Node process
-// (docs/adr/0007-c-abi.md, decision 7; docs/adr/0011-node-sdk.md).
+// (docs/adr/0007-c-abi.md, decision 7; docs/adr/0012-node-sdk.md).
 // Extra arguments after "--" go to cargo (for example "-- --features sqlite").
 
 import { execFileSync } from "node:child_process";

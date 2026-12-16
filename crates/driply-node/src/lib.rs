@@ -1,6 +1,6 @@
 //! driply-node: the Node.js addon behind the TypeScript SDK in `sdk/node`.
 //!
-//! Design and reasons: docs/adr/0011-node-sdk.md. In short:
+//! Design and reasons: docs/adr/0012-node-sdk.md. In short:
 //!
 //! * Built with napi-rs directly over the engine crates (not over the C ABI), as a
 //!   Node-API addon, so one binary works with every Node version from 18 on, with

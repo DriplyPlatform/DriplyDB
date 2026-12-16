@@ -1,7 +1,7 @@
 // DriplyDB for Node.js: the public API.
 //
 // Every method returns a promise. The database work runs on threads of the native
-// addon, never on the JavaScript thread (docs/adr/0011-node-sdk.md).
+// addon, never on the JavaScript thread (docs/adr/0012-node-sdk.md).
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { InvalidInputError } from "./errors";

@@ -1,9 +1,9 @@
-# ADR 0011: The Node.js and TypeScript SDK
+# ADR 0012: The Node.js and TypeScript SDK
 
 Status: **Proposed, built on 16 December 2026.** Nothing is published to npm. The owner decisions this record
 asks for are listed at the end.
 Spec: DRIP-011 (SDKs: "opaque handles, stable error codes, cancellation and close"), DRIP-001 (stable error codes)
-Related: ADR 0007 (the C ABI and the Python SDK), ADR 0003 (encryption at rest), `docs/threat-model.md` T70
+Related: ADR 0007 (the C ABI and the Python SDK), ADR 0003 (encryption at rest), `docs/threat-model.md` T75
 
 ## Question
 
@@ -174,7 +174,7 @@ folder (`npm run build:native`), then the platform package.
 
 The platform packages are **not** listed as `optionalDependencies` yet. The `@driply` scope is not registered
 on npm (checked 16 December 2026). Listing names nobody owns would mean that anyone who registered the scope
-later could have their code installed and loaded by `npm install` here (dependency confusion, threat model T70).
+later could have their code installed and loaded by `npm install` here (dependency confusion, threat model T75).
 The release step adds them once the owner holds the scope.
 
 Prebuilt binaries are planned for three platforms only: Windows x64, Linux x64 with glibc, macOS on Apple
