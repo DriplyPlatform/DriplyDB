@@ -8,7 +8,8 @@
 //! | Provider | Where the key is | Notes |
 //! |---|---|---|
 //! | [`KeystoreKey`] | the operating system's keystore: Windows Credential Manager, macOS Keychain, Linux Secret Service | 32 random bytes, stored under a name such as `orders` |
-//! | [`KeyFile`] | a file holding 32 raw bytes or 64 hexadecimal characters | the format `driply keygen` writes |
+//! | [`KeyFile`] | a file holding 32 raw bytes or 64 hexadecimal characters | the format `driply keygen` writes; the key is in clear |
+//! | [`DpapiKeyFile`] | a file holding the key encrypted with Windows DPAPI for the current user | Windows only |
 //! | [`Passphrase`] | a passphrase from the caller or an environment variable | stretched with Argon2id by the database |
 //!
 //! ```no_run
@@ -25,15 +26,20 @@
 //! the operating system's keystore API, by the allocator, or in swap are outside this crate's
 //! control (threat model T26).
 //!
-//! Key rotation, scoped agent identities and audited key access are designed in ADR 0009 and
-//! not built here.
+//! Key rotation (offline only in v1, with `driply rekey`), scoped agent identities and audited
+//! key access are designed in ADR 0009 and not built here.
+//!
+//! The only `unsafe` code is the two Windows DPAPI calls in `src/dpapi/windows.rs`; the rest of
+//! the crate denies it.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
+mod dpapi;
 mod key;
 mod keystore;
 mod sources;
 
+pub use dpapi::DpapiKeyFile;
 pub use key::{DbKey, KEY_LEN};
 pub use keystore::{KeyName, KeystoreKey, OsKeystore};
 pub use sources::{KeyFile, Passphrase};

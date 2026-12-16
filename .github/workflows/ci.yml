@@ -66,6 +66,34 @@ jobs:
       - name: Test memory recall (keyword and hybrid)
         run: cargo test -p driply-memory
 
+  # driply-vault's OS keystore round trip on Linux, against a real Secret Service
+  # (ADR 0009, owner decision O4). A CI runner has no desktop session, so the test job above
+  # skips it; here gnome-keyring is started inside a private D-Bus session with a throwaway
+  # password (the keyring lives in the runner's temporary home and is thrown away with it).
+  # DRIPLY_VAULT_REQUIRE_KEYSTORE=1 turns "no keystore" into a test failure instead of a skip.
+  # NOT YET RUN with gnome-keyring: in WSL Ubuntu 26.04 only the no-keystore half was checked
+  # (the tests skip, and fail with DRIPLY_VAULT_REQUIRE_KEYSTORE=1); installing gnome-keyring
+  # there needs the owner's approval.
+  vault-linux-keystore:
+    name: vault keystore round trip (Linux, Secret Service)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install gnome-keyring and dbus
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gnome-keyring dbus dbus-x11
+      - name: Build the tests first (outside the D-Bus session, so its timeouts are not spent compiling)
+        run: cargo test -p driply-vault --no-run
+      - name: Run the vault tests with a Secret Service
+        env:
+          DRIPLY_VAULT_REQUIRE_KEYSTORE: "1"
+        run: |
+          dbus-run-session -- sh -c '
+            printf "driply-ci-throwaway" | gnome-keyring-daemon --unlock --components=secrets > /dev/null &&
+            cargo test -p driply-vault -- --nocapture
+          '
+
   lint:
     runs-on: ubuntu-latest
     steps:

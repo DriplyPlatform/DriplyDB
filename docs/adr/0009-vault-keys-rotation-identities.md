@@ -1,10 +1,10 @@
 # ADR 0009: Vault: key custody, data-key rotation, agent identities and audited key access
 
-Status: **Part 1 (key custody) built, 15 December 2026. Parts 2 to 4 are a design proposal, not built, not reviewed.**
+Status: **Part 1 (key custody) built, 15 December 2026; extended 16 December 2026 with export, a Windows DPAPI key file and a Linux CI keystore job (owner decisions O2 to O4). Parts 2 to 4 are a design proposal, not built, not reviewed.**
 Like ADR 0003, this was written by the implementer and needs the independent review of T27 before it is relied on.
 Spec: DRIP-016 (Vault), DRIP-008
 Related: ADR 0003 (encryption at rest), ADR 0004 (format migrations), ADR 0005 (server, decision 7: key file),
-`docs/threat-model.md` (T22 to T27, T50 to T57), `crates/driply-vault`
+`docs/threat-model.md` (T22 to T27, T50 to T59), `crates/driply-vault`
 
 ## Words used here
 
@@ -25,7 +25,8 @@ trait, `KeyProvider`:
 | `KeystoreKey` | Windows Credential Manager | Generic credential `driply/db-key/<name>`, **local persistence** (does not roam with a domain profile; the crate's own default is roaming and was overridden, checked by a test). Windows protects it with DPAPI for the signed-in user. |
 | | macOS login Keychain | Service `driply-db-key`, account `<name>`. Compiles in CI; **never run** (no Mac here). |
 | | Linux / FreeBSD Secret Service | GNOME Keyring or KWallet over D-Bus (`secret-service` 6 on zbus 6, pure Rust, encrypted DH transfer session), attributes `service=driply-db-key`, `username=<name>`. On a headless server there is none; the error says so and points to key files. Checked on Linux (WSL, headless): the error path only. |
-| `KeyFile` | a file, 32 raw bytes or 64 hex characters | what `driply keygen` writes, owner-only (T31) |
+| `DpapiKeyFile` (Windows) | a file holding the key encrypted with DPAPI for the current user | Added 16 December 2026 (owner decision O3). Owner-only file; format below. |
+| `KeyFile` | a file, 32 raw bytes or 64 hex characters | what `driply keygen` and `driply-vault export` write, owner-only (T31); the key is in clear |
 | `Passphrase` | a string or an environment variable | Argon2id in the database (ADR 0003) |
 
 A keystore entry is 40 bytes: the marker `DRIPKEY1` and the key. The marker lets `check` refuse a foreign secret saved
@@ -35,6 +36,37 @@ The `driply-vault` command has `store` (`--generate`, `--stdin`, `--from-key-fil
 twice), `check` (optionally `--db FILE` to prove the key opens it) and `remove --yes`. Keys are never accepted as
 arguments and never printed. `store` refuses to overwrite without `--replace`.
 
+Added on 16 December 2026 (still key custody; not the rotation design of Part 2):
+
+- **`export NAME --to-key-file FILE`** (owner decision O2): copies a keystore key into a new key file in the `driply
+  keygen` format, created owner-only (T31) and never over an existing file; the file is read back and compared, and
+  removed again if that fails. `export --dpapi-file IN --to-key-file FILE` does the same for a DPAPI key file. The output
+  carries a warning that the file holds the key in clear and must be kept offline (T59). Not built: the audit event
+  recommended with O2 (audit is Part 4, not built).
+- **DPAPI key file** (owner decision O3): `store --to-dpapi-file FILE [INPUT]`, `check --dpapi-file FILE [--db FILE]`
+  and `DpapiKeyFile`, a `KeyProvider`. The file is the 8 bytes `DRIPDPA1` followed by the blob `CryptProtectData`
+  returns for the 40-byte `DRIPKEY1` form of the key, made in **current-user scope**, with no UI allowed and with the
+  fixed extra data `driply-vault dpapi key file v1` (not a secret: it only keeps programs that call DPAPI without it
+  from decrypting the blob by accident). The file is created owner-only and never overwritten, and is decrypted again
+  before `store` returns. What it protects against and what it does not: T58.
+  - **Machine scope is not offered.** With `CRYPTPROTECT_LOCAL_MACHINE` every account on the machine, services
+    included, can decrypt the blob, so only the file permissions would protect it: no better than a plain owner-only
+    key file against other local users, and the machine key is recoverable from a copied disk with the registry hives.
+    It would only help a key shared by several Windows accounts, which nothing in v1 needs. Recommended: leave it out
+    (question for the owner below).
+  - **Why our own `unsafe`.** No maintained, safe Rust wrapper for user-scope DPAPI was found: the crates on crates.io
+    are small single-author projects, and `windows-dpapi` offers machine scope only. `src/dpapi/windows.rs` (about 100
+    lines) calls `CryptProtectData`/`CryptUnprotectData` through Microsoft's `windows-sys` 0.61 (already used by
+    `driply-storage`), with SAFETY comments; the decrypted buffer Windows returns is wiped before `LocalFree`. That
+    module is the only place `unsafe` is allowed; the crate root now says `#![deny(unsafe_code)]` instead of
+    `forbid`, and the `driply-vault` binary still forbids it.
+- **`check --key-file FILE`**, and `check` now reports `owner_only` for key files and DPAPI key files, with a warning
+  when other accounts may read the file.
+- **A Linux CI job with a Secret Service** (owner decision O4): `vault-linux-keystore` installs gnome-keyring, starts
+  it inside `dbus-run-session` unlocked with a throwaway password, and runs the vault tests with
+  `DRIPLY_VAULT_REQUIRE_KEYSTORE=1`, which makes a missing keystore a failure instead of a skip. Not run yet (see the
+  status at the end of this ADR).
+
 **Crate choice.** On Windows and macOS, `keyring-core` 1.1 and its per-platform stores
 (`windows-native-keyring-store` 1.1, `apple-native-keyring-store` 1.0) from the open-source-cooperative `keyring-rs`
 project, which split into these crates in version 4 (current: `keyring` 4.2, released in 2026). On Linux and FreeBSD,
@@ -42,14 +74,13 @@ project, which split into these crates in version 4 (current: `keyring` 4.2, rel
 (`zbus-secret-service-keyring-store` 1.0.1) is still built on zbus 5, whose sub-crates `zvariant`, `zvariant_derive`
 and `zbus_names` were declared unmaintained by RustSec in October 2026 (RUSTSEC-2026-0370 to 0372: merged into zbus 6),
 which fails the CI `cargo audit --deny warnings` job. `secret-service` 6 is on zbus 6. The `libdbus` adapter was not
-used because it links a C library. The OS calls and their `unsafe` live in those crates, so `driply-vault` has
-`#![forbid(unsafe_code)]`. None needs a C compiler (OpenSSL is avoided with the `crypto-rust` feature), so the redb-only
+used because it links a C library. The keystore OS calls and their `unsafe` live in those crates (the DPAPI key file,
+added 16 December 2026, has its own small `unsafe` module, see above). None needs a C compiler (OpenSSL is avoided with the `crypto-rust` feature), so the redb-only
 build still has no C code. Cost: about 150 extra crates in the Linux build (zbus and its async runtime).
 
-**Not built in Part 1, on purpose:** a separate DPAPI-protected key file on Windows (Credential Manager already uses
-DPAPI; a second mechanism would mean our own `unsafe` code for no new protection; it can be added if the owner wants keys
-that move with a file rather than with the Windows profile); export of a generated key for backup (owner decision O2
-below); TPM, systemd-creds, cloud KMS or HSM providers (each is a new `KeyProvider`; none needed for v1).
+**Not built in Part 1, on purpose:** a separate DPAPI-protected key file and export (both added 16 December 2026, above, after
+owner decisions O2 and O3); TPM, systemd-creds, cloud KMS or HSM providers (each is a new `KeyProvider`; none needed for
+v1).
 
 ## Part 2, design: rotating the data key
 
@@ -168,20 +199,31 @@ Credential Manager of its own that operators rarely manage. Vault fits around it
    snapshots shipped as files would then need re-sealing on install. Per-replica DEKs are proposed (a stolen replica
    file reveals nothing about another replica's key), pending the server design.
 
-## Owner decisions this ADR needs
+## Owner decisions
 
-**Owner decision, 15 December 2026:** O1 offline rotation only for v1; O2 add `export` (not built yet). O3 and O4 are still open.
+All four are decided.
 
-- **O1. Online rotation (format v2) or offline only (`backup_with`) for v1?** Recommended: offline for v1, documented as
-  the procedure; format v2 when the server needs rolling rotation.
+- **O1. Online rotation (format v2) or offline only (`backup_with`) for v1?** **Decided 15 December 2026: offline only
+  for v1.** `rekey` replaces the KEK; `backup_with` into a new file replaces the DEK. Format v2 (Part 2 of this ADR)
+  waits until the server needs rolling rotation.
 - **O2. Backup of a keystore key.** `store --generate` creates a key that exists only in the keystore; losing the OS
-  profile loses the data (T51). Options: a `driply-vault export --to-key-file` (owner-only), or require users to
-  generate a key file first and import it (`--from-key-file`), keeping the file offline. Recommended: add export, with
-  an audit event.
-- **O3. Windows: is Credential Manager enough,** or is a DPAPI-protected key file also wanted (keys that travel with a
-  file rather than the Windows profile)?
-- **O4. macOS and Linux keystore tests skip in CI when no keystore works**, rather than failing. Accept, or set up a
-  Secret Service in the Linux CI job (gnome-keyring under dbus-run-session) to run the round trip there too?
+  profile loses the data (T51). **Decided 15 December 2026: add `export`.** Built 16 December 2026 as `driply-vault
+  export NAME --to-key-file FILE` (owner-only, never overwrites, key never printed, a warning to keep the file
+  offline). The audit event recommended with it is not built: audit (Part 4) is not built.
+- **O3. Windows: is Credential Manager enough, or is a DPAPI-protected key file also wanted?** **Decided 16 December
+  2026: add a DPAPI key file as an extra source.** Built 16 December 2026, current-user scope only (`store
+  --to-dpapi-file`, `check --dpapi-file`, `DpapiKeyFile`).
+- **O4. macOS and Linux keystore tests skip in CI when no keystore works.** **Decided 16 December 2026: run the round
+  trip in Linux CI with a Secret Service rather than skipping.** Built as the `vault-linux-keystore` job. macOS still
+  skips when its keychain is unusable.
+
+### Still open for the owner
+
+- **O5. DPAPI machine scope.** Not built; recommended to stay out of v1 (reasons above). Say if a key shared by several
+  Windows accounts on one machine is needed.
+- **O6. The CI job is not yet proven.** Installing gnome-keyring in the local WSL Ubuntu (to run the same commands before
+  CI) needs root there and was not done without the owner's approval; only the no-keystore half was run in WSL. The
+  first CI run, or an approved local install, settles it.
 
 ## Questions for the independent reviewer (T27)
 

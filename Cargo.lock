@@ -1044,6 +1044,7 @@ dependencies = [
  "secret-service",
  "serde_json",
  "windows-native-keyring-store",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
