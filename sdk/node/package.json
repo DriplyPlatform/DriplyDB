@@ -1,0 +1,40 @@
+{
+  "name": "@driply/node",
+  "version": "0.2.0-alpha",
+  "description": "DriplyDB for Node.js: an embedded database for AI agents (records, streams, memory, agent state, DriplyQL).",
+  "private": true,
+  "license": "UNLICENSED",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist/"
+  ],
+  "engines": {
+    "node": ">=18.17"
+  },
+  "napi": {
+    "binaryName": "driply",
+    "targets": [
+      "x86_64-pc-windows-msvc",
+      "x86_64-unknown-linux-gnu",
+      "aarch64-apple-darwin"
+    ],
+    "packages": "npm/<platform>: per-platform packages. A release would add them as optionalDependencies of this package (docs/adr/0011-node-sdk.md); they are left out until the @driply npm scope is registered, so an install can never fetch a stranger's package of that name."
+  },
+  "scripts": {
+    "build:native": "node scripts/build-native.mjs",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/tsconfig.json",
+    "test": "node --expose-gc --test --test-concurrency=1 test/api.test.mjs test/misuse.test.mjs test/concurrency.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.0",
+    "typescript": "~5.9.3"
+  }
+}

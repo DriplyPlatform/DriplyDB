@@ -1,0 +1,12 @@
+{
+  "name": "@driply/node-win32-x64-msvc",
+  "version": "0.2.0-alpha",
+  "description": "The DriplyDB native addon for win32-x64-msvc. Installed automatically by @driply/node; do not depend on it directly.",
+  "private": true,
+  "license": "UNLICENSED",
+  "main": "driply.win32-x64-msvc.node",
+  "files": ["driply.win32-x64-msvc.node"],
+  "os": ["win32"],
+  "cpu": ["x64"],
+  "engines": { "node": ">=18.17" }
+}

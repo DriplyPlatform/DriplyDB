@@ -228,6 +228,52 @@ jobs:
       - run: cargo check -p driply-ffi --target aarch64-linux-android
       - run: cargo check -p driply-ffi --target aarch64-apple-ios
 
+  # The Node.js SDK (sdk/node) over its napi-rs addon (crates/driply-node),
+  # docs/adr/0011-node-sdk.md. Builds the addon the way it would ship (profile "ffi":
+  # optimized, panics unwind so a bug becomes an InternalError), runs the TypeScript
+  # build, the type tests and the Node tests on each platform, and lays out the
+  # per-platform npm package. Nothing is published: every package.json is private.
+  # NOT YET RUN: the same steps were run by hand on Windows only.
+  node-sdk:
+    name: Node SDK (${{ matrix.os }}, Node ${{ matrix.node }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, node: 22, triple: win32-x64-msvc }
+          - { os: ubuntu-latest, node: 22, triple: linux-x64-gnu }
+          - { os: ubuntu-latest, node: 24, triple: linux-x64-gnu }
+          - { os: macos-14, node: 22, triple: darwin-arm64 }   # Apple silicon runner
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: sdk/node
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci
+      - name: Build the addon (driply.${{ matrix.triple }}.node)
+        run: node scripts/build-native.mjs
+      - run: npm run build
+      - name: Type tests (correct use compiles, misuse does not)
+        run: npm run typecheck
+      - run: npm test
+      - name: Lay out the platform package (not published)
+        shell: bash
+        run: |
+          cp driply.${{ matrix.triple }}.node npm/${{ matrix.triple }}/
+          (cd npm/${{ matrix.triple }} && npm pack --dry-run)
+          npm pack --dry-run
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driply-node-${{ matrix.triple }}-node${{ matrix.node }}
+          path: sdk/node/npm/${{ matrix.triple }}/
+          if-no-files-found: error
+
   # Golden fixtures are frozen: a change to an existing one means the on-disk format
   # changed without a migration. Fail the build on that, whatever the tests say.
   fixtures-frozen:

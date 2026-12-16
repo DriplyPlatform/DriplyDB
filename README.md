@@ -376,6 +376,33 @@ macOS (tests and wheels) are in CI but those jobs have not run yet. Search is no
 in the C ABI yet (ADR 0007, section 13). Android and iOS: the engine and the C ABI pass `cargo check` for
 `aarch64-linux-android` and `aarch64-apple-ios`; nothing has been linked or run
 on a device.
+## Using it from Node.js and TypeScript
+
+`sdk/node` is a TypeScript package (`@driply/node`, not published) over a native
+addon, `crates/driply-node`, built with napi-rs directly on the engine crates
+(ADR 0011). Every method returns a promise and the work runs on the addon's own
+threads, so Node's JavaScript thread is never blocked. 64-bit integers come back
+exactly (as a `bigint` when a JavaScript number cannot hold them) and bytes as
+`Uint8Array`. Errors are `DriplyError` subclasses with the same codes as the C ABI.
+
+```ts
+import { open, ConflictError } from "@driply/node";
+
+const db = await open("app.drip");
+await db.put("people", "ada", { name: "Ada", age: 36 });
+await db.transaction(async (tx) => {          // saved together, or not at all
+  await tx.put("people", "bob", { name: "Bob", age: 25 });
+  await tx.append("audit", "evt-1", { added: "bob" });
+});
+const { rows } = await db.query("from people | filter age > $min", { params: { min: 30 } });
+await db.close();
+```
+
+Build and test it from `sdk/node`: `npm ci`, `npm run build:native`, `npm run build`,
+`npm test` (49 tests: normal use, misuse, concurrency) and `npm run typecheck`. See
+`sdk/node/README.md`. Verified on Windows with Node 26 only; the CI job for Windows,
+Linux and macOS arm64 has not run yet.
+
 ## MCP server (read-only, for AI agents)
 
 `driply-mcp` lets an AI agent (Claude Desktop, Claude Code or any other Model Context
@@ -471,7 +498,8 @@ The settings can also live in a JSON file passed as `--config mcp.json`:
 | `driply-ql` | DriplyQL parser, planner, bounded executor, `explain`. |
 | `driply-search` | Optional. Keyword, vector and hybrid search over documents kept as ordinary records. The index is derived data that can always be rebuilt. Nothing else depends on it. |
 | `driply-cli` | The `driply` binary. |
-| `driply-ffi` | The C ABI: handles, error codes, JSON values, generated `driply.h`. The only way in for non-Rust languages. |
+| `driply-ffi` | The C ABI: handles, error codes, JSON values, generated `driply.h`. The way in for C, Python and future mobile SDKs. |
+| `driply-node` | Node.js addon (napi-rs) behind the TypeScript SDK in `sdk/node`: async calls on its own threads, exact 64-bit integers and bytes (ADR 0011). |
 | `driply-studio` | The `driply-studio` binary: read-only web page for one database file, on 127.0.0.1 (DRIP-017). |
 | `driply-mcp` | Read-only MCP server over stdio for AI agents (`driply-mcp` binary, ADR 0010). |
 | `driply-vault` | Where a database key comes from (OS keystore, key file, passphrase) behind one trait, and the `driply-vault` binary. Optional; core does not depend on it. |
@@ -479,7 +507,7 @@ The settings can also live in a JSON file passed as `--config mcp.json`:
 | `driply-server` | **Unsupported pilot (S1, first part); not for the internet.** An OpenRaft 0.10.2 group of three nodes whose state machine applies replicated commands to `driply-core` databases on redb, over gRPC with TLS 1.3 (mutual TLS between nodes), server-issued tokens, roles and hash-chained audit logs. Tested by a deterministic simulation with network faults and crashes, power-loss tests and a localhost cluster. Raft log not yet encrypted. See `docs/server-design.md` sections 15-17. |
 
 Dependencies point toward core; core imports nothing from memory, query, CLI or FFI.
-`sdk/python` is the Python package over `driply-ffi`.
+`sdk/python` is the Python package over `driply-ffi`; `sdk/node` is the TypeScript package over `driply-node`.
 
 ## Behaviour you can rely on
 
@@ -732,6 +760,11 @@ reserved the space. Same caveat as above: one uncontrolled Windows workstation.
 - Flutter, Kotlin, Swift and TypeScript SDKs; linked Android/iOS libraries and any
   test on a device (DRIP-011). The C ABI and a Python SDK exist (ADR 0007) and are
   verified on Windows only.
+- A real server: `driply-server` is the S0 spike only. Replication beyond the spike,
+  sync and the offline mesh (DRIP-007, DRIP-013).
+- Flutter, Kotlin and Swift SDKs; linked Android/iOS libraries and any
+  test on a device (DRIP-011). The C ABI and a Python SDK exist (ADR 0007), and a
+  TypeScript SDK for Node.js (ADR 0011, not published to npm); all verified on Windows only.
 - SQL, Redis and PostgreSQL adapters (DRIP-012). MCP exists read-only over stdio only
   (no HTTP transport, redb files only).
 - Import from servers (PostgreSQL, Redis, MongoDB, Qdrant) and Parquet, export, and
