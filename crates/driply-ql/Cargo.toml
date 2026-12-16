@@ -7,6 +7,9 @@ publish.workspace = true
 [dependencies]
 driply-types.workspace = true
 driply-core.workspace = true
+# Only to name the storage read trait in the adapter that hands a transaction to a
+# search index (`search` stage). Already a dependency of driply-core.
+driply-storage.workspace = true
 
 [dev-dependencies]
 # SQLite is the oracle for the differential test (tests/differential.rs). The test

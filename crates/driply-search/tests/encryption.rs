@@ -117,41 +117,52 @@ fn the_index_key_is_itself_encrypted_inside_the_database() {
 }
 
 #[test]
-fn memory_only_writes_nothing_and_plaintext_must_be_asked_for() {
+fn memory_only_writes_nothing_and_readable_leftovers_are_removed_when_sealed() {
+    // Every protection setting, so that adding one (for example a readable index for
+    // an encrypted database, removed by owner decision on 16 December 2026) fails to
+    // compile here and gets a test of its own.
+    for p in [Protection::Auto, Protection::MemoryOnly] {
+        match p {
+            Protection::Auto | Protection::MemoryOnly => {}
+        }
+    }
     let temp = Temp::new("enc-modes");
-    let db = temp.encrypted_db();
-    let d = fill(&db);
     let (keyword, vector) = *engines().last().unwrap();
 
-    let mut memory = config(keyword, vector, Some(temp.index_dir()));
+    // Readable index files in the directory, left by an index of a plaintext database
+    // (no setting writes readable files for an encrypted one).
+    {
+        let plain_db = open_db(&temp.0.join("plain.drip"), false);
+        let pd = fill(&plain_db);
+        let index = SearchIndex::open(&plain_db, config(keyword, vector, Some(temp.index_dir()))).unwrap();
+        index.sync(&plain_db).unwrap();
+        index.flush(&plain_db).unwrap();
+        assert_eq!(index.status(&plain_db).unwrap().storage, "plain");
+        drop(index);
+        let bytes = all_bytes(&temp.index_dir());
+        assert!(contains(&bytes, PRINCIPAL.as_bytes()) && contains(&bytes, pd.id.as_bytes()));
+    }
+
+    let db = temp.encrypted_db();
+    let d = fill(&db);
+    let memory_dir = temp.0.join("memory-only");
+    let mut memory = config(keyword, vector, Some(memory_dir.clone()));
     memory.protection = Protection::MemoryOnly;
     let index = SearchIndex::open(&db, memory).unwrap();
     index.sync(&db).unwrap();
     index.flush(&db).unwrap();
     assert_eq!(index.status(&db).unwrap().storage, "memory");
-    assert!(!temp.index_dir().exists(), "memory-only must not even create the directory");
+    assert!(!memory_dir.exists(), "memory-only must not even create the directory");
     assert_eq!(keyword_ids(&index, &db, WORD, &Access::all()), [ID]);
     drop(index);
 
-    // Asking for readable files on an encrypted database works, and leaks: this is the
-    // documented cost of that setting.
-    let mut plaintext = config(keyword, vector, Some(temp.index_dir()));
-    plaintext.protection = Protection::PlaintextEvenIfEncrypted;
-    let index = SearchIndex::open(&db, plaintext).unwrap();
-    index.sync(&db).unwrap();
-    index.flush(&db).unwrap();
-    assert_eq!(index.status(&db).unwrap().storage, "plain");
-    drop(index);
-    let bytes = all_bytes(&temp.index_dir());
-    assert!(contains(&bytes, PRINCIPAL.as_bytes()) && contains(&bytes, d.id.as_bytes()));
-
-    // Going back to the default discards the readable index data it can no longer
-    // trust and replaces the snapshot with a sealed one.
+    // The encrypted database's index, opened on the directory with readable leftovers,
+    // deletes the readable data and keeps only sealed snapshots.
     let index = SearchIndex::open(&db, config(keyword, vector, Some(temp.index_dir()))).unwrap();
     index.sync(&db).unwrap();
     index.flush(&db).unwrap();
     assert_eq!(index.status(&db).unwrap().storage, "sealed");
-    assert_index_matches_db(&index, &db, "back to sealed");
+    assert_index_matches_db(&index, &db, "sealed over leftovers");
     drop(index);
     let bytes = all_bytes(&temp.index_dir());
     for (what, needle) in secrets(&d) {

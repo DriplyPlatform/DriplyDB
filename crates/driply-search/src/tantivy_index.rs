@@ -54,7 +54,9 @@ struct Fields {
 fn schema() -> (Schema, Fields) {
     let mut b = Schema::builder();
     let text = TextOptions::default().set_indexing_options(
-        TextFieldIndexing::default().set_tokenizer("default").set_index_option(IndexRecordOption::WithFreqs),
+        TextFieldIndexing::default()
+            .set_tokenizer(crate::text::TOKENIZER)
+            .set_index_option(IndexRecordOption::WithFreqs),
     );
     let fields = Fields {
         key: b.add_text_field("key", STRING),
@@ -155,6 +157,7 @@ impl TantivyKeywordIndex {
                 }
             }
         };
+        index.tokenizers().register(crate::text::TOKENIZER, DriplyTokenizer);
         let writer: IndexWriter = index.writer(writer_heap_bytes.max(15_000_000)).map_err(tv)?;
         let reader = index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into().map_err(tv)?;
         Ok(TantivyKeywordIndex {
@@ -402,5 +405,48 @@ impl KeywordIndex for TantivyKeywordIndex {
             b.score.total_cmp(&a.score).then_with(|| (&a.collection, &a.id).cmp(&(&b.collection, &b.id)))
         });
         Ok(out)
+    }
+}
+
+/// [`crate::analyze`] as a Tantivy tokenizer, so Tantivy cuts words exactly as the
+/// built-in index and the query side do (Thai included).
+#[derive(Clone)]
+struct DriplyTokenizer;
+
+struct DriplyTokens {
+    tokens: std::vec::IntoIter<crate::text::Token>,
+    current: tantivy::tokenizer::Token,
+    position: usize,
+}
+
+impl tantivy::tokenizer::Tokenizer for DriplyTokenizer {
+    type TokenStream<'a> = DriplyTokens;
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> DriplyTokens {
+        DriplyTokens {
+            tokens: crate::text::analyze(text).into_iter(),
+            current: tantivy::tokenizer::Token::default(),
+            position: 0,
+        }
+    }
+}
+
+impl tantivy::tokenizer::TokenStream for DriplyTokens {
+    fn advance(&mut self) -> bool {
+        let Some(t) = self.tokens.next() else { return false };
+        self.current = tantivy::tokenizer::Token {
+            offset_from: t.start,
+            offset_to: t.end,
+            position: self.position,
+            text: t.text,
+            position_length: 1,
+        };
+        self.position += 1;
+        true
+    }
+    fn token(&self) -> &tantivy::tokenizer::Token {
+        &self.current
+    }
+    fn token_mut(&mut self) -> &mut tantivy::tokenizer::Token {
+        &mut self.current
     }
 }

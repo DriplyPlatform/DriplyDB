@@ -7,3 +7,7 @@ bench-results.json
 /fuzz/target
 /fuzz/corpus
 /fuzz/artifacts
+
+# Built by hand only (see its Cargo.toml); not part of the workspace.
+/crates/driply-search/tools/*/Cargo.lock
+/crates/driply-search/tools/*/target

@@ -1,6 +1,7 @@
 //! The document and chunk schema (ADR 0008), the transactional write helpers that keep
 //! the outbox in step with the records, and the caller's access description.
 
+use crate::text::tokenize;
 use driply_core::{Read, StreamRead, WriteTxn};
 use driply_types::{validate_id, validate_name, Error, Result, Value};
 
@@ -248,6 +249,17 @@ fn outbox_event(tx: &mut WriteTxn<'_>, collection: &str, id: &str, now_ms: u64) 
     Ok(seq)
 }
 
+/// Record in the outbox that record `id` of `collection` was written or deleted, in the
+/// caller's transaction. For records in another shape than [`Document`] (see
+/// [`crate::SearchConfig::decode`]); [`put_document`] and [`delete_document`] call it
+/// themselves. Returns the event's sequence number, which such a record must store as
+/// its revision so that a search can tell whether it changed since it was indexed.
+pub fn note_change(tx: &mut WriteTxn<'_>, collection: &str, id: &str, now_ms: u64) -> Result<u64> {
+    check_collection(collection)?;
+    validate_id("record id", id)?;
+    outbox_event(tx, collection, id, now_ms)
+}
+
 /// Store or replace a document and record the change in the outbox, both in the
 /// caller's transaction. Returns the document's new revision. `now_ms` is only used to
 /// report how old unindexed changes are.
@@ -331,13 +343,6 @@ pub(crate) fn acl_permits(principals: Option<&[String]>, acl: &[String]) -> bool
         None => true,
         Some(who) => acl.iter().any(|entry| entry == PUBLIC || who.iter().any(|p| p == entry)),
     }
-}
-
-/// Lower-cased runs of letters and digits, at most 40 bytes each. This is what the
-/// built-in keyword index and [`HashEmbedder`] use; Tantivy's default analyzer
-/// behaves the same way for the same input.
-pub fn tokenize(text: &str) -> impl Iterator<Item = String> + '_ {
-    text.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty() && t.len() <= 40).map(|t| t.to_lowercase())
 }
 
 /// Split `text` into pieces of at most `max_bytes`, each overlapping the previous one

@@ -120,6 +120,7 @@ and T50 to T57 in `docs/threat-model.md`):
 ### What the tests cover
 
 488 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption; 10 more check the change feed and snapshots on every backend, with and without encryption). The same storage and core tests run once per backend.
+488 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.
@@ -522,13 +523,27 @@ Measurements: `docs/bench/search-100k.md`.
   approximate vector index (C++, needs a C++17 compiler; built and tested on Windows
   only so far).
 - With an encrypted database the index is kept in memory and saved only as encrypted
-  snapshots; see T40 in `docs/threat-model.md` for what that does and does not cover.
+  snapshots; there is no setting that writes a readable index for an encrypted
+  database (owner decision, 16 December 2026). See T40 in `docs/threat-model.md` for
+  what that does and does not cover.
+- **Thai.** Words are cut by the Unicode rules with a dictionary for Thai (ICU4X, pure
+  Rust), so `กฎหมายแรงงาน` is found by `แรงงาน`. Thai digits match Arabic digits (`๒๕๖๗`
+  = `2567`). On a small hand-made set of Thai legal and government texts this found
+  every relevant document in the top 5 (the first version found 40%):
+  `docs/bench/thai-keyword-recall.md`. The same word cutting is used by memory recall.
+- **From DriplyQL:** `from docs | search $q | limit 10` (feature `ql`, see DriplyQL below).
+- **Vectors.** The exact vector index is the default and never misses. USearch (approximate,
+  needs a C++ compiler) was measured on 22,306 real bge-m3 embeddings of Thai and English
+  text: it finds 98.6% of the true ten nearest with Driply's settings, in a few milliseconds.
+  Exact search took 11 ms per query at 22k chunks and 60–100 ms at 200k, so USearch is
+  recommended above about 100,000 chunks: `docs/bench/search-real-embeddings.md`.
 
 ```
 cargo test -p driply-search                       # no optional engine, no C compiler
-cargo test -p driply-search --features tantivy    # still no C compiler
+cargo test -p driply-search --features tantivy,ql # still no C compiler
 cargo test -p driply-search --all-features        # adds USearch (C++)
 cargo run --release -p driply-search --all-features --example search_bench -- --docs 100000 --recall
+cargo run --release -p driply-search --features usearch --example real_recall -- corpus.f32 queries.f32
 ```
 
 ### DriplyQL
@@ -549,7 +564,16 @@ from <collection> | filter <field> <op> <value|$param> | select a, b
   rather than returning a partial answer. A `limit` directly after the filters
   stops the scan early.
 - `$params` are bound as values, never spliced into the query text.
-- `search` and `as_of` parse but are refused: they are gated extensions.
+- `search <text|$param>` must be the first stage. It needs a search index, passed to
+  `driply_ql::execute_with` / `run_with` / `explain_with` as a `SearchSource`
+  (`driply_search::QlSearch`, feature `ql`, carries the caller's `Access`). It yields
+  the best matches, best first, with the score in `_score`: as many as a `limit`
+  directly after it asks for, otherwise 100. Later stages work on those rows only.
+  Every match is read again from the query's own snapshot and dropped if it was
+  deleted, changed since it was indexed, or is not readable by the caller.
+  `Output::index_lag` says how far behind the index was. Without a search index the
+  stage is refused as before (so the MCP server and the C ABI still refuse it).
+- `as_of` parses but is refused: it is a gated extension.
 - A filter or `sort ... | limit` on an indexed field reads through the index. The
   answer is the same as without the index, only faster; `explain` shows which is used.
 
@@ -616,7 +640,16 @@ Memories live in the `_memory` collection. `recall` is keyword-based (BM25) over
 at most 10,000 records per call, restricted to one scope, skipping expired
 records, with deterministic ordering. `context` deduplicates, fills a token
 budget in rank order, flags truncation, and returns source references with every
-item. Token counts are a characters/4 estimate and are labelled as such.
+item. Token counts are a characters/4 estimate and are labelled as such. Words are cut
+as the search index cuts them (Thai included).
+
+Vector recall is opt-in: `remember_embedded` stores a memory with its embedding (its
+`embedding_model_id` names the model) and records the write in the search outbox; a
+`driply_search::SearchIndex` opened with `memory_index_config(model, dims)` follows it;
+`recall_hybrid` combines the keyword ranking with the nearest memories by reciprocal
+rank fusion. Vector candidates are re-read and dropped if forgotten, replaced, of
+another scope or expired, however far behind the index is. Plain `remember` writes no
+outbox event (it does when it replaces an embedded memory, so the index drops it).
 
 ## Benchmarks
 
@@ -675,10 +708,10 @@ reserved the space. Same caveat as above: one uncontrolled Windows workstation.
 
 - Follow-ups to the backend decision. All three engines work and pass the same tests;
   redb is the accepted default (ADR 0001); SQLite is untuned.
-- Search is a first version (`driply-search`, ADR 0008): keyword, exact vector and hybrid search
-  with an index worker; USearch is opt-in and its recall is unproven. Not built: the DriplyQL
-  `search` stage, vector candidates in memory recall, Thai word segmentation, the Grephi adapter,
-  and runs at 1 million documents (DRIP-005, DRIP-006).
+- Search (`driply-search`, ADR 0008): keyword (Thai segmented), exact vector and hybrid
+  search, the DriplyQL `search` stage and hybrid memory recall are built. Not built: the
+  Grephi adapter, a change feed instead of the outbox, an embedding model inside Driply
+  (the caller supplies vectors), and runs at 1 million documents (DRIP-005, DRIP-006).
 - A real server: `driply-server` is the S0 spike only. Replication beyond the spike,
   sync and the offline mesh (DRIP-007, DRIP-013).
 - Flutter, Kotlin, Swift and TypeScript SDKs; linked Android/iOS libraries and any
@@ -689,9 +722,9 @@ reserved the space. Same caveat as above: one uncontrolled Windows workstation.
 - Import from servers (PostgreSQL, Redis, MongoDB, Qdrant) and Parquet, export, and
   an all-or-nothing import through a staging collection (DRIP-018). File import
   (JSON, CSV, SQLite) is built, see "Importing data".
-- Search (DRIP-006) is a first version in `driply-search` (see [Search](#search-optional-crate)). Not built:
-  the `search` stage in DriplyQL, vector candidates in memory recall, a real embedding model
-  (the caller supplies vectors), the Grephi adapter, and the 1M-document milestone.
+- Search (DRIP-006) in `driply-search` (see [Search](#search-optional-crate)). Not built:
+  an embedding model inside Driply (the caller supplies vectors), the Grephi adapter, and
+  the 1M-document milestone.
 - Server, replication, sync (DRIP-007, DRIP-013).
 - FFI, Flutter/Kotlin/Swift SDKs, Android/iOS builds (DRIP-011). Python and
   TypeScript SDKs.

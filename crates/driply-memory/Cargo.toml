@@ -7,3 +7,6 @@ publish.workspace = true
 [dependencies]
 driply-types.workspace = true
 driply-core.workspace = true
+# Word cutting shared with the search index (Thai segmentation), and the vector index
+# behind `recall_hybrid`. Default features only: pure Rust, no C or C++ compiler.
+driply-search.workspace = true

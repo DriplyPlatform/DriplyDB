@@ -45,7 +45,11 @@ pub struct VectorConfig {
     pub dimensions: usize,
 }
 
-/// What may be written to disk about an encrypted database (ADR 0008).
+/// What may be written to disk (ADR 0008).
+///
+/// There is deliberately no setting that writes a readable index next to an encrypted
+/// database (owner decision, 16 December 2026): the index of an encrypted database is
+/// always sealed or kept in memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protection {
     /// Plaintext database: ordinary index files. Encrypted database: the index is held
@@ -53,10 +57,6 @@ pub enum Protection {
     Auto,
     /// Keep nothing on disk even when a directory is configured.
     MemoryOnly,
-    /// Ordinary, readable index files even though the database is encrypted. This
-    /// leaks the indexed text to anyone who can read the index directory; it exists
-    /// for deployments that protect the directory by other means.
-    PlaintextEvenIfEncrypted,
 }
 
 #[derive(Debug, Clone)]
@@ -89,7 +89,17 @@ pub struct SearchConfig {
     /// snapshot files are always checked). Reads the whole keyword index once; a
     /// damaged index is discarded and refilled instead of being trusted.
     pub verify_on_open: bool,
+    /// Turns a stored record into the [`Document`] that is indexed and re-checked. The
+    /// default, [`Document::from_value`], reads records written by [`crate::put_document`].
+    /// Another shape (for example agent memories, see `driply-memory`) supplies its own;
+    /// its records must carry a revision that changes on every write, as
+    /// [`crate::note_change`] provides, and their changes must go through the outbox.
+    /// A record the decoder refuses is left out of the index.
+    pub decode: Decoder,
 }
+
+/// See [`SearchConfig::decode`].
+pub type Decoder = fn(id: &str, value: &Value) -> Result<Document>;
 
 impl SearchConfig {
     /// Keyword search (Tantivy when compiled in, otherwise the built-in index) over
@@ -113,16 +123,18 @@ impl SearchConfig {
             writer_heap_bytes: 128 * 1024 * 1024,
             owner_only: true,
             verify_on_open: true,
+            decode: Document::from_value,
         }
     }
 
     /// Text that changes whenever data indexed under the old configuration would be
-    /// wrong for the new one.
+    /// wrong for the new one. `v2`: words are cut by [`crate::analyze`] (Thai segmentation,
+    /// Thai digits); an index written by `v1` is refilled.
     fn fingerprint(&self) -> String {
         let mut collections = self.collections.clone();
         collections.sort();
         let vector = self.vector.as_ref().map_or(String::new(), |v| format!("{}:{}", v.model, v.dimensions));
-        format!("v1|{}|{}", collections.join(","), vector)
+        format!("v2|{}|{}", collections.join(","), vector)
     }
 }
 
@@ -407,7 +419,7 @@ impl SearchIndex {
             (Some(dir), Protection::Auto) if encrypted => {
                 Storage::Sealed { dir: dir.clone(), key, owner_only: config.owner_only }
             }
-            (Some(dir), _) => Storage::Plain { dir: dir.clone(), owner_only: config.owner_only },
+            (Some(dir), Protection::Auto) => Storage::Plain { dir: dir.clone(), owner_only: config.owner_only },
         };
         if let Some(dir) = storage.dir() {
             std::fs::create_dir_all(dir)?;
@@ -585,7 +597,7 @@ impl SearchIndex {
                 }
                 let current = match tx.get(collection, id)? {
                     None => None,
-                    Some(rec) => match Document::from_value(id, &rec.value) {
+                    Some(rec) => match (self.config.decode)(id, &rec.value) {
                         Ok(doc) => Some(doc),
                         Err(_) => {
                             report.skipped += 1;
@@ -711,7 +723,7 @@ impl SearchIndex {
                 let Some(last) = page.last() else { break };
                 after = Some(last.id.clone());
                 for rec in &page {
-                    match Document::from_value(&rec.id, &rec.value) {
+                    match (self.config.decode)(&rec.id, &rec.value) {
                         Ok(doc) => {
                             report.upserts += 1;
                             for part in parts {
@@ -739,6 +751,35 @@ impl SearchIndex {
         if request.strict {
             self.sync(db)?;
         }
+        // The snapshot comes first: anything indexed after it has a revision the
+        // snapshot does not know and is dropped by the re-check.
+        let tx = db.read()?;
+        self.search_with(&tx, request, access)
+    }
+
+    /// Like [`SearchIndex::search`], but every candidate is re-checked in the caller's
+    /// transaction `tx` (read or write), so the hits agree with everything else the
+    /// caller reads in it. Used by the DriplyQL `search` stage and by memory recall.
+    /// `strict` is refused here: catching up needs the database, not a transaction;
+    /// call [`SearchIndex::sync`] first instead.
+    pub fn search_in<T: Read + ?Sized>(
+        &self,
+        tx: &T,
+        request: &SearchRequest,
+        access: &Access,
+    ) -> Result<SearchResponse> {
+        if request.strict {
+            return Err(Error::invalid("a strict search needs the database: call sync first, or use search"));
+        }
+        self.search_with(tx, request, access)
+    }
+
+    fn search_with<T: Read + ?Sized>(
+        &self,
+        tx: &T,
+        request: &SearchRequest,
+        access: &Access,
+    ) -> Result<SearchResponse> {
         let text = request.text.as_deref().filter(|t| !t.trim().is_empty());
         let keyword = match (text, &self.keyword) {
             (Some(text), Some(index)) => Some((text, index)),
@@ -770,10 +811,7 @@ impl SearchIndex {
             .cloned()
             .collect();
 
-        // The snapshot comes first: anything indexed after it has a revision the
-        // snapshot does not know and is dropped by the re-check.
-        let tx = db.read()?;
-        let (_, lag) = self.lag_in(&tx)?;
+        let (_, lag) = self.lag_in(tx)?;
         let mut diagnostics = Diagnostics::default();
         if collections.is_empty() || request.limit == 0 {
             return Ok(SearchResponse { hits: Vec::new(), lag, diagnostics });
@@ -861,7 +899,7 @@ impl SearchIndex {
                                 deleted += 1;
                                 None
                             }
-                            Some(rec) => match Document::from_value(id, &rec.value) {
+                            Some(rec) => match (self.config.decode)(id, &rec.value) {
                                 Err(_) => {
                                     deleted += 1; // no longer a document
                                     None

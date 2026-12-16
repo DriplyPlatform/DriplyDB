@@ -13,6 +13,12 @@ fn failed(what: &str, e: impl std::fmt::Display) -> Error {
     Error::Io(format!("usearch {what} failed: {e}"))
 }
 
+/// How many candidates a query explores. 256 found 98.6% of the true ten nearest on
+/// 22,306 real bge-m3 embeddings, against 93.3% with the earlier 64, for about 3 ms
+/// more per query (docs/bench/search-real-embeddings.md). It is a query-time setting:
+/// saved indexes are not affected.
+const EXPANSION_SEARCH: usize = 256;
+
 fn options(dimensions: usize) -> IndexOptions {
     IndexOptions {
         dimensions,
@@ -22,7 +28,7 @@ fn options(dimensions: usize) -> IndexOptions {
         quantization: ScalarKind::F32,
         connectivity: 16,
         expansion_add: 128,
-        expansion_search: 64,
+        expansion_search: EXPANSION_SEARCH,
         multi: false,
     }
 }
@@ -76,6 +82,8 @@ impl VectorEngineImpl for UsearchEngine {
         if index.dimensions() != dimensions {
             return Err(Error::corrupt("usearch index has the wrong number of dimensions"));
         }
+        // Loading may bring back the settings the file was saved with.
+        index.change_expansion_search(EXPANSION_SEARCH);
         Ok(UsearchEngine { index })
     }
 }

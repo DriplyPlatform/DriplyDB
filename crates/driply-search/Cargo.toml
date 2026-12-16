@@ -12,12 +12,21 @@ default = []
 tantivy = ["dep:tantivy"]
 # Approximate vector index (USearch, Apache-2.0). Compiles C++: needs a C++ compiler.
 usearch = ["dep:usearch"]
+# The DriplyQL `search` stage: [`QlSearch`] implements `driply_ql::SearchSource`. Pure Rust.
+ql = ["dep:driply-ql"]
 
 [dependencies]
 driply-types.workspace = true
 driply-core.workspace = true
+driply-ql = { workspace = true, optional = true }
 chacha20poly1305 = "0.11.0"
 getrandom = "0.4.4"
 zeroize = "1.9.2"
 tantivy = { version = "0.27.0", default-features = false, features = ["mmap", "lz4-compression"], optional = true }
 usearch = { version = "2.26.6", optional = true }
+# Word boundaries, with a dictionary for Thai (and Lao, Khmer, Burmese). Unicode-3.0 license, pure Rust.
+icu_segmenter = { version = "2.4.0", default-features = false, features = ["compiled_data", "auto"] }
+
+[[example]]
+name = "real_recall"
+required-features = ["usearch"]

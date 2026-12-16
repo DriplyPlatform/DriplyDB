@@ -687,3 +687,102 @@ fn the_plan_cache_parses_each_text_once_and_stays_bounded() {
     assert!(cache.len() <= 2, "the cache never holds more than its capacity");
     assert!(!cache.is_empty());
 }
+
+/// A stand-in search index: a record matches when its `name` or `note` contains the
+/// word; the score is how many of the two do. Like a real index it can be behind: ids
+/// listed in `stale` are returned even if they no longer match, and checked here.
+struct WordIndex {
+    stale: Vec<&'static str>,
+    lag: IndexLag,
+}
+
+impl SearchSource for WordIndex {
+    fn search(&self, tx: &dyn Read, collection: &str, text: &str, limit: usize) -> Result<SearchOutput> {
+        let mut hits = Vec::new();
+        for rec in tx.scan(collection, None, 1000)? {
+            let has = |f: &str| rec.value.get(f).and_then(Value::as_str).is_some_and(|s| s.contains(text));
+            let score = f64::from(u8::from(has("name")) + u8::from(has("note")));
+            if score > 0.0 {
+                hits.push(SearchHit { id: rec.id.clone(), score });
+            }
+        }
+        for id in &self.stale {
+            // What a stale index would offer; a real source drops it after its check,
+            // this one passes it on so the executor's own read is exercised.
+            hits.push(SearchHit { id: id.to_string(), score: 0.5 });
+        }
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
+        hits.truncate(limit);
+        Ok(SearchOutput { hits, lag: self.lag })
+    }
+    fn describe(&self) -> String {
+        "index words (test)".into()
+    }
+}
+
+fn qs(db: &Db, source: &WordIndex, text: &str, params: &Params, opts: &ExecOptions) -> Result<Output> {
+    run_with(&db.read().unwrap(), text, params, opts, Some(source))
+}
+
+#[test]
+fn search_stage_ranks_rechecks_and_composes() {
+    let (db, _t) = db("search");
+    people(&db);
+    db.update(|tx| tx.put("people", "p7", &Value::map([("name", "nox".into()), ("note", "x".into())]))).unwrap();
+    let index = WordIndex { stale: vec!["gone"], lag: IndexLag { events_behind: 3, rebuilding: false } };
+    let none = Params::new();
+    let opts = ExecOptions::default();
+    let run = |text: &str| qs(&db, &index, text, &none, &opts);
+
+    // Best first, ties by id; the score is in `_score`; the stale id is dropped because
+    // the record does not exist in the query's snapshot.
+    let out = run(r#"from people | search "x""#).unwrap();
+    assert_eq!(ids(&out), ["p7", "p6"]);
+    assert_eq!(out.rows[0].fields["_score"], Value::Float(2.0));
+    assert_eq!(out.index_lag, Some(IndexLag { events_behind: 3, rebuilding: false }));
+    assert_eq!(out.scanned, 2);
+    // Later stages work on the matches, in order.
+    assert_eq!(ids(&run(r#"from people | search "x" | limit 1"#).unwrap()), ["p7"]);
+    assert_eq!(ids(&run(r#"from people | search "x" | sort name"#).unwrap()), ["p6", "p7"]);
+    assert_eq!(ids(&run(r#"from people | search "x" | filter age > 40"#).unwrap()), ["p6"]);
+    assert_eq!(run(r#"from people | search "o" | count"#).unwrap().count, Some(3));
+    let selected = run(r#"from people | search "x" | select _score"#).unwrap();
+    assert!(selected.rows.iter().all(|r| r.fields.keys().eq(["_score"])));
+    // A parameter works like a literal; anything but a string is refused.
+    let p: Params = [("q".to_string(), Value::from("x"))].into();
+    assert_eq!(ids(&qs(&db, &index, "from people | search $q", &p, &opts).unwrap()), ["p7", "p6"]);
+    let p: Params = [("q".to_string(), Value::Int(1))].into();
+    assert!(matches!(qs(&db, &index, "from people | search $q", &p, &opts), Err(Error::InvalidInput(_))));
+    // Only first, and not twice.
+    assert!(matches!(run(r#"from people | limit 1 | search "x""#), Err(Error::InvalidInput(_))));
+    assert!(matches!(run(r#"from people | search "x" | search "y""#), Err(Error::InvalidInput(_))));
+    // Without a search index the stage is refused, as before.
+    assert!(matches!(q(&db, r#"from people | search "x""#), Err(Error::InvalidInput(_))));
+    // Bounds and permissions apply as to any other read.
+    let small = ExecOptions { max_scan_rows: 5, ..Default::default() };
+    assert!(matches!(qs(&db, &index, r#"from people | search "x""#, &none, &small), Err(Error::QuotaExhausted(_))));
+    assert_eq!(ids(&qs(&db, &index, r#"from people | search "x" | limit 5"#, &none, &small).unwrap()), ["p7", "p6"]);
+    let locked = ExecOptions { allowed_collections: Some(vec!["other".into()]), ..Default::default() };
+    assert!(matches!(qs(&db, &index, r#"from people | search "x""#, &none, &locked), Err(Error::Unauthorized(_))));
+    assert_eq!(ids(&run(r#"from people | search "x" | limit 0"#).unwrap()), Vec::<&str>::new());
+}
+
+#[test]
+fn explain_describes_the_search_stage() {
+    let (db, _t) = db("search-explain");
+    people(&db);
+    let index = WordIndex { stale: vec![], lag: IndexLag::default() };
+    let r = db.read().unwrap();
+    let query = parse(r#"from people | search $q | limit 7 | select name"#).unwrap();
+    let p: Params = [("q".to_string(), Value::from("ann"))].into();
+    let text = explain_with(&r, &query, &p, &ExecOptions::default(), Some(&index)).unwrap();
+    assert!(text.contains(r#"access: search index words (test) for "ann""#), "{text}");
+    assert!(text.contains("the best 7 matches"), "{text}");
+    assert!(text.contains("read again in this snapshot"), "{text}");
+    assert!(text.contains("then: limit 7") && text.contains("then: select name"), "{text}");
+    assert!(text.contains("at most 7 record reads"), "{text}");
+    let default_top = parse(r#"from people | search "ann" | filter age > 1"#).unwrap();
+    let text = explain_with(&r, &default_top, &Params::new(), &ExecOptions::default(), Some(&index)).unwrap();
+    assert!(text.contains(&format!("the best {DEFAULT_SEARCH_TOP} matches")), "{text}");
+    assert!(matches!(explain(&r, &query, &p, &ExecOptions::default()), Err(Error::InvalidInput(_))));
+}

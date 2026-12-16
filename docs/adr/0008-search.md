@@ -1,7 +1,7 @@
 # ADR 0008: Search (documents, chunks, indexes, and what reaches the disk)
 
-Status: **Proposed by the implementer, 15 December 2026.** Built and tested as described; the choices marked
-"owner decision" at the end are open. Nothing here was reviewed by a search or security specialist.
+Status: **Proposed by the implementer, 15 December 2026; second round 16 December 2026** (see "Second round").
+Built and tested as described. Owner decisions so far are recorded at the end; the others are open. Nothing here was reviewed by a search or security specialist.
 Spec: DRIP-006 (search and Grephi), DRIP-005 (memory and context: index lag, stale index deletion), DRIP-001
 (`driply-search` is optional; core never imports it), DRIP-008 (security)
 Related: ADR 0001 (redb), ADR 0002 (C/C++ toolchain), ADR 0003 (encryption at rest), `docs/threat-model.md` T40, T41
@@ -174,7 +174,15 @@ An index holds the words of every document, their IDs, ACL principals and vector
 | plaintext | yes | plain files: Tantivy's own under `keyword/`, and `vector.snap` |
 | encrypted | yes (default `Protection::Auto`) | **sealed snapshots only**: `keyword.sealed`, `vector.snap` |
 | either | no, or `Protection::MemoryOnly` | nothing; the index is refilled at every start |
-| encrypted | yes, `Protection::PlaintextEvenIfEncrypted` | plain files. Must be asked for explicitly; it leaks |
+
+There is no setting that writes a readable index for an encrypted database. The first version had one
+(`Protection::PlaintextEvenIfEncrypted`); it was **removed by owner decision on 16 December 2026**, together with
+the test that showed it leaking. A test now fails to compile if a protection setting is added without a test of
+its own. Readable index files found in the directory (left by an index of a plaintext database) are deleted when
+the encrypted database's index opens there (tested).
+
+**Owner decision, 16 December 2026: sealed snapshots, with the index key stored inside the database, are
+accepted for v1.**
 
 **Sealed snapshot.** The index is held in memory (Tantivy in a RAM directory). Saving collects all of its files into
 one byte string and seals it with XChaCha20-Poly1305 (the cipher of ADR 0003) under a random 256-bit index key. The
@@ -211,16 +219,64 @@ against 5 seconds for the exact index; and USearch found only 45% of the true te
 synthetic data. That last number means USearch must not be relied on before its recall is measured with real
 embeddings. 1,000,000 documents were not attempted.
 
+**Real embeddings (second round)**, `docs/bench/search-real-embeddings.md`: 22,306 Thai and English Wikipedia
+chunks embedded with bge-m3 (int8 build, 1024 dimensions), 1,679 queries. USearch found 93.3% of the true ten
+nearest with the first version's settings and **98.6% after raising the search expansion from 64 to 256** (now the
+default; about 3 ms more per query). Denser graphs reach 99.5–99.9%; half precision loses nothing measurable and
+halves memory; 8-bit stops at about 92.5%. Exact search: 11 ms per query at 22k vectors, 59 ms (p95 99 ms) at
+200k. The 45% of the synthetic run came from random vectors, which have no real neighbours. Recommendation: exact
+stays the default; USearch above about 100,000 chunks.
+
+## Second round (16 December 2026)
+
+**Thai word segmentation.** Keyword text (documents and queries alike) is now cut into words by ICU4X's dictionary
+segmenter (`icu_segmenter` 2.4, pure Rust, its dictionaries compiled into the crate: no C, no files to ship). Latin
+and other spaced text is cut as before. Thai digits (๐–๙) and full-width digits are read as 0–9, so `๒๕๖๗` finds
+`2567` and back. Thai tone and vowel marks stay inside the word. The same cutting is used by the built-in keyword
+index, by Tantivy (registered as tokenizer `driply_v2`; the index fingerprint changed, so an existing Tantivy index
+is refilled once) and by memory recall. Measured on a hand-made set of 30 Thai government and legal style documents
+and 45 queries (`docs/bench/thai-keyword-recall.md`): recall@5 went from 40% (first version) to 100%; ICU4X's
+smaller LSTM model reached 94%, character pairs 55%. The set is small and was written by the implementer, so it
+shows that Thai now works, not how well it ranks on real data.
+
+**Searching inside a caller's transaction.** `SearchIndex::search_in(tx, request, access)` runs the query and the
+re-check inside a read transaction the caller already holds, so the results agree with everything else that
+transaction reads. It refuses `strict` (which needs to apply the outbox, a write). `SearchConfig::decode` lets a
+caller index records that are not in the document shape (memory records use it), and `note_change` appends an
+outbox event for such a record in the caller's write transaction.
+
+**DriplyQL `search` stage.** `{"search": "$q"}` as the first stage, optionally followed by `limit` (otherwise the
+best 100). Each match is read back from the database in the query's own transaction, missing or changed records are
+dropped, the collection's ACL rules apply as for any other stage, and the score is added as `_score`. Later stages
+(filter, sort, project, count, ...) work as usual. `explain` names the index, its engines and the number of
+candidates. The index handle is passed to `driply_ql::execute_with` / `run_with` / `explain_with`
+(`driply_search::QlSearch`, behind the crate's `ql` feature); without one, a search query is refused. `Output`
+carries `index_lag` so a caller sees when the index is behind. DriplyQL itself does not depend on `driply-search`:
+it defines a small `SearchSource` trait.
+
+**Hybrid memory recall (opt-in).** `remember_embedded` stores a memory together with its embedding and the
+embedding model's id (`embedding_model_id` is required for it) and appends an outbox event in the same transaction.
+`recall_hybrid` takes keyword candidates and vector candidates (from a `SearchIndex` built with
+`memory_index_config`), fuses them by rank (reciprocal rank fusion, k = 60), and re-checks every vector candidate:
+it must still exist, be in the asked scope, not be expired, and have the indexed revision. Plain `recall` is
+unchanged apart from Thai segmentation. A memory written with plain `remember` is never in the vector index.
+
+**Switching from the outbox to the core change feed.** When `driply-core` offers a change feed (every committed
+change to chosen collections, in commit order, with a position that survives restarts): (1) the index worker reads
+the feed from its watermark instead of `_search_outbox`, keeping the watermark as the feed position; (2) the
+revision checked on read becomes the record's commit version from the feed instead of the outbox sequence number
+stored in the record (`search_rev`); (3) `put_document`, `note_change` and the outbox writes in
+`remember_embedded`/`forget` become no-ops and are later removed; (4) an index built from the outbox is refilled
+once (fingerprint change). The re-check rule stays the same. Until then, a record written without going through
+these functions is not indexed.
+
 ## Hooks for work outside this branch
 
-- **DriplyQL `search` stage** (owned by the DriplyQL work): call `SearchIndex::search(&db, &request, &access)` and
-  feed `hits` into the pipeline. The stage needs a handle to a `SearchIndex` in the execution context and should
-  surface `lag`. Nothing in `driply-ql` was changed.
-- **Vector candidates in `driply-memory` recall**: memory records are written by `remember` without an outbox event
-  and are not in the document shape. Either `remember` also calls an outbox helper (a few lines in `driply-memory`),
-  or core gains a change feed (below). The re-check then is the scope and expiry test recall already does.
+- **DriplyQL `search` stage**: built in the second round (below).
+- **Vector candidates in `driply-memory` recall**: built in the second round (below), with the outbox.
 - **A change feed in `driply-core`** (every committed change to chosen collections, in commit order) would make
-  `put_document` unnecessary and let any record be indexed. Until then documents must be written through the helpers.
+  `put_document` and `note_change` unnecessary and let any record be indexed. Another branch is adding one (with
+  long-lived snapshots); this branch still uses the outbox. How to switch is described under "Second round".
 - **A key-derivation hook in `driply-storage`** (derive a sub-key from the database's data key) would replace the key
   record; not needed for correctness.
 - **Grephi adapter**: not started. It would write documents through `put_document` and read through `search`.
@@ -237,25 +293,32 @@ embeddings. 1,000,000 documents were not attempted.
   USearch. Keyword search and the exact vector index are not affected, and nothing wrong is ever returned, only
   less. This first showed up as a kill test that failed now and then; the test's documents were near-duplicates.
 
-- Languages without spaces between words (Thai, Chinese, Japanese): the tokenizer treats a run of such letters as one
-  word, so keyword search on them is poor. Needs a segmenter or n-grams; `lang` is stored for that purpose.
+- Thai is segmented (second round). Chinese and Japanese go through the same ICU4X segmenter, which has dictionaries
+  for them too, but nothing was measured for them.
 - Stemming, stop words, phrase search, a query language, highlighting.
 - Quantized vectors (half precision or 8-bit) and their effect on quality and memory.
 - Graph adjacency indexes and bounded traversals (DRIP-006), freshness and authority ranking (Grephi's).
 - Deduplication by content hash.
 - Distributed search; an index shared by several processes (one process per index directory, as for the database).
-- Search quality on real text and a real embedding model. The benchmark corpus is synthetic.
+- Search quality (relevance) on real text with real users' queries. The real-embedding run measures how well
+  USearch approximates exact search, not whether the nearest chunks are the right answers.
 
 ## Decisions for the owner
 
-**Owner decision, 15 December 2026:** merged with the exact vector index as the default engine (`VectorEngine::default()`); USearch stays an opt-in feature until its recall is measured with real embeddings (point 5). Points 1 to 4 and 6 are still open.
+**Owner decision, 15 December 2026:** merged with the exact vector index as the default engine (`VectorEngine::default()`); USearch stays an opt-in feature until its recall is measured with real embeddings (point 5).
 
-1. **Is the sealed-snapshot design acceptable for encrypted databases in v1**, with the index in memory and the key
-   stored in the database? The alternative is memory-only (nothing on disk, refill at every start).
-2. **Should `Protection::PlaintextEvenIfEncrypted` exist at all?** It is the only way to get a memory-mapped Tantivy
-   index over an encrypted database today, and it leaks by design.
-3. **Thai and other unsegmented languages:** which approach (n-grams, a dictionary segmenter, ICU), and is it needed
-   before search is called usable?
+**Owner decisions, 16 December 2026:** points 1 and 2 below.
+
+1. **Sealed snapshots for encrypted databases in v1**, with the index in memory and the key stored in the database:
+   **accepted** (16 December 2026).
+2. **`Protection::PlaintextEvenIfEncrypted`: removed** (16 December 2026). There is no way to write a readable
+   index for an encrypted database.
+3. **Thai and other unsegmented languages:** answered by measurement in the second round: ICU4X's dictionary
+   segmenter, pure Rust (see "Second round"). Still open: whether a recall check on real Thai queries (not the
+   implementer's own set) is needed before search is called usable for Thai.
 4. **Chunks inside the document record:** acceptable for v1, or are separate chunk records required now?
-5. **USearch as a default-off feature needing C++**, with exact search as the built-in: keep it that way?
+5. **USearch as a default-off feature needing C++**, with exact search as the built-in: the real-embedding run
+   supports keeping it that way and recommending USearch above about 100,000 chunks (98.6% recall@10, a few
+   milliseconds). Still for the owner: whether to accept that recommendation, and whether half precision should
+   become a setting for large indexes.
 6. **Who reviews** the snapshot sealing (same question as T27 for ADR 0003)?
