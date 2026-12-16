@@ -5,7 +5,11 @@
 //! (stamped once by the leader) and the values. Values travel in Driply's own encoding
 //! (`Value::encode`), so there is one value format on disk, in the log and on the wire.
 //!
-//! SPIKE NOTE: the log entry is serialized with serde_json here. The real format is a
+//! Workspace [`SYSTEM_WORKSPACE`] (0) is the system state of the group: API tokens and
+//! the replicated audit chain. Only system operations may target it, and system
+//! operations may target nothing else. No client token can name it.
+//!
+//! PILOT NOTE: the log entry is serialized with serde_json here. The real format is a
 //! versioned binary encoding with golden fixtures (docs/server-design.md, section 2).
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +17,16 @@ use std::fmt;
 
 /// Version written into every command. Apply refuses versions it does not know.
 pub const COMMAND_VERSION: u8 = 1;
+
+/// The workspace that holds the group's system state (tokens, audit chain).
+pub const SYSTEM_WORKSPACE: u64 = 0;
+
+/// How long a command ID is remembered after its command was applied, and how long a
+/// client may retry a command (decision Q7: 24 hours).
+pub const COMMAND_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// How far into the future (by the leader's clock) a client may date its first attempt.
+pub const MAX_CLIENT_CLOCK_AHEAD_MS: u64 = 5 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Command {
@@ -23,10 +37,20 @@ pub struct Command {
     /// Ownership epoch the router used. Apply refuses a mismatch with `moved`.
     pub epoch: u64,
     /// Chosen by the client. A retry with the same ID returns the first result and
-    /// changes nothing.
+    /// changes nothing, for [`COMMAND_RETENTION_MS`].
     pub command_id: String,
+    /// When the client first sent this command (its clock). A retry keeps the value of
+    /// the first attempt. Apply refuses a command whose first attempt is older than the
+    /// retention window, because its ID may already be forgotten: re-applying it could
+    /// apply it twice.
+    #[serde(default)]
+    pub issued_ms: u64,
     /// Leader's clock when it proposed the command. Apply never lets time go backwards.
     pub now_ms: u64,
+    /// Who asked: the token ID, never the secret. Authorization happened before the
+    /// command was proposed; this is kept for the audit chain.
+    #[serde(default)]
+    pub principal: String,
     /// Read set of an interactive transaction: checked against current state before
     /// any operation runs. Empty for a one-shot batch.
     pub reads: Vec<ReadCheck>,
@@ -35,14 +59,16 @@ pub struct Command {
 }
 
 impl Command {
-    /// A one-shot batch with no read set, at epoch 1.
+    /// A one-shot batch with no read set, at epoch 1, first sent at `now_ms`.
     pub fn batch(workspace: u64, command_id: impl Into<String>, now_ms: u64, ops: Vec<Op>) -> Command {
         Command {
             version: COMMAND_VERSION,
             workspace,
             epoch: 1,
             command_id: command_id.into(),
+            issued_ms: now_ms,
             now_ms,
+            principal: String::new(),
             reads: Vec::new(),
             ops,
         }
@@ -66,16 +92,94 @@ pub enum ReadCheck {
     Range { collection: String, after: Option<String>, limit: u32, digest: u64 },
 }
 
+/// What a token may do in its workspace. `Operator` is server-wide and only ever used
+/// on the private listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Role {
+    Reader,
+    Writer,
+    Admin,
+    Operator,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Reader => "reader",
+            Role::Writer => "writer",
+            Role::Admin => "admin",
+            Role::Operator => "operator",
+        }
+    }
+}
+
 /// A logical operation. Values are `Value::encode` bytes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Op {
-    Put { collection: String, id: String, value: Vec<u8> },
-    PutIf { collection: String, id: String, expected_version: u64, value: Vec<u8> },
-    Delete { collection: String, id: String },
-    Append { stream: String, event_id: String, payload: Vec<u8> },
-    Checkpoint { agent: String, expected_version: u64, payload: Vec<u8> },
-    TaskCreate { id: String, payload: Vec<u8> },
-    TaskLease { id: String, worker: String, ttl_ms: u64, intent: Vec<u8> },
+    Put {
+        collection: String,
+        id: String,
+        value: Vec<u8>,
+    },
+    PutIf {
+        collection: String,
+        id: String,
+        expected_version: u64,
+        value: Vec<u8>,
+    },
+    Delete {
+        collection: String,
+        id: String,
+    },
+    Append {
+        stream: String,
+        event_id: String,
+        payload: Vec<u8>,
+    },
+    Checkpoint {
+        agent: String,
+        expected_version: u64,
+        payload: Vec<u8>,
+    },
+    TaskCreate {
+        id: String,
+        payload: Vec<u8>,
+    },
+    TaskLease {
+        id: String,
+        worker: String,
+        ttl_ms: u64,
+        intent: Vec<u8>,
+    },
+
+    // --- system operations: only on SYSTEM_WORKSPACE ---
+    /// Record a new API token. Carries the keyed hash of the secret, never the secret.
+    TokenIssue {
+        token_id: String,
+        workspace: u64,
+        role: Role,
+        /// Non-empty: an agent-scoped token, limited to these agent IDs.
+        agents: Vec<String>,
+        expires_at_ms: u64,
+        /// HMAC-SHA-256 of the secret under the token-hash key, lowercase hex.
+        secret_hash: String,
+    },
+    TokenRevoke {
+        token_id: String,
+    },
+    /// A node's local audit chain head, copied into the replicated chain.
+    AuditAnchor {
+        node: u64,
+        seq: u64,
+        hash: String,
+    },
+}
+
+impl Op {
+    /// Whether this operation belongs to the system workspace.
+    pub fn is_system(&self) -> bool {
+        matches!(self, Op::TokenIssue { .. } | Op::TokenRevoke { .. } | Op::AuditAnchor { .. })
+    }
 }
 
 /// What apply returns to the client that proposed the command.
@@ -102,6 +206,10 @@ pub enum OpResult {
         version: u64,
         fencing_token: u64,
         lease_expires_ms: u64,
+    },
+    /// A system operation ran; its replicated audit entry has this sequence number.
+    Audited {
+        seq: u64,
     },
 }
 

@@ -467,7 +467,7 @@ The settings can also live in a JSON file passed as `--config mcp.json`:
 | `driply-mcp` | Read-only MCP server over stdio for AI agents (`driply-mcp` binary, ADR 0010). |
 | `driply-vault` | Where a database key comes from (OS keystore, key file, passphrase) behind one trait, and the `driply-vault` binary. Optional; core does not depend on it. |
 | `driply-bench` | DriplyBench workloads. Not linked into the runtime. |
-| `driply-server` | **S0 spike, not a server.** An OpenRaft 0.10.2 group of three in-process nodes whose state machine applies replicated commands to `driply-core` databases on redb. No network, TLS, tokens or roles. See `docs/server-design.md`. |
+| `driply-server` | **Unsupported pilot (S1, first part); not for the internet.** An OpenRaft 0.10.2 group of three nodes whose state machine applies replicated commands to `driply-core` databases on redb, over gRPC with TLS 1.3 (mutual TLS between nodes), server-issued tokens, roles and hash-chained audit logs. Tested by a deterministic simulation with network faults and crashes, power-loss tests and a localhost cluster. Raft log not yet encrypted. See `docs/server-design.md` sections 15-17. |
 
 Dependencies point toward core; core imports nothing from memory, query, CLI or FFI.
 `sdk/python` is the Python package over `driply-ffi`.
@@ -714,6 +714,12 @@ reserved the space. Same caveat as above: one uncontrolled Windows workstation.
   (the caller supplies vectors), and runs at 1 million documents (DRIP-005, DRIP-006).
 - A real server: `driply-server` is the S0 spike only. Replication beyond the spike,
   sync and the offline mesh (DRIP-007, DRIP-013).
+- Search is a first version (`driply-search`, ADR 0008): keyword, exact vector and hybrid search
+  with an index worker; USearch is opt-in and its recall is unproven. Not built: the DriplyQL
+  `search` stage, vector candidates in memory recall, Thai word segmentation, the Grephi adapter,
+  and runs at 1 million documents (DRIP-005, DRIP-006).
+- A production server: `driply-server` is an unsupported pilot (Raft log not encrypted,
+  fixed membership, one group, no security review yet). Sync and the offline mesh (DRIP-007, DRIP-013).
 - Flutter, Kotlin, Swift and TypeScript SDKs; linked Android/iOS libraries and any
   test on a device (DRIP-011). The C ABI and a Python SDK exist (ADR 0007) and are
   verified on Windows only.

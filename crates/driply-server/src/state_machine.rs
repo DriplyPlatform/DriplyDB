@@ -6,7 +6,7 @@
 //! ```text
 //! <dir>/state/CURRENT              which generation is live (a number)
 //! <dir>/state/gen-<n>/group.drip   membership and its log position
-//! <dir>/state/gen-<n>/ws-<id>.drip one file per workspace
+//! <dir>/state/gen-<n>/ws-<id>.drip one file per workspace (ws-0 is the system state)
 //! <dir>/snapshot/snap-*.snap       the newest snapshot built or installed here
 //! ```
 //!
@@ -14,40 +14,60 @@
 //! on its workspace, and that same transaction stores the log position of the command.
 //! Apply is serial and every commit is synced, so the highest stored position across
 //! all files is the last applied entry. A command at or below its workspace's stored
-//! position is skipped, so replaying an entry is harmless.
+//! position is skipped, so replaying an entry is harmless. For that rule to hold after a
+//! power cut, a new workspace file's directory entry is synced before its first commit
+//! is reported: otherwise a crash could lose the whole file while a later workspace's
+//! position says it was applied.
 //!
 //! How a snapshot is installed without a half-installed state: it is unpacked into a new
-//! generation directory, and only then is `CURRENT` switched by one atomic rename.
+//! generation directory (every file synced, then the directory), and only then is
+//! `CURRENT` switched by one atomic rename, followed by a sync of its directory.
+//!
+//! Every file operation goes through [`Vfs`], so `tests/crash.rs` can cut the power at
+//! each one, and the simulation can run a whole cluster on simulated disks.
 
-use crate::command::range_digest;
-use crate::{io_err, Command, CommandResult, LogId, Op, OpResult, ReadCheck, TypeConfig, COMMAND_VERSION};
+use crate::command::{range_digest, COMMAND_RETENTION_MS, MAX_CLIENT_CLOCK_AHEAD_MS};
+use crate::system::{self, AuditEntry, TokenRecord, AUDIT, TOKENS};
+use crate::vfs::{OsFs, Vfs};
+use crate::{
+    io_err, Command, CommandResult, LogId, Op, OpResult, ReadCheck, Role, Types, COMMAND_VERSION, SYSTEM_WORKSPACE,
+};
 use driply_core::{Db, Error, Options, Read as _, StateRead as _, StreamRead as _, Value, WriteTxn};
 use futures_util::{Stream, TryStreamExt};
 use openraft::alias::{SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
-use openraft::{EntryPayload, OptionalSend};
+use openraft::{AsyncRuntime, EntryPayload, OptionalSend};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Reserved collection holding replication bookkeeping in every database of a group.
-/// SPIKE NOTE: a real collection that a client could name. The server needs a keyspace
-/// in core that the public API cannot reach (design doc, section 3).
+/// PILOT NOTE: a real collection that a client cannot name (names starting with `_` are
+/// refused at apply), but still visible to core's own API. The server needs a keyspace
+/// in core that the public API cannot reach (design doc, section 17, C3).
 const RAFT: &str = "_raft";
 /// Reserved collection: command ID -> stored result, for retries.
 const CMD: &str = "_cmd";
+/// Reserved collection: `<applied time, 20 digits>/<command ID>`, to forget IDs in order.
+const CMD_EXPIRY: &str = "_cmdexp";
 const APPLIED: &str = "applied";
 const MEMBERSHIP: &str = "membership";
 const CLOCK: &str = "clock";
 const EPOCH: &str = "epoch";
+const AUDIT_HEAD: &str = "audit_head";
+
+/// Longest command ID accepted. The design asks clients for 16 to 64 bytes.
+pub const MAX_COMMAND_ID_LEN: usize = 128;
+/// Expired command IDs removed per applied command, so one apply never does unbounded work.
+const EXPIRE_PER_APPLY: usize = 64;
 
 const SNAPSHOT_MAGIC: &[u8; 10] = b"DRIPSNAP1\n";
 
-type Membership = StoredMembershipOf<TypeConfig>;
-type SnapshotMeta = SnapshotMetaOf<TypeConfig>;
+type Membership = StoredMembershipOf<crate::TypeConfig>;
+type SnapshotMeta = SnapshotMetaOf<crate::TypeConfig>;
 
 // ---------------------------------------------------------------------------
 // One command, one write transaction
@@ -58,6 +78,8 @@ enum Stop {
     /// A deterministic refusal: every replica reaches the same verdict from the same
     /// state. Nothing is written except the bookkeeping; the client gets the code.
     Reject { code: &'static str, message: String },
+    /// A retry of a command already applied: hand back its first result.
+    Retry(CommandResult),
     /// This replica cannot apply the entry (I/O failure, corruption, a command version it
     /// does not know). Apply stops; the node must not go on and diverge.
     Fatal(Error),
@@ -91,33 +113,74 @@ fn user_name(kind: &str, name: &str) -> Result<(), Stop> {
     Ok(())
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(tx: &impl driply_core::Read, id: &str) -> Result<Option<T>, Error> {
-    match tx.get(RAFT, id)? {
+fn read_json_in<T: serde::de::DeserializeOwned>(
+    tx: &impl driply_core::Read,
+    collection: &str,
+    id: &str,
+) -> Result<Option<T>, Error> {
+    match tx.get(collection, id)? {
         None => Ok(None),
         Some(record) => match &record.value {
             Value::Str(s) => serde_json::from_str(s).map(Some).map_err(|e| Error::Corruption(e.to_string())),
-            _ => Err(Error::Corruption(format!("{RAFT}/{id} is not a string"))),
+            _ => Err(Error::Corruption(format!("{collection}/{id} is not a string"))),
         },
     }
 }
 
-fn write_json<T: serde::Serialize>(tx: &mut WriteTxn<'_>, id: &str, value: &T) -> Result<(), Error> {
+fn write_json_in<T: serde::Serialize>(
+    tx: &mut WriteTxn<'_>,
+    collection: &str,
+    id: &str,
+    value: &T,
+) -> Result<(), Error> {
     let s = serde_json::to_string(value).map_err(|e| Error::InvalidInput(e.to_string()))?;
-    tx.put(RAFT, id, &Value::Str(s)).map(|_| ())
+    tx.put(collection, id, &Value::Str(s)).map(|_| ())
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(tx: &impl driply_core::Read, id: &str) -> Result<Option<T>, Error> {
+    read_json_in(tx, RAFT, id)
+}
+
+fn write_json<T: serde::Serialize>(tx: &mut WriteTxn<'_>, id: &str, value: &T) -> Result<(), Error> {
+    write_json_in(tx, RAFT, id, value)
 }
 
 fn read_u64(tx: &impl driply_core::Read, id: &str) -> Result<Option<u64>, Error> {
     Ok(tx.get(RAFT, id)?.and_then(|r| r.value.as_int()).map(|i| i as u64))
 }
 
+/// A remembered command: its result and when it was applied (the command's time).
+#[derive(Serialize, Deserialize)]
+struct StoredResult {
+    at_ms: u64,
+    result: CommandResult,
+}
+
 fn stored_result(tx: &impl driply_core::Read, command_id: &str) -> Result<Option<CommandResult>, Error> {
-    match tx.get(CMD, command_id)? {
-        None => Ok(None),
-        Some(record) => match &record.value {
-            Value::Str(s) => serde_json::from_str(s).map(Some).map_err(|e| Error::Corruption(e.to_string())),
-            _ => Err(Error::Corruption("stored command result is not a string".into())),
-        },
+    Ok(read_json_in::<StoredResult>(tx, CMD, command_id)?.map(|s| s.result))
+}
+
+fn expiry_id(at_ms: u64, command_id: &str) -> String {
+    format!("{at_ms:020}/{command_id}")
+}
+
+/// Forget command IDs applied more than [`COMMAND_RETENTION_MS`] before `now`, oldest
+/// first, at most [`EXPIRE_PER_APPLY`] per call. Deterministic: it depends only on the
+/// replicated clock.
+fn expire_command_ids(tx: &mut WriteTxn<'_>, now: u64) -> Result<(), Error> {
+    let rows = tx.scan(CMD_EXPIRY, None, EXPIRE_PER_APPLY)?;
+    for row in rows {
+        let Some((at, command_id)) = row.id.split_once('/') else {
+            return Err(Error::Corruption(format!("bad command expiry entry {}", row.id)));
+        };
+        let at: u64 = at.parse().map_err(|_| Error::Corruption(format!("bad command expiry entry {}", row.id)))?;
+        if at.saturating_add(COMMAND_RETENTION_MS) > now {
+            break;
+        }
+        tx.delete(CMD, command_id)?;
+        tx.delete(CMD_EXPIRY, &row.id)?;
     }
+    Ok(())
 }
 
 fn check_read(tx: &WriteTxn<'_>, read: &ReadCheck) -> Result<(), Stop> {
@@ -138,28 +201,58 @@ fn check_read(tx: &WriteTxn<'_>, read: &ReadCheck) -> Result<(), Stop> {
     Ok(())
 }
 
-fn run(tx: &mut WriteTxn<'_>, cmd: &Command) -> Result<Vec<OpResult>, Stop> {
+/// The command's time as apply uses it: never earlier than any time already applied to
+/// this workspace, whatever clock the current leader has.
+fn effective_now(tx: &WriteTxn<'_>, cmd: &Command) -> Result<u64, Error> {
+    Ok(cmd.now_ms.max(read_u64(tx, CLOCK)?.unwrap_or(0)))
+}
+
+fn run(tx: &mut WriteTxn<'_>, cmd: &Command, now: u64) -> Result<Vec<OpResult>, Stop> {
     if cmd.version != COMMAND_VERSION {
         // Rejecting would let an old binary skip what a new binary applies. Stop instead;
         // the cluster version gate exists so this never happens (design doc, section 2).
         return Err(Stop::Fatal(Error::InvalidInput(format!("command version {} is not known", cmd.version))));
     }
+    if cmd.command_id.is_empty() || cmd.command_id.len() > MAX_COMMAND_ID_LEN {
+        return Err(reject("invalid_input", format!("a command ID must be 1 to {MAX_COMMAND_ID_LEN} bytes")));
+    }
+    // Retries are honoured for 24 hours from the first attempt, and only that long: after
+    // that the ID may be forgotten, and applying the command again could apply it twice.
+    let issued = if cmd.issued_ms == 0 { now } else { cmd.issued_ms };
+    if issued.saturating_add(COMMAND_RETENTION_MS) <= now {
+        return Err(reject(
+            "invalid_input",
+            "this command was first sent more than 24 hours ago; its outcome can no longer be checked by retrying",
+        ));
+    }
+    if issued > now.saturating_add(MAX_CLIENT_CLOCK_AHEAD_MS) {
+        return Err(reject("invalid_input", "the command's first-attempt time is in the future"));
+    }
     if let Some(previous) = stored_result(tx, &cmd.command_id)? {
-        return Err(Stop::Reject { code: "retry", message: serde_json::to_string(&previous).unwrap_or_default() });
+        return Err(Stop::Retry(previous));
     }
     let epoch = read_u64(tx, EPOCH)?.unwrap_or(1);
     if cmd.epoch != epoch {
         return Err(reject("moved", format!("workspace is at ownership epoch {epoch}")));
+    }
+    let system = cmd.workspace == SYSTEM_WORKSPACE;
+    if let Some(op) = cmd.ops.iter().find(|op| op.is_system() != system) {
+        let _ = op;
+        return Err(reject(
+            "unauthorized",
+            if system {
+                "only system operations may target the system workspace"
+            } else {
+                "system operations may only target the system workspace"
+            },
+        ));
     }
     // Validate the whole read set against the state this command applies to, before
     // any write. This is what makes committed transactions serializable.
     for read in &cmd.reads {
         check_read(tx, read)?;
     }
-    // Time never moves backwards, whatever clock the current leader has.
-    let last = read_u64(tx, CLOCK)?.unwrap_or(0);
-    let now = cmd.now_ms.max(last);
-    if now != last {
+    if now != read_u64(tx, CLOCK)?.unwrap_or(0) {
         tx.put(RAFT, CLOCK, &Value::Int(now as i64))?;
     }
     let mut results = Vec::with_capacity(cmd.ops.len());
@@ -189,9 +282,61 @@ fn run(tx: &mut WriteTxn<'_>, cmd: &Command) -> Result<Vec<OpResult>, Stop> {
             Op::TaskLease { id, worker, ttl_ms, intent } => {
                 task_result(tx.task_lease(id, worker, *ttl_ms, now, &client_value(intent)?)?)
             }
+            Op::TokenIssue { token_id, workspace, role, agents, expires_at_ms, secret_hash } => {
+                if *role == Role::Operator && *workspace != SYSTEM_WORKSPACE {
+                    return Err(reject("invalid_input", "an operator token is server-wide; give workspace 0"));
+                }
+                if *role != Role::Operator && *workspace == SYSTEM_WORKSPACE {
+                    return Err(reject("invalid_input", "no client token may name the system workspace"));
+                }
+                if !agents.is_empty() && *role != Role::Writer {
+                    return Err(reject("invalid_input", "an agent-scoped token is a narrowed writer token"));
+                }
+                if *expires_at_ms <= now {
+                    return Err(reject("invalid_input", "the token would already be expired"));
+                }
+                if tx.get(TOKENS, token_id)?.is_some() {
+                    return Err(reject("conflict", "a token with this ID exists"));
+                }
+                let record = TokenRecord {
+                    token_id: token_id.clone(),
+                    workspace: *workspace,
+                    role: *role,
+                    agents: agents.clone(),
+                    expires_at_ms: *expires_at_ms,
+                    secret_hash: secret_hash.clone(),
+                    created_ms: now,
+                    created_by: cmd.principal.clone(),
+                    revoked: false,
+                };
+                write_json_in(tx, TOKENS, token_id, &record)?;
+                let target = format!("token {token_id} ws {workspace} role {}", role.as_str());
+                audit(tx, now, &cmd.principal, "token.issue", &target)?
+            }
+            Op::TokenRevoke { token_id } => {
+                let Some(mut record) = read_json_in::<TokenRecord>(tx, TOKENS, token_id)? else {
+                    return Err(reject("invalid_input", "no such token"));
+                };
+                record.revoked = true;
+                write_json_in(tx, TOKENS, token_id, &record)?;
+                audit(tx, now, &cmd.principal, "token.revoke", &format!("token {token_id}"))?
+            }
+            Op::AuditAnchor { node, seq, hash } => {
+                audit(tx, now, &cmd.principal, "audit.anchor", &format!("node {node} seq {seq} hash {hash}"))?
+            }
         });
     }
     Ok(results)
+}
+
+/// Append one entry to the replicated audit chain, in the caller's transaction.
+fn audit(tx: &mut WriteTxn<'_>, now: u64, principal: &str, action: &str, target: &str) -> Result<OpResult, Stop> {
+    let head: Option<(u64, String)> = read_json(tx, AUDIT_HEAD)?;
+    let principal = if principal.is_empty() { "-" } else { principal };
+    let entry = system::next_entry(head, now, 0, principal, action, target, "ok");
+    write_json_in(tx, AUDIT, &system::audit_id(entry.seq), &entry)?;
+    write_json(tx, AUDIT_HEAD, &(entry.seq, entry.hash.clone()))?;
+    Ok(OpResult::Audited { seq: entry.seq })
 }
 
 fn task_result(t: driply_core::Task) -> OpResult {
@@ -219,31 +364,39 @@ pub fn apply_command(db: &Db, log_id: &LogId, cmd: &Command) -> Result<(CommandR
             return Ok((stored.unwrap_or(CommandResult::NoCommand), Applied::SkippedReplay));
         }
     }
-    let result = match run(&mut tx, cmd) {
+    let now = effective_now(&tx, cmd)?;
+    let result = match run(&mut tx, cmd, now) {
         Ok(results) => CommandResult::Applied { results },
         Err(Stop::Fatal(e)) => return Err(e),
+        Err(Stop::Retry(previous)) => {
+            // Same command ID as an earlier entry: hand back the first result.
+            drop(tx);
+            tx = db.write()?;
+            write_json(&mut tx, APPLIED, log_id)?;
+            tx.commit()?;
+            return Ok((previous, Applied::Now));
+        }
         Err(Stop::Reject { code, message }) => {
             // Drop whatever the failed command wrote; keep only the bookkeeping.
             drop(tx);
             tx = db.write()?;
-            if code == "retry" {
-                // Same command ID as an earlier entry: hand back the first result.
-                let previous: CommandResult =
-                    serde_json::from_str(&message).map_err(|e| Error::Corruption(e.to_string()))?;
-                write_json(&mut tx, APPLIED, log_id)?;
-                tx.commit()?;
-                return Ok((previous, Applied::Now));
-            }
             CommandResult::Rejected { code: code.to_string(), message }
         }
     };
-    let stored = serde_json::to_string(&result).map_err(|e| Error::InvalidInput(e.to_string()))?;
-    match tx.put(CMD, &cmd.command_id, &Value::Str(stored)) {
-        // A command ID that is not a valid record ID cannot be remembered; its command
-        // was rejected above for the same reason, so there is nothing to protect.
-        Ok(_) | Err(Error::InvalidInput(_)) => {}
-        Err(e) => return Err(e),
+    let valid_id = !cmd.command_id.is_empty() && cmd.command_id.len() <= MAX_COMMAND_ID_LEN;
+    if valid_id {
+        let stored = StoredResult { at_ms: now, result: result.clone() };
+        match write_json_in(&mut tx, CMD, &cmd.command_id, &stored) {
+            Ok(()) => {
+                tx.put(CMD_EXPIRY, &expiry_id(now, &cmd.command_id), &Value::Null)?;
+            }
+            // A command ID that is not a valid record ID cannot be remembered; its command
+            // was rejected above for the same reason, so there is nothing to protect.
+            Err(Error::InvalidInput(_)) => {}
+            Err(e) => return Err(e),
+        }
     }
+    expire_command_ids(&mut tx, now)?;
     write_json(&mut tx, APPLIED, log_id)?;
     tx.commit()?;
     Ok((result, Applied::Now))
@@ -268,6 +421,7 @@ pub struct Counters {
 }
 
 struct Inner {
+    vfs: Arc<dyn Vfs>,
     dir: PathBuf,
     generation: u64,
     group: Db,
@@ -299,10 +453,21 @@ fn parse_ws_file(name: &str) -> Option<u64> {
     name.strip_prefix("ws-")?.strip_suffix(".drip")?.parse().ok()
 }
 
-fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut f = fs::File::create(path)?;
+fn write_synced(vfs: &dyn Vfs, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut f = vfs.create(path)?;
     f.write_all(bytes)?;
     f.sync_all()
+}
+
+/// Create `dir` if it is missing and make its entry durable in its parent.
+fn ensure_dir(vfs: &dyn Vfs, dir: &Path) -> io::Result<()> {
+    if !vfs.exists(dir) {
+        vfs.create_dir_all(dir)?;
+        if let Some(parent) = dir.parent() {
+            vfs.sync_dir(parent)?;
+        }
+    }
+    Ok(())
 }
 
 impl Inner {
@@ -316,42 +481,51 @@ impl Inner {
         self.dir.join("snapshot")
     }
 
-    fn open(dir: &Path) -> io::Result<Inner> {
+    fn open(vfs: Arc<dyn Vfs>, dir: &Path) -> io::Result<Inner> {
         let state = dir.join("state");
         let snapshots = dir.join("snapshot");
-        fs::create_dir_all(&state)?;
-        fs::create_dir_all(&snapshots)?;
-        let generation: u64 = match fs::read_to_string(state.join("CURRENT")) {
-            Ok(s) => s.trim().parse().map_err(io_err)?,
+        ensure_dir(&*vfs, dir)?;
+        ensure_dir(&*vfs, &state)?;
+        ensure_dir(&*vfs, &snapshots)?;
+        let generation: u64 = match vfs.read_file(&state.join("CURRENT")) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).trim().parse().map_err(io_err)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
             Err(e) => return Err(e),
         };
         // Leftovers of an interrupted install or snapshot build are not state: remove them.
-        for entry in fs::read_dir(&state)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
+        for (name, _) in vfs.list(&state)? {
             if name.starts_with("gen-") && name != format!("gen-{generation}") {
-                let _ = fs::remove_dir_all(entry.path());
+                let _ = vfs.remove_dir_all(&state.join(&name));
+            } else if name == "CURRENT.tmp" {
+                let _ = vfs.remove_file(&state.join(&name));
             }
         }
         let mut snapshot_seq = 0;
-        for entry in fs::read_dir(&snapshots)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
+        for (name, is_dir) in vfs.list(&snapshots)? {
+            let path = snapshots.join(&name);
             match snapshot_name_seq(&name) {
                 Some(seq) => snapshot_seq = snapshot_seq.max(seq),
-                None if entry.path().is_dir() => {
-                    let _ = fs::remove_dir_all(entry.path());
+                None if is_dir => {
+                    let _ = vfs.remove_dir_all(&path);
                 }
                 None => {
-                    let _ = fs::remove_file(entry.path());
+                    let _ = vfs.remove_file(&path);
                 }
             }
         }
         let gen_dir = state.join(format!("gen-{generation}"));
-        fs::create_dir_all(&gen_dir)?;
-        let (group, workspaces) = open_generation(&gen_dir)?;
+        ensure_dir(&*vfs, &gen_dir)?;
+        for (name, _) in vfs.list(&gen_dir)? {
+            if name.ends_with(".new") {
+                let _ = vfs.remove_file(&gen_dir.join(&name));
+            }
+        }
+        if !vfs.exists(&gen_dir.join("group.drip")) {
+            drop(create_db(&*vfs, &gen_dir.join("group.drip"), Options::default())?);
+        }
+        let (group, workspaces) = open_generation(&*vfs, &gen_dir)?;
         let mut inner = Inner {
+            vfs,
             dir: dir.to_path_buf(),
             generation,
             group,
@@ -380,10 +554,15 @@ impl Inner {
 
     fn workspace(&mut self, id: u64) -> io::Result<&Db> {
         if !self.workspaces.contains_key(&id) {
-            // SPIKE NOTE: a workspace appears with its first command. In the server a
-            // workspace is created by an explicit, authorized group command.
-            let path = self.gen_dir(self.generation).join(ws_file(id));
-            let db = Db::open(path, Options { workspace: Some(id), ..Options::default() }).map_err(io_err)?;
+            // PILOT NOTE: a workspace appears with its first command. The design has an
+            // explicit, authorized `create_workspace` group command (section 4).
+            let dir = self.gen_dir(self.generation);
+            let path = dir.join(ws_file(id));
+            // Created under a temporary name and renamed into place once redb has
+            // initialized it, so a power cut can never leave a half-made file under the
+            // real name (found by tests/crash.rs). The rename is synced before any of the
+            // workspace's commits is reported.
+            let db = create_db(&*self.vfs, &path, Options { workspace: Some(id), ..Options::default() })?;
             self.workspaces.insert(id, db);
         }
         Ok(&self.workspaces[&id])
@@ -401,70 +580,78 @@ impl Inner {
     /// Copy every database of the group into one snapshot file. Runs between two
     /// applies with the group locked, so all copies are of the same log position.
     fn build_snapshot(&mut self) -> io::Result<(SnapshotMeta, PathBuf)> {
+        let vfs = self.vfs.clone();
         self.snapshot_seq += 1;
         let seq = self.snapshot_seq;
         let work = self.snapshot_dir().join(format!("build-{seq}"));
-        let _ = fs::remove_dir_all(&work);
-        fs::create_dir_all(&work)?;
+        let _ = vfs.remove_dir_all(&work);
+        vfs.create_dir_all(&work)?;
+        let gen_dir = self.gen_dir(self.generation);
         let mut files = vec!["group.drip".to_string()];
-        self.group.backup(work.join("group.drip")).map_err(io_err)?;
+        vfs.backup_db(&self.group, &gen_dir.join("group.drip"), &work.join("group.drip"))?;
         for (id, db) in &self.workspaces {
-            db.backup(work.join(ws_file(*id))).map_err(io_err)?;
+            vfs.backup_db(db, &gen_dir.join(ws_file(*id)), &work.join(ws_file(*id)))?;
             files.push(ws_file(*id));
         }
         let meta = SnapshotMeta { last_log_id: self.last_applied, last_membership: self.last_membership.clone() };
         let name = snapshot_name(self.last_applied.map_or(0, |id| id.index()), seq);
         let tmp = self.snapshot_dir().join(format!("{name}.tmp"));
         let dest = self.snapshot_dir().join(&name);
-        pack_snapshot(&work, &files, &meta, &tmp)?;
-        fs::rename(&tmp, &dest)?;
-        let _ = fs::remove_dir_all(&work);
+        pack_snapshot(&*vfs, &work, &files, &meta, &tmp)?;
+        vfs.rename(&tmp, &dest)?;
+        vfs.sync_dir(&self.snapshot_dir())?;
+        let _ = vfs.remove_dir_all(&work);
         self.keep_only_snapshot(&name);
         Ok((meta, dest))
     }
 
     fn keep_only_snapshot(&self, keep: &str) {
-        if let Ok(entries) = fs::read_dir(self.snapshot_dir()) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
+        if let Ok(entries) = self.vfs.list(&self.snapshot_dir()) {
+            for (name, _) in entries {
                 if snapshot_name_seq(&name).is_some() && name != keep {
                     // Best effort: a file still being sent to a follower stays until the next build.
-                    let _ = fs::remove_file(entry.path());
+                    let _ = self.vfs.remove_file(&self.snapshot_dir().join(&name));
                 }
             }
         }
     }
 
+    /// The newest snapshot file whose header reads back. A file a power cut damaged is
+    /// removed rather than offered to OpenRaft.
     fn current_snapshot(&self) -> io::Result<Option<(SnapshotMeta, PathBuf)>> {
-        let mut newest: Option<String> = None;
-        for entry in fs::read_dir(self.snapshot_dir())? {
-            let name = entry?.file_name().to_string_lossy().into_owned();
-            if snapshot_name_seq(&name).is_some() && newest.as_deref().is_none_or(|n| name.as_str() > n) {
-                newest = Some(name);
+        let mut names: Vec<String> = self
+            .vfs
+            .list(&self.snapshot_dir())?
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| snapshot_name_seq(n).is_some())
+            .collect();
+        names.sort();
+        while let Some(name) = names.pop() {
+            let path = self.snapshot_dir().join(&name);
+            match self.vfs.open_read(&path).and_then(|mut r| verify_snapshot(&mut r)) {
+                Ok(meta) => return Ok(Some((meta, path))),
+                Err(_) => {
+                    let _ = self.vfs.remove_file(&path);
+                }
             }
         }
-        match newest {
-            None => Ok(None),
-            Some(name) => {
-                let path = self.snapshot_dir().join(name);
-                let meta = read_snapshot_meta(&mut fs::File::open(&path)?)?;
-                Ok(Some((meta, path)))
-            }
-        }
+        Ok(None)
     }
 
     /// Replace the whole group state with a snapshot. The switch is the rename of
     /// `CURRENT`: before it the old state is intact, after it the new one is complete.
     fn install(&mut self, meta: &SnapshotMeta, file: &Path) -> io::Result<()> {
+        let vfs = self.vfs.clone();
         let next = self.generation + 1;
         let target = self.gen_dir(next);
-        let _ = fs::remove_dir_all(&target);
-        fs::create_dir_all(&target)?;
-        unpack_snapshot(file, &target)?;
+        let _ = vfs.remove_dir_all(&target);
+        vfs.create_dir_all(&target)?;
+        unpack_snapshot(&*vfs, file, &target)?;
         {
             // Record the snapshot's own position and membership in the new group
             // database, so a restart right after the switch reports them.
-            let group = Db::open(target.join("group.drip"), Options::default()).map_err(io_err)?;
+            let group = vfs.open_db(&target.join("group.drip"), Options::default()).map_err(io_err)?;
             group
                 .update(|tx| {
                     write_json(tx, MEMBERSHIP, &meta.last_membership)?;
@@ -475,43 +662,67 @@ impl Inner {
                 })
                 .map_err(io_err)?;
         }
+        // Every file of the new generation and the directory itself must be durable
+        // before CURRENT may point at it.
+        vfs.sync_dir(&target)?;
+        vfs.sync_dir(&self.state_dir())?;
         let current_tmp = self.state_dir().join("CURRENT.tmp");
-        write_synced(&current_tmp, next.to_string().as_bytes())?;
-        fs::rename(&current_tmp, self.state_dir().join("CURRENT"))?;
+        write_synced(&*vfs, &current_tmp, next.to_string().as_bytes())?;
+        vfs.rename(&current_tmp, &self.state_dir().join("CURRENT"))?;
+        vfs.sync_dir(&self.state_dir())?;
 
         // From here the new generation is the state. Close the old files, open the new.
         let old = self.generation;
         self.workspaces.clear();
-        let (group, workspaces) = open_generation(&target)?;
+        let (group, workspaces) = open_generation(&*vfs, &target)?;
         self.group = group; // drops (closes) the old group database
         self.workspaces = workspaces;
         self.generation = next;
         self.load_positions()?;
-        let _ = fs::remove_dir_all(self.gen_dir(old));
+        let _ = vfs.remove_dir_all(&self.gen_dir(old));
 
-        // Keep the received file as this node's current snapshot.
+        // Keep the received file as this node's current snapshot. Its bytes were synced
+        // by whoever received it (the transport), so only the name needs syncing.
         self.snapshot_seq += 1;
         let name = snapshot_name(meta.last_log_id.map_or(0, |id| id.index()), self.snapshot_seq);
-        fs::rename(file, self.snapshot_dir().join(&name))?;
+        vfs.rename(file, &self.snapshot_dir().join(&name))?;
+        vfs.sync_dir(&self.snapshot_dir())?;
         self.keep_only_snapshot(&name);
         Ok(())
     }
 }
 
-fn open_generation(gen_dir: &Path) -> io::Result<(Db, BTreeMap<u64, Db>)> {
-    let group = Db::open(gen_dir.join("group.drip"), Options::default()).map_err(io_err)?;
+/// Create a new database at `path` without ever exposing a half-made file there: it is
+/// made as `<path>.new`, closed, renamed, and the rename synced.
+fn create_db(vfs: &dyn Vfs, path: &Path, options: Options) -> io::Result<Db> {
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(".new");
+    let tmp = PathBuf::from(tmp_name);
+    if vfs.exists(&tmp) {
+        vfs.remove_file(&tmp)?;
+    }
+    drop(vfs.open_db(&tmp, options.clone()).map_err(io_err)?);
+    vfs.rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        vfs.sync_dir(dir)?;
+    }
+    vfs.open_db(path, Options { create: false, ..options }).map_err(io_err)
+}
+
+fn open_generation(vfs: &dyn Vfs, gen_dir: &Path) -> io::Result<(Db, BTreeMap<u64, Db>)> {
+    let group = vfs.open_db(&gen_dir.join("group.drip"), Options::default()).map_err(io_err)?;
     let mut workspaces = BTreeMap::new();
-    for entry in fs::read_dir(gen_dir)? {
-        let entry = entry?;
-        if let Some(id) = parse_ws_file(&entry.file_name().to_string_lossy()) {
+    for (name, _) in vfs.list(gen_dir)? {
+        if let Some(id) = parse_ws_file(&name) {
             let options = Options { workspace: Some(id), create: false, ..Options::default() };
-            workspaces.insert(id, Db::open(entry.path(), options).map_err(io_err)?);
+            workspaces.insert(id, vfs.open_db(&gen_dir.join(&name), options).map_err(io_err)?);
         }
     }
     Ok((group, workspaces))
 }
 
-// --- snapshot file: magic, meta (JSON), then the database files one after another ---
+// --- snapshot file: magic, meta (JSON), the database files one after another, then a
+// --- SHA-256 of everything before it, so a torn or altered file is refused whole.
 
 fn snapshot_name(index: u64, seq: u64) -> String {
     format!("snap-{index:020}-{seq:010}.snap")
@@ -524,21 +735,59 @@ fn snapshot_name_seq(name: &str) -> Option<u64> {
     seq.parse().ok()
 }
 
-fn pack_snapshot(work: &Path, files: &[String], meta: &SnapshotMeta, dest: &Path) -> io::Result<()> {
-    let mut out = io::BufWriter::new(fs::File::create(dest)?);
+/// Writes through to `inner` while hashing everything written.
+struct HashingWriter<W> {
+    inner: W,
+    hash: sha2::Sha256,
+}
+
+impl<W: io::Write> io::Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        sha2::Digest::update(&mut self.hash, &buf[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Reads from `inner` while hashing everything read.
+struct HashingReader<R> {
+    inner: R,
+    hash: sha2::Sha256,
+}
+
+impl<R: io::Read> io::Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        sha2::Digest::update(&mut self.hash, &buf[..n]);
+        Ok(n)
+    }
+}
+
+fn pack_snapshot(vfs: &dyn Vfs, work: &Path, files: &[String], meta: &SnapshotMeta, dest: &Path) -> io::Result<()> {
+    let mut out = HashingWriter { inner: vfs.create(dest)?, hash: <sha2::Sha256 as sha2::Digest>::new() };
     let meta_bytes = serde_json::to_vec(meta).map_err(io_err)?;
     out.write_all(SNAPSHOT_MAGIC)?;
     out.write_all(&(meta_bytes.len() as u32).to_be_bytes())?;
     out.write_all(&meta_bytes)?;
     out.write_all(&(files.len() as u32).to_be_bytes())?;
     for name in files {
-        let mut src = fs::File::open(work.join(name))?;
+        let path = work.join(name);
+        let len = vfs.len(&path)?;
+        let mut src = vfs.open_read(&path)?;
         out.write_all(&(name.len() as u16).to_be_bytes())?;
         out.write_all(name.as_bytes())?;
-        out.write_all(&src.metadata()?.len().to_be_bytes())?;
-        io::copy(&mut src, &mut out)?;
+        out.write_all(&len.to_be_bytes())?;
+        if io::copy(&mut (&mut src).take(len), &mut out)? != len {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "database file shrank while packing"));
+        }
     }
-    out.into_inner().map_err(io_err)?.sync_all()
+    let digest = sha2::Digest::finalize(out.hash);
+    let mut inner = out.inner;
+    inner.write_all(&digest)?;
+    inner.sync_all()
 }
 
 fn read_exact_vec(input: &mut impl io::Read, len: usize, limit: usize) -> io::Result<Vec<u8>> {
@@ -566,10 +815,15 @@ fn read_snapshot_meta(input: &mut impl io::Read) -> io::Result<SnapshotMeta> {
     serde_json::from_slice(&read_exact_vec(input, len, 1 << 20)?).map_err(io_err)
 }
 
-fn unpack_snapshot(file: &Path, target: &Path) -> io::Result<()> {
-    let mut input = io::BufReader::new(fs::File::open(file)?);
-    read_snapshot_meta(&mut input)?;
+/// Walk a whole snapshot file, checking its structure and its closing hash. With
+/// `target`, also write the database files into that directory (each synced).
+fn walk_snapshot(vfs: &dyn Vfs, input: impl io::Read, target: Option<&Path>) -> io::Result<SnapshotMeta> {
+    let mut input = HashingReader { inner: input, hash: <sha2::Sha256 as sha2::Digest>::new() };
+    let meta = read_snapshot_meta(&mut input)?;
     let count = read_u32(&mut input)?;
+    if count > 100_000 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "snapshot lists too many files"));
+    }
     let mut saw_group = false;
     for _ in 0..count {
         let mut len2 = [0u8; 2];
@@ -585,22 +839,50 @@ fn unpack_snapshot(file: &Path, target: &Path) -> io::Result<()> {
         let mut len8 = [0u8; 8];
         input.read_exact(&mut len8)?;
         let len = u64::from_be_bytes(len8);
-        let mut out = fs::File::create(target.join(&name))?;
-        if io::copy(&mut (&mut input).take(len), &mut out)? != len {
+        let copied = match target {
+            Some(dir) => {
+                let mut out = vfs.create(&dir.join(&name))?;
+                let n = io::copy(&mut (&mut input).take(len), &mut out)?;
+                out.sync_all()?;
+                n
+            }
+            None => io::copy(&mut (&mut input).take(len), &mut io::sink())?,
+        };
+        if copied != len {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "snapshot is truncated"));
         }
-        out.sync_all()?;
     }
     if !saw_group {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "snapshot has no group database"));
     }
-    Ok(())
+    let computed = sha2::Digest::finalize(input.hash);
+    let mut stored = [0u8; 32];
+    input.inner.read_exact(&mut stored)?;
+    if computed.as_slice() != stored {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "snapshot does not match its hash"));
+    }
+    Ok(meta)
+}
+
+fn verify_snapshot(input: &mut dyn io::Read) -> io::Result<SnapshotMeta> {
+    walk_snapshot(&OsFs, input, None)
+}
+
+fn unpack_snapshot(vfs: &dyn Vfs, file: &Path, target: &Path) -> io::Result<()> {
+    // Check the whole file before writing anything: a damaged transfer must not reach disk.
+    walk_snapshot(vfs, vfs.open_read(file)?, None)?;
+    walk_snapshot(vfs, vfs.open_read(file)?, Some(target)).map(|_| ())
 }
 
 impl GroupStateMachine {
-    /// Open (or create) this node's replica of a group under `dir`.
+    /// Open (or create) this node's replica of a group under `dir`, on the real filesystem.
     pub fn open(dir: impl AsRef<Path>) -> io::Result<GroupStateMachine> {
-        let inner = Inner::open(dir.as_ref())?;
+        GroupStateMachine::open_on(Arc::new(OsFs), dir.as_ref())
+    }
+
+    /// Open (or create) this node's replica of a group under `dir`, through `vfs`.
+    pub fn open_on(vfs: Arc<dyn Vfs>, dir: &Path) -> io::Result<GroupStateMachine> {
+        let inner = Inner::open(vfs, dir)?;
         Ok(GroupStateMachine { inner: Arc::new(Mutex::new(inner)), counters: Arc::new(Counters::default()) })
     }
 
@@ -678,6 +960,53 @@ impl GroupStateMachine {
     pub fn task(&self, workspace: u64, id: &str) -> Result<Option<driply_core::Task>, Error> {
         Ok(self.view(workspace, |tx| tx.task(id))?.flatten())
     }
+
+    /// A token record from this replica's system state.
+    pub fn token(&self, token_id: &str) -> Result<Option<TokenRecord>, Error> {
+        Ok(self.view(SYSTEM_WORKSPACE, |tx| read_json_in::<TokenRecord>(tx, TOKENS, token_id))?.flatten())
+    }
+
+    /// Every token record, in token ID order.
+    pub fn tokens(&self) -> Result<Vec<TokenRecord>, Error> {
+        let out = self.view(SYSTEM_WORKSPACE, |tx| {
+            let mut out = Vec::new();
+            let mut after: Option<String> = None;
+            loop {
+                let page = tx.scan(TOKENS, after.as_deref(), 500)?;
+                for r in &page {
+                    if let Value::Str(s) = &r.value {
+                        out.push(serde_json::from_str(s).map_err(|e| Error::Corruption(e.to_string()))?);
+                    }
+                }
+                match page.last() {
+                    Some(last) if page.len() == 500 => after = Some(last.id.clone()),
+                    _ => break,
+                }
+            }
+            Ok(out)
+        })?;
+        Ok(out.unwrap_or_default())
+    }
+
+    /// Replicated audit entries after sequence number `after`, at most `limit`.
+    pub fn audit_entries(&self, after: u64, limit: usize) -> Result<Vec<AuditEntry>, Error> {
+        let out = self.view(SYSTEM_WORKSPACE, |tx| {
+            let start = if after == 0 { None } else { Some(system::audit_id(after)) };
+            let mut out = Vec::new();
+            for r in tx.scan(AUDIT, start.as_deref(), limit)? {
+                if let Value::Str(s) = &r.value {
+                    out.push(serde_json::from_str(s).map_err(|e| Error::Corruption(e.to_string()))?);
+                }
+            }
+            Ok(out)
+        })?;
+        Ok(out.unwrap_or_default())
+    }
+
+    /// Whether this replica still remembers `command_id` in `workspace`.
+    pub fn remembers_command(&self, workspace: u64, command_id: &str) -> Result<Option<CommandResult>, Error> {
+        Ok(self.view(workspace, |tx| stored_result(tx, command_id))?.flatten())
+    }
 }
 
 /// OpenRaft asks for a builder between two applies and runs it on another task. The
@@ -687,16 +1016,83 @@ pub struct SnapshotBuilder {
     built: Option<io::Result<(SnapshotMeta, PathBuf)>>,
 }
 
-impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
+impl<RT: AsyncRuntime> RaftSnapshotBuilder<Types<RT>> for SnapshotBuilder {
     type SnapshotData = SnapshotFile;
 
-    async fn build_snapshot(&mut self) -> Result<SnapshotOf<TypeConfig, SnapshotFile>, io::Error> {
+    async fn build_snapshot(&mut self) -> Result<SnapshotOf<Types<RT>, SnapshotFile>, io::Error> {
         let (meta, path) = self.built.take().ok_or_else(|| io_err("snapshot builder used twice"))??;
-        Ok(SnapshotOf::<TypeConfig, SnapshotFile> { meta, snapshot: SnapshotFile { path } })
+        Ok(SnapshotOf::<Types<RT>, SnapshotFile> { meta, snapshot: SnapshotFile { path } })
     }
 }
 
-impl RaftStateMachine<TypeConfig> for GroupStateMachine {
+impl GroupStateMachine {
+    /// Apply one log entry's payload. Shared by OpenRaft's `apply` and the crash tests.
+    pub fn apply_entry(
+        &self,
+        log_id: LogId,
+        payload: &EntryPayload<Command, openraft::impls::Membership<u64, ()>>,
+    ) -> io::Result<CommandResult> {
+        let mut inner = self.lock();
+        let response = match payload {
+            // Not stored: if this is the last entry before a restart, OpenRaft
+            // applies the blank again, which does nothing.
+            EntryPayload::Blank => CommandResult::NoCommand,
+            EntryPayload::Membership(m) => {
+                let membership = Membership::new(Some(log_id), m.clone());
+                inner.save_membership(&log_id, &membership)?;
+                inner.last_membership = membership;
+                CommandResult::NoCommand
+            }
+            EntryPayload::Normal(cmd) => {
+                let db = inner.workspace(cmd.workspace)?;
+                let (result, how) = apply_command(db, &log_id, cmd).map_err(io_err)?;
+                let counter = match how {
+                    Applied::Now => &self.counters.commands_applied,
+                    Applied::SkippedReplay => &self.counters.replays_skipped,
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+                result
+            }
+        };
+        inner.last_applied = later(inner.last_applied, Some(log_id));
+        Ok(response)
+    }
+
+    /// Build a snapshot now. Shared by OpenRaft's builder and the crash tests.
+    pub fn build_snapshot_now(&self) -> io::Result<(SnapshotMeta, PathBuf)> {
+        let built = self.lock().build_snapshot();
+        if built.is_ok() {
+            self.counters.snapshots_built.fetch_add(1, Ordering::Relaxed);
+        }
+        built
+    }
+
+    /// Install a snapshot file. Shared by OpenRaft and the crash tests.
+    pub fn install_snapshot_file(&self, meta: &SnapshotMeta, file: &Path) -> io::Result<()> {
+        self.lock().install(meta, file)?;
+        self.counters.snapshots_installed.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The newest valid snapshot on this node.
+    pub fn current_snapshot_file(&self) -> io::Result<Option<(SnapshotMeta, PathBuf)>> {
+        self.lock().current_snapshot()
+    }
+
+    /// Where a snapshot received from a peer should be written: beside this node's
+    /// own, so the final rename stays on one volume.
+    pub fn incoming_snapshot_path(&self, tag: &str) -> PathBuf {
+        let inner = self.lock();
+        inner.snapshot_dir().join(format!("incoming-{tag}.part"))
+    }
+
+    /// The filesystem this state machine writes through.
+    pub fn vfs(&self) -> Arc<dyn Vfs> {
+        self.lock().vfs.clone()
+    }
+}
+
+impl<RT: AsyncRuntime> RaftStateMachine<Types<RT>> for GroupStateMachine {
     type SnapshotData = SnapshotFile;
     type SnapshotBuilder = SnapshotBuilder;
 
@@ -707,36 +1103,10 @@ impl RaftStateMachine<TypeConfig> for GroupStateMachine {
 
     async fn apply<Strm>(&mut self, mut entries: Strm) -> Result<(), io::Error>
     where
-        Strm: Stream<Item = Result<EntryResponder<TypeConfig>, io::Error>> + Unpin + OptionalSend,
+        Strm: Stream<Item = Result<EntryResponder<Types<RT>>, io::Error>> + Unpin + OptionalSend,
     {
         while let Some((entry, responder)) = entries.try_next().await? {
-            let response = {
-                let mut inner = self.lock();
-                let log_id = entry.log_id;
-                let response = match &entry.payload {
-                    // Not stored: if this is the last entry before a restart, OpenRaft
-                    // applies the blank again, which does nothing.
-                    EntryPayload::Blank => CommandResult::NoCommand,
-                    EntryPayload::Membership(m) => {
-                        let membership = Membership::new(Some(log_id), m.clone());
-                        inner.save_membership(&log_id, &membership)?;
-                        inner.last_membership = membership;
-                        CommandResult::NoCommand
-                    }
-                    EntryPayload::Normal(cmd) => {
-                        let db = inner.workspace(cmd.workspace)?;
-                        let (result, how) = apply_command(db, &log_id, cmd).map_err(io_err)?;
-                        let counter = match how {
-                            Applied::Now => &self.counters.commands_applied,
-                            Applied::SkippedReplay => &self.counters.replays_skipped,
-                        };
-                        counter.fetch_add(1, Ordering::Relaxed);
-                        result
-                    }
-                };
-                inner.last_applied = later(inner.last_applied, Some(log_id));
-                response
-            };
+            let response = self.apply_entry(entry.log_id, &entry.payload)?;
             if let Some(responder) = responder {
                 responder.send(response);
             }
@@ -745,24 +1115,17 @@ impl RaftStateMachine<TypeConfig> for GroupStateMachine {
     }
 
     async fn get_snapshot_builder(&mut self) -> SnapshotBuilder {
-        let built = self.lock().build_snapshot();
-        if built.is_ok() {
-            self.counters.snapshots_built.fetch_add(1, Ordering::Relaxed);
-        }
-        SnapshotBuilder { built: Some(built) }
+        SnapshotBuilder { built: Some(self.build_snapshot_now()) }
     }
 
     async fn install_snapshot(&mut self, meta: &SnapshotMeta, snapshot: SnapshotFile) -> Result<(), io::Error> {
-        self.lock().install(meta, &snapshot.path)?;
-        self.counters.snapshots_installed.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        self.install_snapshot_file(meta, &snapshot.path)
     }
 
-    async fn get_current_snapshot(&mut self) -> Result<Option<SnapshotOf<TypeConfig, SnapshotFile>>, io::Error> {
+    async fn get_current_snapshot(&mut self) -> Result<Option<SnapshotOf<Types<RT>, SnapshotFile>>, io::Error> {
         Ok(self
-            .lock()
-            .current_snapshot()?
-            .map(|(meta, path)| SnapshotOf::<TypeConfig, SnapshotFile> { meta, snapshot: SnapshotFile { path } }))
+            .current_snapshot_file()?
+            .map(|(meta, path)| SnapshotOf::<Types<RT>, SnapshotFile> { meta, snapshot: SnapshotFile { path } }))
     }
 }
 
@@ -776,7 +1139,7 @@ mod tests {
 
     fn temp_db(name: &str) -> (PathBuf, Db) {
         let path = std::env::temp_dir().join(format!("driply-server-unit-{}-{name}.drip", std::process::id()));
-        let _ = fs::remove_file(&path);
+        let _ = std::fs::remove_file(&path);
         let db = Db::open(&path, Options { workspace: Some(7), ..Options::default() }).unwrap();
         (path, db)
     }
@@ -801,7 +1164,7 @@ mod tests {
         assert_eq!(apply_command(&db, &log_id(4), &older).unwrap().1, Applied::SkippedReplay);
         assert_eq!(db.get("k", "a").unwrap().unwrap().value, Value::Int(1));
         drop(db);
-        let _ = fs::remove_file(path);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -817,7 +1180,7 @@ mod tests {
         let OpResult::Task { lease_expires_ms, .. } = results[0] else { panic!("{results:?}") };
         assert_eq!(lease_expires_ms, 10_100, "the lease was timed from the latest time already applied");
         drop(db);
-        let _ = fs::remove_file(path);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -828,7 +1191,7 @@ mod tests {
         assert!(apply_command(&db, &log_id(1), &cmd).is_err());
         assert!(db.get("k", "a").unwrap().is_none());
         drop(db);
-        let _ = fs::remove_file(path);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -846,6 +1209,101 @@ mod tests {
         assert!(matches!(&r, CommandResult::Rejected { code, .. } if code == "conflict"), "{r:?}");
         assert!(db.get("k", "sum").unwrap().is_none());
         drop(db);
-        let _ = fs::remove_file(path);
+        let _ = std::fs::remove_file(path);
+    }
+
+    const HOUR: u64 = 60 * 60 * 1000;
+
+    #[test]
+    fn a_command_id_is_remembered_for_24_hours_and_then_forgotten() {
+        let (path, db) = temp_db("retention");
+        let t0 = 1_000 * HOUR;
+        let first = Command::batch(7, "once", t0, vec![put("a", 1)]);
+        let (r1, _) = apply_command(&db, &log_id(1), &first).unwrap();
+        // A retry 23 hours later (same first-attempt time) returns the first result and
+        // writes nothing.
+        let mut retry = first.clone();
+        retry.now_ms = t0 + 23 * HOUR;
+        let (r2, _) = apply_command(&db, &log_id(2), &retry).unwrap();
+        assert_eq!(r1, r2);
+        assert_eq!(db.get("k", "a").unwrap().unwrap().version, 1);
+        // Any command applied 24 hours after the first forgets its ID.
+        let later = Command::batch(7, "other", t0 + 24 * HOUR, vec![put("b", 1)]);
+        apply_command(&db, &log_id(3), &later).unwrap();
+        assert!(stored_result(&db.read().unwrap(), "once").unwrap().is_none(), "the ID was forgotten");
+        assert!(stored_result(&db.read().unwrap(), "other").unwrap().is_some());
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_retry_older_than_24_hours_is_refused_not_applied_again() {
+        let (path, db) = temp_db("retention-refuse");
+        let t0 = 1_000 * HOUR;
+        let first = Command::batch(7, "once", t0, vec![put("a", 1)]);
+        apply_command(&db, &log_id(1), &first).unwrap();
+        // Time passes; the ID is forgotten.
+        apply_command(&db, &log_id(2), &Command::batch(7, "tick", t0 + 25 * HOUR, vec![])).unwrap();
+        // The client retries its first command, honestly dated.
+        let mut retry = first.clone();
+        retry.now_ms = t0 + 25 * HOUR;
+        let (r, _) = apply_command(&db, &log_id(3), &retry).unwrap();
+        assert!(matches!(&r, CommandResult::Rejected { code, .. } if code == "invalid_input"), "{r:?}");
+        assert_eq!(db.get("k", "a").unwrap().unwrap().version, 1, "not applied twice");
+        // A first attempt dated far in the future is refused too (it would outlive its ID).
+        let mut future = Command::batch(7, "future", t0 + 25 * HOUR, vec![put("c", 1)]);
+        future.issued_ms = t0 + 26 * HOUR;
+        let (r, _) = apply_command(&db, &log_id(4), &future).unwrap();
+        assert!(matches!(&r, CommandResult::Rejected { code, .. } if code == "invalid_input"), "{r:?}");
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn system_operations_write_tokens_and_a_verifiable_audit_chain() {
+        let path = std::env::temp_dir().join(format!("driply-server-unit-{}-system.drip", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::open(&path, Options { workspace: Some(0), ..Options::default() }).unwrap();
+        let issue = |id: &str, ws: u64, role: Role| Op::TokenIssue {
+            token_id: id.into(),
+            workspace: ws,
+            role,
+            agents: vec![],
+            expires_at_ms: 10_000,
+            secret_hash: "ab".into(),
+        };
+        let mut c1 = Command::batch(0, "s1", 100, vec![issue("tokA", 7, Role::Writer), issue("tokB", 7, Role::Reader)]);
+        c1.principal = "op1".into();
+        let (r, _) = apply_command(&db, &log_id(1), &c1).unwrap();
+        assert!(matches!(r, CommandResult::Applied { .. }), "{r:?}");
+        let c2 = Command::batch(0, "s2", 200, vec![Op::TokenRevoke { token_id: "tokA".into() }]);
+        apply_command(&db, &log_id(2), &c2).unwrap();
+        // Refusals: a client token for the system workspace, data ops on it, system ops elsewhere.
+        let bad = Command::batch(0, "s3", 300, vec![issue("tokC", 0, Role::Writer)]);
+        assert!(matches!(apply_command(&db, &log_id(3), &bad).unwrap().0, CommandResult::Rejected { .. }));
+        let bad = Command::batch(0, "s4", 300, vec![put("a", 1)]);
+        assert!(matches!(apply_command(&db, &log_id(4), &bad).unwrap().0, CommandResult::Rejected { .. }));
+
+        let tx = db.read().unwrap();
+        let a: TokenRecord = read_json_in(&tx, TOKENS, "tokA").unwrap().unwrap();
+        assert!(a.revoked);
+        assert_eq!(a.created_by, "op1");
+        let mut entries: Vec<AuditEntry> = Vec::new();
+        for r in tx.scan(AUDIT, None, 100).unwrap() {
+            let Value::Str(s) = &r.value else { panic!() };
+            entries.push(serde_json::from_str(s).unwrap());
+        }
+        assert_eq!(entries.len(), 3, "two issues and one revoke, refusals leave no entry");
+        system::verify_chain(&entries).unwrap();
+        assert_eq!(entries[2].action, "token.revoke");
+        drop(tx);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+
+        let (path, db) = temp_db("system-elsewhere");
+        let bad = Command::batch(7, "s5", 300, vec![issue("tokD", 7, Role::Writer)]);
+        assert!(matches!(apply_command(&db, &log_id(1), &bad).unwrap().0, CommandResult::Rejected { .. }));
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 }

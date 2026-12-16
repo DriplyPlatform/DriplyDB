@@ -132,6 +132,7 @@ impl RaftNetworkV2<TypeConfig> for Connection {
         let n = self.router.transfers.fetch_add(1, Ordering::Relaxed);
         let received = incoming.join(format!("incoming-{}-{n}.part", self.from));
         std::fs::copy(&snapshot.snapshot.path, &received)
+            .and_then(|_| std::fs::OpenOptions::new().write(true).open(&received)?.sync_all())
             .map_err(|e| StreamingError::Unreachable(Unreachable::from_string(e)))?;
         let snapshot =
             SnapshotOf::<TypeConfig, SnapshotFile> { meta: snapshot.meta, snapshot: SnapshotFile { path: received } };

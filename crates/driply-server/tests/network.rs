@@ -1,0 +1,590 @@
+//! A real three-node cluster over localhost: gRPC, TLS 1.3, mutual TLS between nodes,
+//! API tokens, roles, the listener split and both audit chains.
+//!
+//! Each test generates a throwaway certificate authority, node certificates and a server
+//! key in a temporary folder. Nothing here is a real key or certificate.
+//!
+//! What these tests do not show: behaviour under a real network failure (see
+//! tests/simulation.rs for a simulated one), TLS 1.2 refusal (the rustls build has no
+//! TLS 1.2 code at all, so a TLS 1.2 client cannot even be built here), or load.
+
+use driply_core::Value;
+use driply_server::auth::ServerKey;
+use driply_server::node::{Listeners, Node, NodeConfig, PILOT_MARKER};
+use driply_server::proto::cluster::raft_client::RaftClient;
+use driply_server::proto::cluster::RaftMessage;
+use driply_server::proto::driply as pb;
+use driply_server::proto::driply::admin_client::AdminClient;
+use driply_server::proto::driply::driply_client::DriplyClient;
+use driply_server::service::Limits;
+use driply_server::system::{verify_chain, AuditEntry};
+use driply_server::tls::{self, TlsMaterial};
+use driply_server::transport::tls_channel;
+use openraft::async_runtime::watch::WatchReceiver as _;
+use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpListener;
+use tonic::transport::Channel;
+use tonic::{Code, Request, Status};
+
+const API_NAME: &str = "api.driply.test";
+const WAIT: Duration = Duration::from_secs(20);
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+}
+
+fn day_from_now() -> u64 {
+    now_ms() + 24 * 60 * 60 * 1000
+}
+
+// ---------------------------------------------------------------------------
+// Throwaway certificates
+// ---------------------------------------------------------------------------
+
+struct Ca {
+    pem: String,
+    issuer: Issuer<'static, KeyPair>,
+}
+
+impl Ca {
+    fn new() -> Ca {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.distinguished_name.push(rcgen::DnType::CommonName, "driply test CA");
+        let key = KeyPair::generate().unwrap();
+        let pem = params.self_signed(&key).unwrap().pem();
+        Ca { pem, issuer: Issuer::new(params, key) }
+    }
+
+    /// A certificate for `name`, usable as server and as client.
+    fn issue(&self, name: &str) -> TlsMaterial {
+        let mut params = CertificateParams::new(vec![name.to_string()]).unwrap();
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
+        let key = KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &self.issuer).unwrap();
+        TlsMaterial::from_pem(&self.pem, &cert.pem(), &key.serialize_pem()).unwrap()
+    }
+
+    fn certs(&self) -> TlsMaterial {
+        // Only `ca` is used by callers of this.
+        self.issue("unused.driply.test")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The cluster
+// ---------------------------------------------------------------------------
+
+struct Cluster {
+    dir: PathBuf,
+    ca: Ca,
+    nodes: BTreeMap<u64, Node>,
+    operator: String,
+}
+
+fn raft_config() -> openraft::Config {
+    openraft::Config {
+        heartbeat_interval: 100,
+        election_timeout_min: 500,
+        election_timeout_max: 1000,
+        ..Default::default()
+    }
+}
+
+async fn bind() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").await.unwrap()
+}
+
+impl Cluster {
+    async fn start(name: &str) -> Cluster {
+        let dir = std::env::temp_dir().join(format!("driply-net-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_file = dir.join("server.key");
+        ServerKey::generate(&key_file).unwrap();
+        let ca = Ca::new();
+
+        let mut listeners = BTreeMap::new();
+        let mut members = BTreeMap::new();
+        for id in 1..=3u64 {
+            let l = Listeners { public: bind().await, cluster: bind().await, private: bind().await };
+            members.insert(id, l.cluster.local_addr().unwrap());
+            listeners.insert(id, l);
+        }
+        let mut nodes = BTreeMap::new();
+        for (id, l) in listeners {
+            let config = NodeConfig {
+                id,
+                data_dir: dir.join(format!("node-{id}")),
+                key_file: key_file.clone(),
+                members: members.clone(),
+                cluster_tls: ca.issue(&tls::node_name(id)),
+                api_tls: ca.issue(API_NAME),
+                raft: raft_config(),
+                limits: Limits::default(),
+                anchor_every: Duration::from_millis(300),
+                accept_pilot_data_loss: true,
+            };
+            nodes.insert(id, Node::start(config, l).await.unwrap());
+        }
+        nodes[&1].initialize(BTreeSet::from([1, 2, 3])).await.unwrap();
+        let mut cluster = Cluster { dir, ca, nodes, operator: String::new() };
+        // Right after the first election leadership may still move; retry at the new leader.
+        let deadline = tokio::time::Instant::now() + WAIT;
+        cluster.operator = loop {
+            let leader = cluster.leader().await;
+            match cluster.nodes[&leader].bootstrap_operator_token(day_from_now()).await {
+                Ok(t) => break t,
+                Err(e) => assert!(tokio::time::Instant::now() < deadline, "bootstrap failed: {e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        cluster
+    }
+
+    async fn leader(&self) -> u64 {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            for node in self.nodes.values() {
+                let m = node.core.raft.metrics().borrow_watched().clone();
+                if m.current_leader == Some(node.core.id) {
+                    return node.core.id;
+                }
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no leader elected");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn follower(&self) -> u64 {
+        let leader = self.leader().await;
+        *self.nodes.keys().find(|id| **id != leader).unwrap()
+    }
+
+    fn api_channel(&self, addr: SocketAddr) -> Channel {
+        let cfg = tls::client_config_ca_only(&self.ca.certs().ca).unwrap();
+        tls_channel(addr, API_NAME.to_string(), cfg)
+    }
+
+    fn client(&self, node: u64) -> DriplyClient<Channel> {
+        DriplyClient::new(self.api_channel(self.nodes[&node].public_addr))
+    }
+
+    fn admin(&self, node: u64) -> AdminClient<Channel> {
+        AdminClient::new(self.api_channel(self.nodes[&node].private_addr))
+    }
+
+    async fn issue(&self, workspace: u64, role: pb::Role, agents: &[&str], expires_at_ms: u64) -> String {
+        let req = pb::IssueTokenRequest {
+            workspace,
+            role: role as i32,
+            agent_ids: agents.iter().map(|a| a.to_string()).collect(),
+            expires_at_ms,
+        };
+        for _ in 0..50 {
+            let leader = self.leader().await;
+            match self.admin(leader).issue_token(authed(&self.operator, req.clone())).await {
+                Ok(r) => return r.into_inner().token,
+                Err(e) if code_of(&e) == "not_leader" => tokio::time::sleep(Duration::from_millis(100)).await,
+                Err(e) => panic!("issue failed: {e:?}"),
+            }
+        }
+        panic!("no stable leader to issue a token")
+    }
+
+    async fn stop(self) {
+        for (_, node) in self.nodes {
+            node.stop().await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn authed<T>(token: &str, body: T) -> Request<T> {
+    let mut r = Request::new(body);
+    r.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    r
+}
+
+fn put(collection: &str, id: &str, n: i64) -> pb::Op {
+    pb::Op {
+        op: Some(pb::op::Op::Put(pb::Put {
+            collection: collection.into(),
+            id: id.into(),
+            value: Value::Int(n).encode().unwrap(),
+        })),
+    }
+}
+
+fn checkpoint(agent: &str) -> pb::Op {
+    pb::Op {
+        op: Some(pb::op::Op::Checkpoint(pb::CheckpointPut {
+            agent: agent.into(),
+            expected_version: 0,
+            payload: Value::Int(1).encode().unwrap(),
+        })),
+    }
+}
+
+fn execute(id: &str, ops: Vec<pb::Op>) -> pb::ExecuteRequest {
+    pb::ExecuteRequest { command_id: format!("{id:-<16}"), first_attempt_ms: now_ms(), ops }
+}
+
+fn get(txn: &[u8], collection: &str, id: &str) -> pb::GetRequest {
+    pb::GetRequest { txn: txn.to_vec(), collection: collection.into(), id: id.into() }
+}
+
+fn code_of(s: &Status) -> &str {
+    s.message().split(':').next().unwrap_or("")
+}
+
+fn to_entries(v: Vec<pb::AuditEntry>) -> Vec<AuditEntry> {
+    v.into_iter()
+        .map(|e| AuditEntry {
+            seq: e.seq,
+            time_ms: e.time_ms,
+            node: e.node,
+            principal: e.principal,
+            action: e.action,
+            target: e.target,
+            outcome: e.outcome,
+            prev_hash: e.prev_hash,
+            hash: e.hash,
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clients_write_read_and_run_transactions_over_tls() {
+    let c = Cluster::start("data").await;
+    let writer = c.issue(7, pb::Role::Writer, &[], day_from_now()).await;
+    let leader = c.leader().await;
+    let mut client = c.client(leader);
+
+    // A plain write, then a linearizable read.
+    let req = execute("first-write", vec![put("notes", "a", 1), put("notes", "b", 2)]);
+    let first = client.execute(authed(&writer, req.clone())).await.unwrap().into_inner();
+    assert_eq!(first.results.len(), 2);
+
+    // A retry with the same command ID returns the first result and applies nothing new.
+    let again = client.execute(authed(&writer, req)).await.unwrap().into_inner();
+    assert_eq!(first, again);
+    let a = client.get(authed(&writer, get(&[], "notes", "a"))).await.unwrap().into_inner();
+    assert!(a.found);
+    assert_eq!(a.record.unwrap().version, 1);
+
+    // A follower does not serve writes; it names the leader.
+    let follower = c.follower().await;
+    let err = c
+        .client(follower)
+        .execute(authed(&writer, execute("at-follower", vec![put("notes", "c", 3)])))
+        .await
+        .unwrap_err();
+    assert_eq!(code_of(&err), "not_leader");
+    assert_eq!(err.metadata().get("driply-leader").unwrap().to_str().unwrap(), leader.to_string());
+
+    // A transaction: read a, write b from it, commit.
+    let txn = client.begin(authed(&writer, pb::BeginRequest { read_only: false })).await.unwrap().into_inner().txn;
+    let read = client.get(authed(&writer, get(&txn, "notes", "a"))).await.unwrap().into_inner();
+    assert!(read.found);
+    let commit = pb::CommitRequest {
+        txn,
+        command_id: "txn-one---------".into(),
+        first_attempt_ms: now_ms(),
+        ops: vec![put("notes", "b", 20)],
+    };
+    client.commit(authed(&writer, commit)).await.unwrap();
+
+    // Two transactions read the same record; the first to commit wins, the second gets
+    // `conflict` and changes nothing.
+    let t1 = client.begin(authed(&writer, pb::BeginRequest { read_only: false })).await.unwrap().into_inner().txn;
+    let t2 = client.begin(authed(&writer, pb::BeginRequest { read_only: false })).await.unwrap().into_inner().txn;
+    client.get(authed(&writer, get(&t1, "notes", "a"))).await.unwrap();
+    client.get(authed(&writer, get(&t2, "notes", "a"))).await.unwrap();
+    let c1 = pb::CommitRequest {
+        txn: t1,
+        command_id: "txn-conflict-1--".into(),
+        first_attempt_ms: now_ms(),
+        ops: vec![put("notes", "a", 100)],
+    };
+    let c2 = pb::CommitRequest {
+        txn: t2,
+        command_id: "txn-conflict-2--".into(),
+        first_attempt_ms: now_ms(),
+        ops: vec![put("notes", "a", 200)],
+    };
+    client.commit(authed(&writer, c1)).await.unwrap();
+    let err = client.commit(authed(&writer, c2)).await.unwrap_err();
+    assert_eq!(code_of(&err), "conflict");
+    assert_eq!(err.code(), Code::Aborted);
+    let a = client.get(authed(&writer, get(&[], "notes", "a"))).await.unwrap().into_inner().record.unwrap();
+    assert_eq!(Value::decode(&a.value).unwrap(), Value::Int(100));
+
+    // A read-only transaction whose read changed is refused at commit.
+    let ro = client.begin(authed(&writer, pb::BeginRequest { read_only: true })).await.unwrap().into_inner().txn;
+    client.get(authed(&writer, get(&ro, "notes", "b"))).await.unwrap();
+    client.execute(authed(&writer, execute("change-b", vec![put("notes", "b", 21)]))).await.unwrap();
+    let commit =
+        pb::CommitRequest { txn: ro, command_id: "txn-readonly----".into(), first_attempt_ms: now_ms(), ops: vec![] };
+    assert_eq!(code_of(&client.commit(authed(&writer, commit)).await.unwrap_err()), "conflict");
+
+    // Scan and Info.
+    let scan = pb::ScanRequest { txn: vec![], collection: "notes".into(), after: String::new(), limit: 10 };
+    let rows = client.scan(authed(&writer, scan)).await.unwrap().into_inner().records;
+    assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+    let info = client.info(authed(&writer, pb::InfoRequest {})).await.unwrap().into_inner();
+    assert_eq!(info.workspace, 7);
+    assert!(info.build.contains("unsupported pilot build"));
+
+    // Every data directory carries the pilot marker.
+    for id in 1..=3 {
+        assert!(c.dir.join(format!("node-{id}")).join(PILOT_MARKER).exists());
+    }
+    c.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_call_checks_the_token_its_role_and_its_scope() {
+    let c = Cluster::start("auth").await;
+    let leader = c.leader().await;
+    let mut client = c.client(leader);
+    let mut admin = c.admin(leader);
+    let writer = c.issue(5, pb::Role::Writer, &[], day_from_now()).await;
+    let reader = c.issue(5, pb::Role::Reader, &[], day_from_now()).await;
+    let other_ws = c.issue(6, pb::Role::Writer, &[], day_from_now()).await;
+    let agent = c.issue(5, pb::Role::Writer, &["agent-a"], day_from_now()).await;
+    client.execute(authed(&writer, execute("seed", vec![put("notes", "x", 1)]))).await.unwrap();
+
+    let unauthenticated = |r: Result<tonic::Response<pb::GetResponse>, Status>| {
+        let e = r.unwrap_err();
+        assert_eq!(e.code(), Code::Unauthenticated, "{e:?}");
+    };
+    // No token, a malformed token, a token with the wrong secret.
+    unauthenticated(client.get(Request::new(get(&[], "notes", "x"))).await);
+    unauthenticated(client.get(authed("nonsense", get(&[], "notes", "x"))).await);
+    let mut wrong = writer.clone();
+    let last = wrong.pop().unwrap();
+    wrong.push(if last == 'A' { 'B' } else { 'A' });
+    unauthenticated(client.get(authed(&wrong, get(&[], "notes", "x"))).await);
+
+    // A reader cannot write.
+    let e = client.execute(authed(&reader, execute("reader-write", vec![put("notes", "y", 1)]))).await.unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied);
+    assert!(client.get(authed(&reader, get(&[], "notes", "x"))).await.unwrap().into_inner().found);
+
+    // A token sees only its own workspace.
+    assert!(!client.get(authed(&other_ws, get(&[], "notes", "x"))).await.unwrap().into_inner().found);
+
+    // An agent-scoped token writes only its own agents' checkpoints and reads nothing else.
+    client.execute(authed(&agent, execute("agent-own", vec![checkpoint("agent-a")]))).await.unwrap();
+    let denied = [
+        client.execute(authed(&agent, execute("agent-other", vec![checkpoint("agent-b")]))).await.unwrap_err(),
+        client.execute(authed(&agent, execute("agent-put", vec![put("notes", "z", 1)]))).await.unwrap_err(),
+        client.get(authed(&agent, get(&[], "notes", "x"))).await.unwrap_err(),
+        client.begin(authed(&agent, pb::BeginRequest { read_only: true })).await.unwrap_err(),
+    ];
+    for e in &denied {
+        assert_eq!(e.code(), Code::PermissionDenied, "{e:?}");
+    }
+    let cp = client.checkpoint_get(authed(&agent, pb::CheckpointGetRequest { agent: "agent-a".into() })).await.unwrap();
+    assert!(cp.into_inner().found);
+
+    // The operator token is for the private listener only; client tokens are not operators.
+    let e = client.get(authed(&c.operator, get(&[], "notes", "x"))).await.unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied);
+    let e = admin.list_tokens(authed(&writer, pb::Empty {})).await.unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied);
+
+    // A revoked token stops working at once.
+    let tokens = admin.list_tokens(authed(&c.operator, pb::Empty {})).await.unwrap().into_inner().tokens;
+    let reader_id = reader.split('_').nth(1).unwrap().to_string();
+    assert!(tokens.iter().any(|t| t.token_id == reader_id && !t.revoked));
+    admin.revoke_token(authed(&c.operator, pb::TokenRef { token_id: reader_id })).await.unwrap();
+    unauthenticated(client.get(authed(&reader, get(&[], "notes", "x"))).await);
+
+    // An expired token stops working.
+    let short = c.issue(5, pb::Role::Reader, &[], now_ms() + 1_500).await;
+    assert!(client.get(authed(&short, get(&[], "notes", "x"))).await.is_ok());
+    tokio::time::sleep(Duration::from_millis(1_800)).await;
+    unauthenticated(client.get(authed(&short, get(&[], "notes", "x"))).await);
+
+    // Token listings never contain secrets.
+    let listed = format!("{:?}", admin.list_tokens(authed(&c.operator, pb::Empty {})).await.unwrap().into_inner());
+    assert!(!listed.contains(writer.rsplit('_').next().unwrap()));
+    c.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_listener_serves_only_its_own_service() {
+    let c = Cluster::start("split").await;
+    let leader = c.leader().await;
+    let node = &c.nodes[&leader];
+    let unimplemented = |e: Status| assert_eq!(e.code(), Code::Unimplemented, "{e:?}");
+
+    // Operator calls and metrics do not exist on the public listener.
+    let mut admin_on_public = AdminClient::new(c.api_channel(node.public_addr));
+    unimplemented(admin_on_public.metrics(authed(&c.operator, pb::Empty {})).await.unwrap_err());
+    unimplemented(admin_on_public.list_tokens(authed(&c.operator, pb::Empty {})).await.unwrap_err());
+    // Client calls do not exist on the private listener.
+    let mut client_on_private = DriplyClient::new(c.api_channel(node.private_addr));
+    unimplemented(client_on_private.info(authed(&c.operator, pb::InfoRequest {})).await.unwrap_err());
+
+    // Metrics on the private listener, for the operator.
+    let text = c.admin(leader).metrics(authed(&c.operator, pb::Empty {})).await.unwrap().into_inner().text;
+    assert!(text.contains("driply_raft_is_leader 1"), "{text}");
+
+    // A wildcard private address is refused before anything starts.
+    let err =
+        driply_server::node::check_listener_split("127.0.0.1:7000".parse().unwrap(), "0.0.0.0:7002".parse().unwrap());
+    assert!(err.is_err());
+    c.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cluster_listener_talks_only_to_the_nodes_its_certificates_name() {
+    let c = Cluster::start("mtls").await;
+    let target = c.nodes[&1].cluster_addr;
+    let vote = |from: u64| RaftMessage { from, json: b"{}".to_vec() };
+    let connect =
+        |cfg: Arc<rustls::ClientConfig>, name: &str| RaftClient::new(tls_channel(target, name.to_string(), cfg));
+
+    // Node 2's real certificate, but claiming to be node 3: refused.
+    let node2 = c.ca.issue(&tls::node_name(2));
+    let mut as_node2 = connect(tls::client_config(&node2, true).unwrap(), &tls::node_name(1));
+    let e = as_node2.vote(vote(3)).await.unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied, "{e:?}");
+    // Claiming to be node 1 itself: refused.
+    assert_eq!(as_node2.vote(vote(1)).await.unwrap_err().code(), Code::PermissionDenied);
+    // Claiming a node that is not a member: refused.
+    assert_eq!(as_node2.vote(vote(9)).await.unwrap_err().code(), Code::PermissionDenied);
+
+    // A certificate from another CA: the TLS handshake fails, nothing is served.
+    let stranger = Ca::new().issue(&tls::node_name(2));
+    let mut other_ca = RaftClient::new(tls_channel(
+        target,
+        tls::node_name(1),
+        tls::client_config(
+            &TlsMaterial { ca: c.ca.certs().ca, chain: stranger.chain.clone(), key: stranger.key.clone_key() },
+            true,
+        )
+        .unwrap(),
+    ));
+    assert!(other_ca.vote(vote(2)).await.is_err());
+
+    // No client certificate at all: the handshake fails.
+    let mut anonymous = connect(tls::client_config_ca_only(&c.ca.certs().ca).unwrap(), &tls::node_name(1));
+    assert!(anonymous.vote(vote(2)).await.is_err());
+
+    // A client certificate that is valid for the API but names no node: refused.
+    let api = c.ca.issue(API_NAME);
+    let mut api_cert = connect(tls::client_config(&api, true).unwrap(), &tls::node_name(1));
+    assert_eq!(api_cert.vote(vote(2)).await.unwrap_err().code(), Code::PermissionDenied);
+
+    // Dialing node 1's address while expecting node 2: the dialer refuses (wrong server).
+    let mut wrong_server = connect(tls::client_config(&node2, true).unwrap(), &tls::node_name(2));
+    assert!(wrong_server.vote(vote(2)).await.is_err());
+
+    // The Raft service is not on the public listener.
+    let mut raft_on_public = RaftClient::new(c.api_channel(c.nodes[&1].public_addr));
+    assert_eq!(raft_on_public.vote(vote(2)).await.unwrap_err().code(), Code::Unimplemented);
+    c.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_audit_chains_record_and_verify() {
+    let c = Cluster::start("audit").await;
+    let leader = c.leader().await;
+    let follower = c.follower().await;
+    c.issue(3, pb::Role::Reader, &[], day_from_now()).await;
+
+    // Failed logins on a follower go to that follower's own chain.
+    let mut client = c.client(follower);
+    for _ in 0..3 {
+        let _ = client.info(authed(&format!("drp_badbadbadbad_{}", "a".repeat(43)), pb::InfoRequest {})).await;
+    }
+    let mut admin = c.admin(follower);
+    let export = |node| pb::ExportAuditRequest { node, after_seq: 0, limit: 1000 };
+    let local =
+        to_entries(admin.export_audit(authed(&c.operator, export(follower))).await.unwrap().into_inner().entries);
+    assert!(local.len() >= 3, "{local:?}");
+    assert!(local.iter().all(|e| e.node == follower));
+    assert!(local.iter().any(|e| e.principal == "badbadbadbad" && e.outcome.starts_with("denied")));
+    verify_chain(&local).unwrap();
+
+    // The replicated chain has the token issues and, after a moment, the follower's anchor.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let replicated = loop {
+        let mut admin = c.admin(leader);
+        let r = to_entries(admin.export_audit(authed(&c.operator, export(0))).await.unwrap().into_inner().entries);
+        if r.iter().any(|e| e.action == "audit.anchor" && e.target.starts_with(&format!("node {follower} "))) {
+            break r;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no anchor from node {follower}: {r:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(replicated.iter().filter(|e| e.action == "token.issue").count() >= 2);
+    verify_chain(&replicated).unwrap();
+
+    // Editing any entry breaks the chain.
+    let mut edited = replicated.clone();
+    edited[0].principal = "someone-else".into();
+    assert!(verify_chain(&edited).is_err());
+    c.stop().await;
+}
+
+#[tokio::test]
+async fn a_node_refuses_to_start_without_pilot_acknowledgement_or_with_an_open_key_file() {
+    let dir = std::env::temp_dir().join(format!("driply-net-{}-refuse", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca = Ca::new();
+    let good_key = dir.join("good.key");
+    ServerKey::generate(&good_key).unwrap();
+    // A key file made the ordinary way inherits the folder's permissions (Windows) or
+    // gets the umask's (Unix); either way others may read it.
+    let open_key = dir.join("open.key");
+    std::fs::write(&open_key, [7u8; 32]).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&open_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let start = |key_file: PathBuf, accept: bool| {
+        let ca = &ca;
+        let dir = &dir;
+        async move {
+            let l = Listeners { public: bind().await, cluster: bind().await, private: bind().await };
+            let config = NodeConfig {
+                id: 1,
+                data_dir: dir.join("node"),
+                key_file,
+                members: BTreeMap::from([(1, l.cluster.local_addr().unwrap())]),
+                cluster_tls: ca.issue(&tls::node_name(1)),
+                api_tls: ca.issue(API_NAME),
+                raft: raft_config(),
+                limits: Limits::default(),
+                anchor_every: Duration::from_secs(60),
+                accept_pilot_data_loss: accept,
+            };
+            Node::start(config, l).await
+        }
+    };
+    let e = start(open_key, true).await.err().expect("an open key file must be refused");
+    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+    let e = start(good_key.clone(), false).await.err().expect("a missing pilot acknowledgement must be refused");
+    assert!(e.to_string().contains("pilot"), "{e}");
+    assert!(!dir.join("node").join(PILOT_MARKER).exists());
+    let node = start(good_key, true).await.unwrap();
+    node.stop().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

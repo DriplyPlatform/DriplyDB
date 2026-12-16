@@ -1,0 +1,32 @@
+// Node-to-node Raft transport, milestone S1 (pilot). Cluster listener only, mutual TLS.
+//
+// OpenRaft says the application owns the encoding of its messages. PILOT NOTE: they
+// travel as serde_json bytes, like the log entries; the binary command format of S2
+// replaces both.
+
+syntax = "proto3";
+
+package driply.cluster.v1;
+
+service Raft {
+  rpc AppendEntries(RaftMessage) returns (RaftMessage);
+  rpc Vote(RaftMessage) returns (RaftMessage);
+  rpc PreVote(RaftMessage) returns (RaftMessage);
+  // The first chunk carries `head` (vote and snapshot meta, JSON); every chunk carries
+  // the next bytes of the snapshot file. The file ends with its own SHA-256.
+  rpc InstallSnapshot(stream SnapshotChunk) returns (RaftMessage);
+  // A follower hands the leader the head of its local audit chain (`json`: node, seq,
+  // hash), to be written into the replicated chain.
+  rpc ProposeAnchor(RaftMessage) returns (RaftMessage);
+}
+
+message RaftMessage {
+  uint64 from = 1;   // sending node; must match the sender's certificate
+  bytes json = 2;
+}
+
+message SnapshotChunk {
+  uint64 from = 1;
+  bytes head = 2;
+  bytes data = 3;
+}

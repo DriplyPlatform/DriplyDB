@@ -1,0 +1,190 @@
+// driply-server wire API, milestone S1 (pilot). Derived from docs/server-api-draft.proto:
+// the calls and operations the S1 server implements. Not stable; S2 may change it.
+//
+// Rules that hold for every call and are not repeated below:
+// - Every call carries `authorization: Bearer drp_<id>_<secret>` metadata.
+// - The workspace comes from the token, never from a request field.
+// - Values are bytes in Driply's own encoding (Value::encode).
+// - Errors are a gRPC status whose message starts with one stable code
+//   (conflict, invalid_input, unauthorized, quota_exhausted, corruption, io, cancelled,
+//   unavailable, not_leader, moved), and metadata `driply-code` with that code.
+//   `not_leader` also carries `driply-leader`: the node ID that leads, when known.
+//   Messages never hold file paths or stored values.
+// - Isolation of transactions is serializable. There is no isolation option.
+
+syntax = "proto3";
+
+package driply.v1;
+
+// ---------------------------------------------------------------------------
+// Public listener: client API
+// ---------------------------------------------------------------------------
+
+service Driply {
+  // One-shot batch: all operations in one replicated command, all or nothing.
+  rpc Execute(ExecuteRequest) returns (ExecuteResponse);
+
+  // Interactive transaction. Leader only.
+  rpc Begin(BeginRequest) returns (BeginResponse);
+  rpc Commit(CommitRequest) returns (CommitResponse);
+  rpc Rollback(RollbackRequest) returns (RollbackResponse);
+
+  // Reads. With `txn` set they run inside that transaction (the read is recorded for
+  // validation at commit); without it they are linearizable single reads.
+  rpc Get(GetRequest) returns (GetResponse);
+  rpc Scan(ScanRequest) returns (ScanResponse);
+  rpc CheckpointGet(CheckpointGetRequest) returns (Checkpoint);
+  rpc Info(InfoRequest) returns (InfoResponse);
+}
+
+message Op {
+  oneof op {
+    Put put = 1;
+    PutIf put_if = 2;
+    Delete delete = 3;
+    Append append = 4;
+    CheckpointPut checkpoint = 6;
+    TaskCreate task_create = 7;
+    TaskLease task_lease = 8;
+  }
+}
+
+message Put { string collection = 1; string id = 2; bytes value = 3; }
+message PutIf { string collection = 1; string id = 2; uint64 expected_version = 3; bytes value = 4; }
+message Delete { string collection = 1; string id = 2; }
+message Append { string stream = 1; string event_id = 2; bytes payload = 3; }
+message CheckpointPut { string agent = 1; uint64 expected_version = 2; bytes payload = 3; }
+message TaskCreate { string id = 1; bytes payload = 2; }
+// No time field: the leader stamps the command.
+message TaskLease { string id = 1; string worker = 2; uint64 ttl_ms = 3; bytes intent = 4; }
+
+message OpResult {
+  oneof result {
+    uint64 version = 1;          // put, put_if, checkpoint
+    bool existed = 2;            // delete
+    Appended appended = 3;
+    LeasedTask task = 5;
+  }
+}
+
+message Appended { uint64 seq = 1; bool duplicate = 2; }
+message LeasedTask { uint64 version = 1; uint64 fencing_token = 2; uint64 lease_expires_ms = 3; }
+
+message ExecuteRequest {
+  string command_id = 1;        // 16 to 64 bytes, chosen by the client; a retry returns the first result
+  uint64 first_attempt_ms = 2;  // client clock at the first attempt; a retry sends the same value
+  repeated Op ops = 3;
+}
+message ExecuteResponse { repeated OpResult results = 1; }
+
+message BeginRequest { bool read_only = 1; }
+message BeginResponse {
+  bytes txn = 1;             // opaque handle, bound to this token and workspace
+  uint64 expires_in_ms = 2;  // lifetime limit
+}
+
+message CommitRequest {
+  bytes txn = 1;
+  string command_id = 2;        // retry an unanswered Commit with the same value
+  uint64 first_attempt_ms = 3;
+  repeated Op ops = 4;
+}
+message CommitResponse { repeated OpResult results = 1; }
+
+message RollbackRequest { bytes txn = 1; }
+message RollbackResponse {}
+
+message Record { string id = 1; uint64 version = 2; bytes value = 3; }
+
+message GetRequest { bytes txn = 1; string collection = 2; string id = 3; }
+message GetResponse { Record record = 1; bool found = 2; }
+
+message ScanRequest {
+  bytes txn = 1;
+  string collection = 2;
+  string after = 3;   // exclusive; empty starts at the beginning
+  uint32 limit = 4;   // capped by the server
+}
+message ScanResponse { repeated Record records = 1; bool more = 2; }
+
+message CheckpointGetRequest { string agent = 1; }
+message Checkpoint { string agent = 1; uint64 version = 2; bytes payload = 3; bool found = 4; }
+
+message InfoRequest {}
+message InfoResponse {
+  uint64 workspace = 1;         // numeric ID only (threat model T21)
+  uint64 node = 2;
+  string build = 3;             // says "unsupported pilot build" (N5)
+  string role = 4;
+  repeated string agents = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Private listener only (decision N1): operator API. Never served on the public port.
+// ---------------------------------------------------------------------------
+
+service Admin {
+  rpc IssueToken(IssueTokenRequest) returns (IssueTokenResponse);  // secret returned once
+  rpc RevokeToken(TokenRef) returns (Empty);
+  rpc ListTokens(Empty) returns (ListTokensResponse);              // claims, never secrets
+  rpc ClusterStatus(Empty) returns (ClusterStatusResponse);
+  rpc ExportAudit(ExportAuditRequest) returns (ExportAuditResponse);
+  rpc Metrics(Empty) returns (MetricsResponse);
+}
+
+message Empty {}
+message TokenRef { string token_id = 1; }
+
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  READER = 1;
+  WRITER = 2;
+  ADMIN = 3;
+  OPERATOR = 4;  // server-wide; `workspace` must be 0
+}
+
+message IssueTokenRequest {
+  uint64 workspace = 1;
+  Role role = 2;
+  repeated string agent_ids = 3;  // non-empty makes it an agent-scoped (writer) token
+  uint64 expires_at_ms = 4;       // required
+}
+message IssueTokenResponse { string token = 1; string token_id = 2; }
+message TokenClaims {
+  string token_id = 1;
+  uint64 workspace = 2;
+  Role role = 3;
+  repeated string agent_ids = 4;
+  uint64 expires_at_ms = 5;
+  bool revoked = 6;
+}
+message ListTokensResponse { repeated TokenClaims tokens = 1; }
+
+message ClusterStatusResponse {
+  uint64 node = 1;
+  uint64 term = 2;
+  uint64 leader = 3;          // 0 = unknown
+  uint64 last_log_index = 4;
+  uint64 applied_index = 5;
+  repeated uint64 voters = 6;
+}
+
+message ExportAuditRequest {
+  uint64 node = 1;       // 0 = the replicated chain; this node's ID = its local chain
+  uint64 after_seq = 2;
+  uint32 limit = 3;
+}
+message ExportAuditResponse { repeated AuditEntry entries = 1; }
+message AuditEntry {
+  uint64 seq = 1;
+  uint64 time_ms = 2;
+  uint64 node = 3;
+  string principal = 4;   // token ID, never the secret
+  string action = 5;
+  string target = 6;
+  string outcome = 7;
+  string prev_hash = 8;
+  string hash = 9;
+}
+
+message MetricsResponse { string text = 1; }  // Prometheus text format
