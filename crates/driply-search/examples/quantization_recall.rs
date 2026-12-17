@@ -44,7 +44,7 @@ fn load(path: &str, dims: usize) -> Vec<Vec<f32>> {
 }
 
 fn synthetic(n: usize, dims: usize, queries: usize) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
-    let mut rng = Rng(0x0DDB_A11);
+    let mut rng = Rng(0x00DD_BA11);
     // Anisotropic like real embeddings: every vector shares a common offset, dimensions
     // have different scales, and points sit around cluster centres.
     let common: Vec<f32> = (0..dims).map(|_| rng.normal() * 0.6).collect();
@@ -100,7 +100,11 @@ fn main() {
         let (d, qs) = synthetic(n, dims, q);
         (d, qs, dims, "synthetic clustered vectors".to_string())
     };
-    println!("{source}: {} vectors x {dims} dims, {} queries, recall@10 against exact f32\n", data.len(), queries.len());
+    println!(
+        "{source}: {} vectors x {dims} dims, {} queries, recall@10 against exact f32\n",
+        data.len(),
+        queries.len()
+    );
     println!("{:<34} {:>14} {:>14} {:>12}", "engine", "bytes/vector", "ms/query", "recall@10");
 
     let (truth, ms, bytes) = run::<ExactEngine>(&data, &queries, dims);

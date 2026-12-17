@@ -63,12 +63,7 @@ impl Slots {
         }
     }
 
-    fn top(
-        &self,
-        limit: usize,
-        keep: &(dyn Fn(u64) -> bool + Sync),
-        score: impl Fn(&[u8]) -> f32,
-    ) -> Vec<(u64, f32)> {
+    fn top(&self, limit: usize, keep: &(dyn Fn(u64) -> bool + Sync), score: impl Fn(&[u8]) -> f32) -> Vec<(u64, f32)> {
         let mut scored: Vec<(f32, u64)> = (0..self.keys.len())
             .filter(|s| self.keys[*s] != FREE && keep(self.keys[*s]))
             .map(|s| (score(&self.codes[s * self.width..(s + 1) * self.width]), self.keys[s]))

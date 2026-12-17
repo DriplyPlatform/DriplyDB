@@ -17,13 +17,13 @@ mod migrate;
 mod snapshot;
 mod state;
 
-pub use driply_storage::{owner_only, BackendKind, Durability, Encryption, KdfParams, KeySource, Secret};
+#[doc(hidden)]
+pub use compress::fuzzing as compress_fuzzing;
 pub use compress::{
     Compression, CompressionStats, RewriteReport, COMPRESSION_SUPPORTED, FEATURE_COMPRESSION, MAX_UNPACKED_BYTES,
     MIN_SHARE_BYTES,
 };
-#[doc(hidden)]
-pub use compress::fuzzing as compress_fuzzing;
+pub use driply_storage::{owner_only, BackendKind, Durability, Encryption, KdfParams, KeySource, Secret};
 pub use driply_types::{Error, Result, Value};
 pub use events::{Appended, Event, StreamRead};
 pub use feed::{
@@ -52,9 +52,8 @@ pub const FORMAT_VERSION: u64 = 1;
 /// (ADR 0006). Bit 1: the file keeps a change feed (ADR 0011). Bit 3: the file has
 /// compressed or shared record values (ADR 0014), known only to builds with the
 /// `compression` cargo feature. A build that does not know a set bit refuses the file.
-pub const KNOWN_FEATURE_FLAGS: u64 = FEATURE_SECONDARY_INDEXES
-    | FEATURE_CHANGE_FEED
-    | if COMPRESSION_SUPPORTED { FEATURE_COMPRESSION } else { 0 };
+pub const KNOWN_FEATURE_FLAGS: u64 =
+    FEATURE_SECONDARY_INDEXES | FEATURE_CHANGE_FEED | if COMPRESSION_SUPPORTED { FEATURE_COMPRESSION } else { 0 };
 /// Hard cap on rows returned by a single scan call.
 pub const MAX_SCAN_LIMIT: usize = 10_000;
 
@@ -982,7 +981,8 @@ mod name_cache_tests {
         let cache = NameCache::default();
         let mut data = HashMap::new();
         data.insert(name_key(tag::COLLECTION_NAME, 7, "people"), 5u32.to_be_bytes().to_vec());
-        let txn = ReadTxn { kv: Box::new(Counting(&reads, data)), ws: 7, names: Some(&cache), codecs: None, _guard: None };
+        let txn =
+            ReadTxn { kv: Box::new(Counting(&reads, data)), ws: 7, names: Some(&cache), codecs: None, _guard: None };
 
         for _ in 0..3 {
             assert_eq!(txn.lookup_name(tag::COLLECTION_NAME, "people").unwrap(), Some(5));

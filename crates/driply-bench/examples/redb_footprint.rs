@@ -64,7 +64,10 @@ fn main() {
     let file = std::fs::metadata(&path).unwrap().len();
     let logical = info.logical_bytes;
     println!("records {n}, value {value_bytes} B, keys {}", if sequential { "sequential" } else { "spread" });
-    println!("logical bytes (keys + stored values, as quota counts) {logical} = {:.1} B/record", logical as f64 / n as f64);
+    println!(
+        "logical bytes (keys + stored values, as quota counts) {logical} = {:.1} B/record",
+        logical as f64 / n as f64
+    );
     println!("file {file} B = {:.1} B/record = {:.3} x logical", file as f64 / n as f64, file as f64 / logical as f64);
 
     let mut rdb = redb::Database::builder().open(&path).expect("redb open");
@@ -92,17 +95,23 @@ fn main() {
         println!("  stored key+value bytes   {:>12} ({:5.1}% of file)", s.stored_bytes(), pct(s.stored_bytes()));
         println!("  metadata bytes           {:>12} ({:5.1}%)", s.metadata_bytes(), pct(s.metadata_bytes()));
         println!("  fragmented bytes         {:>12} ({:5.1}%)", s.fragmented_bytes(), pct(s.fragmented_bytes()));
-        println!("  not allocated (free)     {:>12} ({:5.1}%)", file.saturating_sub(alloc), pct(file.saturating_sub(alloc)));
+        println!(
+            "  not allocated (free)     {:>12} ({:5.1}%)",
+            file.saturating_sub(alloc),
+            pct(file.saturating_sub(alloc))
+        );
         println!(
             "  leaf fill: stored / (leaf pages x page) = {:.1}%",
             100.0 * s.stored_bytes() as f64 / (s.leaf_pages() * ps).max(1) as f64
         );
     };
     report(&rdb, "as loaded");
+    let t = std::time::Instant::now();
     while rdb.compact(CompactionMode::Balanced).expect("compact") {}
-    report(&rdb, "after compact(Balanced)");
+    report(&rdb, &format!("after compact(Balanced), {:.1} s", t.elapsed().as_secs_f64()));
+    let t = std::time::Instant::now();
     while rdb.compact(CompactionMode::Maximum).expect("compact") {}
-    report(&rdb, "after compact(Maximum)");
+    report(&rdb, &format!("after compact(Maximum), {:.1} s", t.elapsed().as_secs_f64()));
     drop(rdb);
     let _ = std::fs::remove_file(&path);
 }
@@ -110,9 +119,42 @@ fn main() {
 /// Words from a small vocabulary with a skewed choice: compresses roughly like English.
 fn driply_bench_text(rng: &mut Rng, bytes: usize) -> String {
     const WORDS: &[&str] = &[
-        "the", "agent", "memory", "of", "and", "to", "task", "a", "in", "is", "user", "tool", "result", "step",
-        "for", "that", "with", "file", "search", "on", "plan", "error", "it", "was", "context", "this", "call",
-        "returned", "model", "database", "record", "query", "summary", "next", "goal", "observation",
+        "the",
+        "agent",
+        "memory",
+        "of",
+        "and",
+        "to",
+        "task",
+        "a",
+        "in",
+        "is",
+        "user",
+        "tool",
+        "result",
+        "step",
+        "for",
+        "that",
+        "with",
+        "file",
+        "search",
+        "on",
+        "plan",
+        "error",
+        "it",
+        "was",
+        "context",
+        "this",
+        "call",
+        "returned",
+        "model",
+        "database",
+        "record",
+        "query",
+        "summary",
+        "next",
+        "goal",
+        "observation",
     ];
     let mut s = String::with_capacity(bytes + 16);
     while s.len() < bytes {
@@ -122,7 +164,7 @@ fn driply_bench_text(rng: &mut Rng, bytes: usize) -> String {
             s.push(' ');
         }
         s.push_str(w);
-        if rng.next() % 9 == 0 {
+        if rng.next().is_multiple_of(9) {
             s.push_str(&format!(" {}", rng.next() % 10_000));
         }
     }

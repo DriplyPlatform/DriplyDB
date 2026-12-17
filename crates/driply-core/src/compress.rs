@@ -400,9 +400,7 @@ pub(crate) fn unpack<'s, R: Read + ?Sized>(r: &R, cid: u32, stored: &'s [u8]) ->
     let version = u64::from_be_bytes(stored[2..10].try_into().expect("8 bytes"));
     let rest = &stored[HEADER..];
     match rest.first() {
-        Some(&KIND_INLINE) => {
-            Ok((version, Cow::Owned(unpack_parts(r, cid, CODEC_ZSTD, &rest[1..])?)))
-        }
+        Some(&KIND_INLINE) => Ok((version, Cow::Owned(unpack_parts(r, cid, CODEC_ZSTD, &rest[1..])?))),
         Some(&KIND_SHARED) if rest.len() == 1 + HASH => {
             let key = shared_key(r.workspace(), cid, &rest[1..]);
             let held = r.kv().get(&key)?.ok_or_else(|| Error::corrupt("shared value is missing"))?;
@@ -429,12 +427,15 @@ pub(crate) fn load_settings(kv: &dyn KvRead, ws: u64, cid: u32) -> Result<Option
 // Writing
 // ---------------------------------------------------------------------------
 
+/// A shared value changed by one operation: its key, its stored length before, its value after.
+type SharedChange = (Vec<u8>, Option<usize>, Option<Vec<u8>>);
+
 /// A stored form to write, and the shared values that change with it. Nothing is written
 /// until [`WriteTxn::apply_packed`], so the quota can be checked first.
 pub(crate) struct Packed {
     pub(crate) stored: Vec<u8>,
     /// Shared value key -> (length before this operation, value after it).
-    shared: Vec<(Vec<u8>, Option<usize>, Option<Vec<u8>>)>,
+    shared: Vec<SharedChange>,
 }
 
 impl Packed {
@@ -482,7 +483,7 @@ impl WriteTxn<'_> {
         old: Option<&[u8]>,
         settings: Option<&Compression>,
     ) -> Result<Packed> {
-        let mut shared: Vec<(Vec<u8>, Option<usize>, Option<Vec<u8>>)> = Vec::new();
+        let mut shared: Vec<SharedChange> = Vec::new();
         let stored = match settings {
             Some(s) if payload.len() >= s.min_bytes && payload.len() <= MAX_UNPACKED_BYTES => {
                 let dict = match s.dictionary {
@@ -523,11 +524,7 @@ impl WriteTxn<'_> {
 
     /// The current state of shared value `key`: from this operation's pending changes, or
     /// from the file.
-    fn shared_state(
-        &self,
-        key: &[u8],
-        pending: &mut Vec<(Vec<u8>, Option<usize>, Option<Vec<u8>>)>,
-    ) -> Result<usize> {
+    fn shared_state(&self, key: &[u8], pending: &mut Vec<SharedChange>) -> Result<usize> {
         if let Some(i) = pending.iter().position(|(k, _, _)| k == key) {
             return Ok(i);
         }
@@ -544,7 +541,7 @@ impl WriteTxn<'_> {
         payload: &[u8],
         level: i32,
         dict: Option<(u32, &Dict)>,
-        pending: &mut Vec<(Vec<u8>, Option<usize>, Option<Vec<u8>>)>,
+        pending: &mut Vec<SharedChange>,
     ) -> Result<Option<[u8; HASH]>> {
         let dk = self.dedup_key()?;
         let hash = content_hash(&dk, cid, payload)?;
@@ -591,7 +588,7 @@ impl WriteTxn<'_> {
         &mut self,
         cid: u32,
         hash: &[u8],
-        pending: &mut Vec<(Vec<u8>, Option<usize>, Option<Vec<u8>>)>,
+        pending: &mut Vec<SharedChange>,
     ) -> Result<()> {
         let key = shared_key(self.ws, cid, hash);
         let i = self.shared_state(&key, pending)?;
@@ -870,6 +867,23 @@ mod tests {
 // ---------------------------------------------------------------------------
 
 impl crate::Db {
+    /// Give the file's free space back (redb only; ADR 0014): pages move to the start of the
+    /// file, partly filled ones are packed, and the file shrinks. Returns the file size
+    /// before and after, or `None` where the engine has no compaction (SQLite, LMDB). Needs
+    /// every [`crate::Snapshot`] of this handle to be closed (they are not waited for).
+    ///
+    /// Measured on 1,000,000 records of 128 bytes written in random key order: from 1.66 to
+    /// 1.12 times the logical bytes (docs/bench/compression-1m.md). Leaves the pages full,
+    /// so the next inserts split pages and write more until the tree settles again.
+    pub fn compact(&mut self) -> Result<Option<(u64, u64)>> {
+        self.readers.reap();
+        let before = self.backend.disk_bytes()?;
+        if !self.backend.compact()? {
+            return Ok(None);
+        }
+        Ok(Some((before, self.backend.disk_bytes()?)))
+    }
+
     /// See [`WriteTxn::set_compression`].
     pub fn set_compression(&self, collection: &str, settings: Option<Compression>) -> Result<()> {
         self.update(|t| t.set_compression(collection, settings))
@@ -932,8 +946,7 @@ impl crate::Db {
         let batch = batch.clamp(1, crate::MAX_SCAN_LIMIT);
         loop {
             let done = self.update(|t| {
-                let keys: Vec<Vec<u8>> =
-                    t.kv().scan(&start, &end, batch, false)?.into_iter().map(|(k, _)| k).collect();
+                let keys: Vec<Vec<u8>> = t.kv().scan(&start, &end, batch, false)?.into_iter().map(|(k, _)| k).collect();
                 for k in &keys {
                     report.records += 1;
                     if let Some(d) = t.rewrite_record(cid, k, plain)? {

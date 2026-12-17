@@ -72,7 +72,10 @@ fn backend_opts(o: &Options) -> BackendOptions {
 
 fn flags(db: &Db) -> u64 {
     let r = db.read().unwrap();
-    r.kv().get(&driply_core::meta_key("feature_flags")).unwrap().map_or(0, |b| u64::from_be_bytes(b.try_into().unwrap()))
+    r.kv()
+        .get(&driply_core::meta_key("feature_flags"))
+        .unwrap()
+        .map_or(0, |b| u64::from_be_bytes(b.try_into().unwrap()))
 }
 
 #[cfg(not(feature = "compression"))]
@@ -103,8 +106,8 @@ fn a_build_without_compression_refuses_a_file_that_uses_it() {
 mod with_feature {
     use super::*;
     use driply_core::{
-        compress_fuzzing, Compression, Error, IndexOptions, IndexRead, Record, FEATURE_COMPRESSION, KNOWN_FEATURE_FLAGS,
-        MAX_UNPACKED_BYTES,
+        compress_fuzzing, Compression, Error, IndexOptions, IndexRead, Record, FEATURE_COMPRESSION,
+        KNOWN_FEATURE_FLAGS, MAX_UNPACKED_BYTES,
     };
     use driply_types::{tag, KeyBuf};
     use std::collections::BTreeMap;
@@ -132,8 +135,31 @@ mod with_feature {
     }
 
     const WORDS: &[&str] = &[
-        "the", "agent", "memory", "of", "and", "to", "task", "a", "in", "user", "tool", "result", "step", "search",
-        "plan", "error", "context", "returned", "model", "database", "record", "summary", "goal", "ข้อความ", "ภาษาไทย",
+        "the",
+        "agent",
+        "memory",
+        "of",
+        "and",
+        "to",
+        "task",
+        "a",
+        "in",
+        "user",
+        "tool",
+        "result",
+        "step",
+        "search",
+        "plan",
+        "error",
+        "context",
+        "returned",
+        "model",
+        "database",
+        "record",
+        "summary",
+        "goal",
+        "ข้อความ",
+        "ภาษาไทย",
     ];
 
     fn text(rng: &mut Rng, len: usize) -> String {
@@ -481,8 +507,7 @@ mod with_feature {
                 db.put("seed", &format!("s{i}"), &Value::Str(text(&mut rng, 300))).unwrap();
             }
             let dict = db.train_dictionary("seed", 40, 2048).unwrap();
-            db.set_compression("seed", Some(Compression { dictionary: Some(dict), ..Compression::default() }))
-                .unwrap();
+            db.set_compression("seed", Some(Compression { dictionary: Some(dict), ..Compression::default() })).unwrap();
             db.put("seed", "dicted", &big).unwrap();
             db.set_compression("c", Some(Compression { share_min_bytes: Some(1024), ..Compression::default() }))
                 .unwrap();
@@ -736,7 +761,8 @@ mod with_feature {
                 s
             });
             let dict = (rng.below(4) == 0).then(|| (0..rng.below(300)).map(|_| rng.next() as u8).collect::<Vec<u8>>());
-            let result = std::panic::catch_unwind(|| compress_fuzzing::unpack(&stored, shared.as_deref(), dict.as_deref()));
+            let result =
+                std::panic::catch_unwind(|| compress_fuzzing::unpack(&stored, shared.as_deref(), dict.as_deref()));
             match result {
                 Err(_) => panic!("input {n} panicked: {stored:?}"),
                 Ok(Ok((_, out))) => assert!(out.len() <= MAX_UNPACKED_BYTES),
@@ -758,5 +784,51 @@ mod with_feature {
         // Claim a small length instead: the frame's own declared size does not match.
         stored[15..19].copy_from_slice(&1000u32.to_be_bytes());
         assert_eq!(compress_fuzzing::unpack(&stored, None, None).unwrap_err().code(), "corruption");
+    }
+}
+
+/// `Db::compact` (redb) gives free space back and keeps every value; other engines say no.
+#[test]
+fn compact_shrinks_a_redb_file_and_keeps_the_data() {
+    for kind in BackendKind::available() {
+        for encrypted in [false, true] {
+            let t = Temp::new(kind, "compact");
+            let o = opts(kind, encrypted);
+            let mut db = Db::open(&t.0, o.clone()).unwrap();
+            for batch in 0..20u64 {
+                db.update(|tx| {
+                    for i in 0..500u64 {
+                        let k = (batch * 500 + i).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                        tx.put("c", &format!("{k:016x}"), &Value::Bytes(vec![(i % 251) as u8; 300]))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+            // Delete most of it: the file keeps its size until compacted.
+            let ids: Vec<String> =
+                db.read().unwrap().scan("c", None, 10_000).unwrap().into_iter().map(|r| r.id).collect();
+            db.update(|tx| {
+                for id in ids.iter().skip(1000) {
+                    tx.delete("c", id)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let before: Vec<_> = db.read().unwrap().scan("c", None, 10_000).unwrap();
+            if kind != BackendKind::Redb {
+                assert_eq!(db.compact().unwrap(), None);
+                continue;
+            }
+            let snap = db.snapshot("held", std::time::Duration::from_secs(60)).unwrap();
+            assert!(db.compact().is_err(), "an open snapshot must make compaction fail, not wait or break it");
+            snap.close();
+            let (b, a) = db.compact().unwrap().expect("redb compacts");
+            assert!(a * 2 < b, "{kind:?} encrypted={encrypted}: {b} -> {a}");
+            assert_eq!(db.read().unwrap().scan("c", None, 10_000).unwrap(), before);
+            drop(db);
+            let db = Db::open(&t.0, o).unwrap();
+            assert_eq!(db.read().unwrap().scan("c", None, 10_000).unwrap(), before);
+        }
     }
 }

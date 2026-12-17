@@ -91,6 +91,12 @@ impl Backend for RedbBackend {
     fn disk_bytes(&self) -> Result<u64> {
         file_bytes(BackendKind::Redb, &self.path)
     }
+
+    /// redb's `Maximum` compaction, repeated until it reports nothing more to do.
+    fn compact(&mut self) -> Result<bool> {
+        while self.db.compact(redb::CompactionMode::Maximum).map_err(map_err)? {}
+        Ok(true)
+    }
 }
 
 fn collect<T: ReadableTable<&'static [u8], &'static [u8]>>(

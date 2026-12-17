@@ -163,7 +163,7 @@ struct Words {
 
 impl Words {
     fn new() -> Words {
-        let mut rng = Rng(0x5EED_0F_7E47);
+        let mut rng = Rng(0x005E_ED0F_7E47);
         const SYL: &[&str] = &[
             "ka", "ri", "to", "ne", "sa", "mo", "lu", "pe", "an", "or", "is", "et", "ul", "ba", "di", "fo", "ge", "hi",
             "jo", "vu", "we", "xa", "yo", "ze", "th", "st", "re", "in", "on", "er",

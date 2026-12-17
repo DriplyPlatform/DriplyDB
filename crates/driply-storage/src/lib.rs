@@ -254,6 +254,12 @@ pub trait Backend: Send + Sync {
     fn rekey(&self, _new: &Encryption) -> Result<()> {
         Err(Error::invalid("this database is not encrypted"))
     }
+    /// Give free space back: move pages towards the start of the file, pack partly filled
+    /// ones, and shrink the file. Needs no other reader or writer open. Returns `false`
+    /// where the engine has no such operation (SQLite and LMDB here; see ADR 0014).
+    fn compact(&mut self) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Open `path` with the given backend.
