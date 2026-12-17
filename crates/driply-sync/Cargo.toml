@@ -1,0 +1,22 @@
+[package]
+name = "driply-sync"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Device-to-device sync of Driply databases: signed, optionally encrypted change bundles (DRIP-013, ADR 0013)"
+
+[features]
+sqlite = ["driply-core/sqlite"]
+lmdb = ["driply-core/lmdb"]
+
+[dependencies]
+driply-core.workspace = true
+# Ed25519 signatures, SHA-256 and the OS random source. Already in the build through the
+# server's TLS stack (rustls on ring), so no new crate enters the lock file.
+ring = "0.17"
+# Bundle encryption: the same AEAD and version the storage layer uses (ADR 0003).
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+zeroize = "1.9.2"
+
+[dev-dependencies]
+driply-core = { workspace = true, features = ["sqlite", "lmdb"] }
