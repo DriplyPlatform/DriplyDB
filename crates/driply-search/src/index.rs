@@ -34,6 +34,12 @@ pub enum VectorEngine {
     Exact,
     /// USearch (approximate). Needs the `usearch` feature.
     Usearch,
+    /// Compare with every vector, held as signed bytes (ADR 0014): about a quarter of the
+    /// memory of `Exact`, scores approximate. Pure Rust.
+    ExactInt8,
+    /// Compare with every vector, held as one bit per dimension (ADR 0014): a thirty-second
+    /// of the memory, much lower recall. Pure Rust.
+    ExactBinary,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -359,6 +365,12 @@ impl SearchIndex {
             Some(v) => match v.engine {
                 VectorEngine::Exact => {
                     Some(Box::new(ExactVectorIndex::open(storage.clone(), &identity, v.dimensions)?))
+                }
+                VectorEngine::ExactInt8 => {
+                    Some(Box::new(crate::vector::Int8VectorIndex::open(storage.clone(), &identity, v.dimensions)?))
+                }
+                VectorEngine::ExactBinary => {
+                    Some(Box::new(crate::vector::BinaryVectorIndex::open(storage.clone(), &identity, v.dimensions)?))
                 }
                 VectorEngine::Usearch => {
                     #[cfg(feature = "usearch")]

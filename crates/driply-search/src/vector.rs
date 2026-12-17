@@ -147,6 +147,10 @@ pub struct VectorStore<E: VectorEngineImpl> {
 /// Exact search: always finds the true nearest neighbours, in time proportional to the
 /// number of vectors. Pure Rust.
 pub type ExactVectorIndex = VectorStore<ExactEngine>;
+/// Exact search over int8-quantized vectors (ADR 0014): a quarter of the memory, approximate scores.
+pub type Int8VectorIndex = VectorStore<crate::quantized::Int8Engine>;
+/// Exact search over one-bit vectors (ADR 0014): a thirty-second of the memory, low recall.
+pub type BinaryVectorIndex = VectorStore<crate::quantized::BinaryEngine>;
 /// Approximate search with USearch (HNSW graph).
 #[cfg(feature = "usearch")]
 pub type UsearchVectorIndex = VectorStore<crate::usearch_engine::UsearchEngine>;

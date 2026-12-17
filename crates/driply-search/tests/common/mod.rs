@@ -71,7 +71,8 @@ pub fn engines() -> Vec<(KeywordEngine, VectorEngine)> {
     if cfg!(feature = "tantivy") {
         keyword.push(KeywordEngine::Tantivy);
     }
-    let mut vector = vec![VectorEngine::Exact];
+    // The quantized engines (ADR 0014) share all the bookkeeping with `Exact`.
+    let mut vector = vec![VectorEngine::Exact, VectorEngine::ExactInt8, VectorEngine::ExactBinary];
     if cfg!(feature = "usearch") {
         vector.push(VectorEngine::Usearch);
     }
@@ -179,7 +180,9 @@ pub fn assert_index_matches_db(index: &SearchIndex, db: &Db, context: &str) {
             let hits = response.unwrap().hits;
             let own = hits.iter().find(|h| h.document.id == d.id);
             let own = own.unwrap_or_else(|| panic!("{context}: vector search for {} ({} hits)", d.id, hits.len()));
-            assert!(own.score > 0.999, "{context}: {} is indexed with another vector (similarity {})", d.id, own.score);
+            // int8 codes (ADR 0014) give back a little under 1 for the vector itself.
+            let min = if v.engine == "exact-int8" { 0.99 } else { 0.999 };
+            assert!(own.score > min, "{context}: {} is indexed with another vector (similarity {})", d.id, own.score);
         }
     }
 }

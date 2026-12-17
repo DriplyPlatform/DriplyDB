@@ -383,6 +383,12 @@ pub mod tag {
     pub const FEED_CHANGE: u8 = 0x41;
     /// Registered change feed consumer: `tag | workspace | name`.
     pub const FEED_CONSUMER: u8 = 0x42;
+    /// Compression settings of a collection: `tag | workspace | collection id` (ADR 0014).
+    pub const COMPRESSION: u8 = 0x50;
+    /// Compression dictionary: `tag | workspace | collection id | dictionary id` (ADR 0014).
+    pub const DICTIONARY: u8 = 0x51;
+    /// Value shared by records of one collection: `tag | workspace | collection id | hash` (ADR 0014).
+    pub const SHARED_VALUE: u8 = 0x52;
 }
 
 /// Builds logical keys: `tag | workspace u64 BE | fixed-width parts | variable tail`.

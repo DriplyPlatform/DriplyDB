@@ -415,10 +415,6 @@ fn record_prefix(ws: u64, collection: u32) -> Vec<u8> {
     KeyBuf::new(tag::RECORD, ws).u32(collection).build()
 }
 
-fn stored_value(stored: &[u8]) -> Result<Value> {
-    Value::decode(decode_envelope(stored)?.1)
-}
-
 // ---------------------------------------------------------------------------
 // Reading
 // ---------------------------------------------------------------------------
@@ -580,7 +576,7 @@ pub trait IndexRead: Read {
             for (k, stored) in &page {
                 check.records += 1;
                 let id = tail_string(k, rprefix.len())?;
-                let value = stored_value(stored)?;
+                let value = crate::compress::stored_value(self, cid, stored)?;
                 if self.kv().get(&entry_key(&iprefix, indexed_value(&value, &def.field), &id))?.is_none() {
                     check.missing += 1;
                     note(&mut check, format!("record {id:?} has no index entry for its current value"));
@@ -613,7 +609,7 @@ pub trait IndexRead: Read {
                 let current = match self.kv().get(&record_key(ws, cid, &id))? {
                     None => None,
                     Some(stored) => {
-                        let value = stored_value(&stored)?;
+                        let value = crate::compress::stored_value(self, cid, &stored)?;
                         Some(entry_key(&iprefix, indexed_value(&value, &def.field), &id))
                     }
                 };
@@ -829,7 +825,7 @@ impl WriteTxn<'_> {
         let iprefix = entry_prefix(self.ws, def.id);
         for (k, stored) in &page {
             let id = tail_string(k, rprefix.len())?;
-            let value = stored_value(stored)?;
+            let value = crate::compress::stored_value(self, cid, stored)?;
             let entry = entry_key(&iprefix, indexed_value(&value, &def.field), &id);
             // A write since the index was declared may have added it already.
             if self.kv.get(&entry)?.is_none() {

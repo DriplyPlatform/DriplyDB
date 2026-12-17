@@ -30,6 +30,7 @@ mod fusion;
 mod index;
 mod keyword;
 mod part;
+mod quantized;
 #[cfg(feature = "ql")]
 mod ql;
 mod snapshot;
@@ -62,7 +63,10 @@ pub use text::{analyze, tokenize, Token, MAX_WORD_CHARS, TOKENIZER};
 pub use text::{analyze_with, Segmentation, BIGRAM_MARK};
 #[cfg(feature = "usearch")]
 pub use vector::UsearchVectorIndex;
-pub use vector::{ExactEngine, ExactVectorIndex, VectorEngineImpl, VectorStore};
+pub use quantized::{binary_code, binary_score, int8_code, int8_score, BinaryEngine, Int8Engine};
+pub use vector::{
+    BinaryVectorIndex, ExactEngine, ExactVectorIndex, Int8VectorIndex, VectorEngineImpl, VectorStore,
+};
 pub use worker::Worker;
 
 pub use driply_types::{Error, Result};
