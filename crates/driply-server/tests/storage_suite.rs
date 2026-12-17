@@ -31,8 +31,9 @@ impl StoreBuilder<TypeConfig, RedbLogStore, GroupStateMachine, TempDir> for Buil
     async fn build(&self) -> Result<(TempDir, RedbLogStore, GroupStateMachine), StorageError<TypeConfig>> {
         let dir = self.root.join(format!("store-{}", self.next.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).map_err(storage_error)?;
-        let log = RedbLogStore::open(dir.join("raft.redb")).map_err(storage_error)?;
-        let state = GroupStateMachine::open(&dir).map_err(storage_error)?;
+        let keys = driply_server::at_rest::AtRest::from_master(&driply_server::inproc::TEST_MASTER_KEY);
+        let log = RedbLogStore::open(dir.join("raft.redb"), &keys).map_err(storage_error)?;
+        let state = GroupStateMachine::open(&dir, keys).map_err(storage_error)?;
         Ok((TempDir(dir), log, state))
     }
 }

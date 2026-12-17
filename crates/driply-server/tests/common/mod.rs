@@ -52,3 +52,25 @@ impl Rng {
         self.below(100) < percent
     }
 }
+
+/// The server key every simulated and crash-tested node derives its file keys from: these
+/// tests run with encryption at rest on, as a real node does.
+pub const MASTER_KEY: [u8; 32] = [0x33; 32];
+
+pub fn keys() -> driply_server::at_rest::AtRest {
+    driply_server::at_rest::AtRest::from_master(&MASTER_KEY)
+}
+
+pub fn open_sm(
+    vfs: std::sync::Arc<dyn driply_server::vfs::Vfs>,
+    dir: &std::path::Path,
+) -> std::io::Result<driply_server::GroupStateMachine> {
+    driply_server::GroupStateMachine::open_on(vfs, dir, keys())
+}
+
+pub fn open_log(
+    vfs: &dyn driply_server::vfs::Vfs,
+    path: &std::path::Path,
+) -> std::io::Result<driply_server::RedbLogStore> {
+    driply_server::RedbLogStore::open_on(vfs, path, &keys())
+}

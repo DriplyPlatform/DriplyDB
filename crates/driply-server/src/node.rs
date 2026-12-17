@@ -64,6 +64,9 @@ pub struct NodeConfig {
     pub limits: Limits,
     /// How often this node hands the head of its audit chain to the replicated chain.
     pub anchor_every: Duration,
+    /// Where `Admin.Backup` writes backup files. `None`: backups are refused. The
+    /// operator call names only a file name inside this directory, never a path.
+    pub backup_dir: Option<PathBuf>,
     /// Must be true: the operator acknowledges that a pilot build's data may not be
     /// readable by any later version (decision N5).
     pub accept_pilot_data_loss: bool,
@@ -147,8 +150,10 @@ impl Node {
         mark_pilot(vfs.as_ref(), &config.data_dir, config.accept_pilot_data_loss)?;
         eprintln!("node {}: {BUILD}", config.id);
 
-        let log = RedbLogStore::open_on(vfs.as_ref(), &config.data_dir.join("raft.redb"))?;
-        let sm = GroupStateMachine::open_on(vfs.clone(), &config.data_dir.join("state"))?;
+        // Every file of the node is encrypted with keys derived from the server key file.
+        let at_rest = key.at_rest();
+        let log = RedbLogStore::open_on(vfs.as_ref(), &config.data_dir.join("raft.redb"), &at_rest)?;
+        let sm = GroupStateMachine::open_on(vfs.clone(), &config.data_dir.join("state"), at_rest)?;
         let audit = NodeAudit::open(vfs.as_ref(), config.id, &config.data_dir.join("audit").join("node.drip"))?;
 
         let peer_client = tls::client_config(&config.cluster_tls, true)?;
@@ -157,7 +162,9 @@ impl Node {
         let raft =
             DriplyRaft::new(config.id, raft_config, network.clone(), log, sm.clone()).await.map_err(crate::io_err)?;
 
-        let core = Arc::new(NodeCore::new(config.id, raft.clone(), sm.clone(), key, audit, config.limits, network));
+        let mut core = NodeCore::new(config.id, raft.clone(), sm.clone(), key, audit, config.limits, network);
+        core.backup_dir = config.backup_dir.clone();
+        let core = Arc::new(core);
         let (stop, stopped) = watch::channel(false);
         let shutdown = |mut rx: watch::Receiver<bool>| async move {
             let _ = rx.wait_for(|s| *s).await;
@@ -219,9 +226,17 @@ impl Node {
         Ok(Node { core, public_addr, cluster_addr, private_addr, stop, tasks })
     }
 
-    /// Form a new cluster from `members`. Call on one node, once, at first start.
+    /// Form a new cluster from `members`. Call on one node, once, at first start. Each
+    /// member's cluster address is recorded in the membership, so nodes added later
+    /// learn where the others are.
     pub async fn initialize(&self, members: BTreeSet<u64>) -> io::Result<()> {
-        let nodes: BTreeMap<u64, ()> = members.into_iter().map(|id| (id, ())).collect();
+        let mut nodes = BTreeMap::new();
+        for id in members {
+            let addr = self.core.network.address(id).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("node {id} has no configured address"))
+            })?;
+            nodes.insert(id, openraft::BasicNode { addr: addr.to_string() });
+        }
         self.core.raft.initialize(nodes).await.map_err(crate::io_err)
     }
 

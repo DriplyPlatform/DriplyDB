@@ -35,7 +35,7 @@ mod common;
 use common::simfs::{SimFs, Survivors};
 use common::{entry, log_id, put, vote, Entry, Vote};
 use driply_server::vfs::Vfs;
-use driply_server::{Command, GroupStateMachine, LogId, RedbLogStore};
+use driply_server::{Command, GroupStateMachine, LogId};
 use openraft::EntryPayload;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -156,7 +156,7 @@ fn run_log(fs: &SimFs) -> usize {
     let store = match (|| {
         fs.create_dir_all(Path::new("n1"))?;
         fs.sync_dir(Path::new(""))?;
-        RedbLogStore::open_on(fs, &log_path())
+        common::open_log(fs, &log_path())
     })() {
         Ok(s) => s,
         Err(_) => return acked,
@@ -179,7 +179,7 @@ fn run_log(fs: &SimFs) -> usize {
 }
 
 fn observe_log(fs: &SimFs) -> Result<LogModel, String> {
-    let store = RedbLogStore::open_on(fs, &log_path()).map_err(|e| format!("reopen: {e}"))?;
+    let store = common::open_log(fs, &log_path()).map_err(|e| format!("reopen: {e}"))?;
     let vote = store.vote().map_err(|e| format!("vote: {e}"))?;
     let (purged, last) = store.state().map_err(|e| format!("state: {e}"))?;
     let mut entries = BTreeMap::new();
@@ -288,7 +288,7 @@ fn apply_test(scope: Scope) {
     let cmds = apply_workload();
     // The state after each prefix of entries, on a disk that never fails.
     let clean = SimFs::new();
-    let sm = GroupStateMachine::open_on(Arc::new(clean.clone()), &group_dir()).unwrap();
+    let sm = common::open_sm(Arc::new(clean.clone()), &group_dir()).unwrap();
     let mut model = vec![dumps(&sm)];
     for i in 0..cmds.len() {
         apply_n(&sm, i, &cmds[..i + 1]).unwrap();
@@ -298,12 +298,12 @@ fn apply_test(scope: Scope) {
 
     let base = {
         let fs = SimFs::new();
-        drop(GroupStateMachine::open_on(Arc::new(fs.clone()), &group_dir()).unwrap());
+        drop(common::open_sm(Arc::new(fs.clone()), &group_dir()).unwrap());
         fs.ops()
     };
     let total = {
         let fs = SimFs::new();
-        let sm = GroupStateMachine::open_on(Arc::new(fs.clone()), &group_dir()).unwrap();
+        let sm = common::open_sm(Arc::new(fs.clone()), &group_dir()).unwrap();
         apply_n(&sm, 0, &cmds).unwrap();
         fs.ops()
     };
@@ -311,7 +311,7 @@ fn apply_test(scope: Scope) {
     for n in (base..=total).step_by(scope.stride as usize) {
         t.cuts += 1;
         let fs = SimFs::new();
-        let sm = GroupStateMachine::open_on(Arc::new(fs.clone()), &group_dir()).unwrap();
+        let sm = common::open_sm(Arc::new(fs.clone()), &group_dir()).unwrap();
         fs.crash_at(n);
         let mut acked = 0;
         for i in 0..cmds.len() {
@@ -325,7 +325,7 @@ fn apply_test(scope: Scope) {
             t.disks += 1;
             let after = fs.after_power_loss(v);
             let where_ = format!("cut at op {n}, {}, acked {acked}", variant_name(v));
-            let sm = match GroupStateMachine::open_on(Arc::new(after.clone()), &group_dir()) {
+            let sm = match common::open_sm(Arc::new(after.clone()), &group_dir()) {
                 Ok(sm) => sm,
                 Err(e) => {
                     t.violations.push(format!("{where_}: reopen failed: {e}"));
@@ -360,7 +360,7 @@ fn apply_test(scope: Scope) {
 
 /// A node with some state: entries 1..=3 on workspaces 1 and 3.
 fn target_node(fs: &SimFs) -> GroupStateMachine {
-    let sm = GroupStateMachine::open_on(Arc::new(fs.clone()), &group_dir()).unwrap();
+    let sm = common::open_sm(Arc::new(fs.clone()), &group_dir()).unwrap();
     let cmds = vec![
         Command::batch(1, "t1", 10, vec![put("k", "a", 1), put("k", "b", 2)]),
         Command::batch(3, "t2", 20, vec![put("k", "z", 9)]),
@@ -374,7 +374,7 @@ fn target_node(fs: &SimFs) -> GroupStateMachine {
 fn source_snapshot(
 ) -> (openraft::alias::SnapshotMetaOf<driply_server::TypeConfig>, Vec<u8>, BTreeMap<u64, Vec<String>>, LogId) {
     let fs = SimFs::new();
-    let sm = GroupStateMachine::open_on(Arc::new(fs.clone()), Path::new("n2")).unwrap();
+    let sm = common::open_sm(Arc::new(fs.clone()), Path::new("n2")).unwrap();
     let mut cmds = Vec::new();
     for i in 1..=6u64 {
         cmds.push(Command::batch(
@@ -440,7 +440,7 @@ fn install_test(scope: Scope) {
             let after = fs.after_power_loss(v);
             let where_ =
                 format!("cut at op {} of {}, {}, install acked {acked}", n - base, total - base, variant_name(v));
-            let sm = match GroupStateMachine::open_on(Arc::new(after.clone()), &group_dir()) {
+            let sm = match common::open_sm(Arc::new(after.clone()), &group_dir()) {
                 Ok(sm) => sm,
                 Err(e) => {
                     t.violations.push(format!("{where_}: reopen failed: {e}"));
@@ -494,7 +494,7 @@ fn a_snapshot_build_never_changes_state_and_leaves_a_readable_snapshot_at_every_
             let after = fs.after_power_loss(v);
             let where_ =
                 format!("cut at op {} of {}, {}, build acked {acked}", n - base, total - base, variant_name(v));
-            let sm = match GroupStateMachine::open_on(Arc::new(after.clone()), &group_dir()) {
+            let sm = match common::open_sm(Arc::new(after.clone()), &group_dir()) {
                 Ok(sm) => sm,
                 Err(e) => {
                     t.violations.push(format!("{where_}: reopen failed: {e}"));
@@ -538,7 +538,7 @@ fn the_install_check_notices_a_lost_switch() {
     w.sync_all().unwrap();
     fs.sync_dir(&group_dir().join("state")).unwrap();
     let after = fs.after_power_loss(Survivors::All);
-    let reopened = GroupStateMachine::open_on(Arc::new(after), &group_dir());
+    let reopened = common::open_sm(Arc::new(after), &group_dir());
     // Generation 0 was removed after the switch, so the node comes back empty or fails:
     // either way it is neither the snapshot nor the old state, which the test above flags.
     if let Ok(sm) = reopened {

@@ -128,6 +128,7 @@ impl Cluster {
                 raft: raft_config(),
                 limits: Limits::default(),
                 anchor_every: Duration::from_millis(300),
+                backup_dir: None,
                 accept_pilot_data_loss: true,
             };
             nodes.insert(id, Node::start(config, l).await.unwrap());
@@ -574,6 +575,7 @@ async fn a_node_refuses_to_start_without_pilot_acknowledgement_or_with_an_open_k
                 raft: raft_config(),
                 limits: Limits::default(),
                 anchor_every: Duration::from_secs(60),
+                backup_dir: None,
                 accept_pilot_data_loss: accept,
             };
             Node::start(config, l).await

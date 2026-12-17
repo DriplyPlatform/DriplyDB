@@ -130,6 +130,26 @@ service Admin {
   rpc ClusterStatus(Empty) returns (ClusterStatusResponse);
   rpc ExportAudit(ExportAuditRequest) returns (ExportAuditResponse);
   rpc Metrics(Empty) returns (MetricsResponse);
+  // Membership changes (joint consensus inside OpenRaft). AddNode first makes the node a
+  // learner and waits until it has caught up, then makes it a voter.
+  rpc AddNode(AddNodeRequest) returns (ClusterStatusResponse);
+  rpc RemoveNode(RemoveNodeRequest) returns (ClusterStatusResponse);
+  // A consistent backup of the whole group, written on the leader into the node's
+  // configured backup directory.
+  rpc Backup(BackupRequest) returns (BackupResponse);
+}
+
+message AddNodeRequest {
+  uint64 node = 1;
+  string cluster_addr = 2;  // host:port of the new node's cluster listener
+}
+message RemoveNodeRequest { uint64 node = 1; }
+message BackupRequest { string name = 1; }  // a file name only: letters, digits, '-', '_', '.'
+message BackupResponse {
+  string name = 1;
+  uint64 log_index = 2;
+  uint64 log_term = 3;
+  uint64 bytes = 4;
 }
 
 message Empty {}
@@ -167,6 +187,7 @@ message ClusterStatusResponse {
   uint64 last_log_index = 4;
   uint64 applied_index = 5;
   repeated uint64 voters = 6;
+  repeated uint64 learners = 7;
 }
 
 message ExportAuditRequest {

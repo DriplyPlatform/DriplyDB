@@ -14,7 +14,7 @@
 //!   directory that holds it. Until then a power cut may undo it (any prefix of the
 //!   directory changes survives, in order, as on a journaling filesystem).
 
-use driply_core::{Db, Options};
+use driply_core::{Db, Options, Snapshot};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -43,9 +43,10 @@ pub trait Vfs: Send + Sync + 'static {
     fn len(&self, path: &Path) -> io::Result<u64>;
     /// Open or create a workspace or group database.
     fn open_db(&self, path: &Path, options: Options) -> driply_core::Result<Db>;
-    /// Copy `db`, whose file is `src`, to a new file `dest` as one consistent point in time.
-    /// Called only between two write transactions of `db`.
-    fn backup_db(&self, db: &Db, src: &Path, dest: &Path) -> io::Result<()>;
+    /// Copy the read snapshot `snap` into a new database file `dest`, under the
+    /// encryption in `options` (core change C2: writers may go on meanwhile; the copy is
+    /// exactly what `snap` sees). `dest` must not exist.
+    fn backup_snapshot(&self, snap: &Snapshot, dest: &Path, options: &Options) -> io::Result<()>;
     /// Open or create the redb file that holds the Raft log.
     fn open_log(&self, path: &Path) -> io::Result<redb::Database>;
 }
@@ -148,8 +149,9 @@ impl Vfs for OsFs {
         Db::open(path, options)
     }
 
-    fn backup_db(&self, db: &Db, _src: &Path, dest: &Path) -> io::Result<()> {
-        db.backup(dest).map(|_| ()).map_err(crate::io_err)
+    fn backup_snapshot(&self, snap: &Snapshot, dest: &Path, options: &Options) -> io::Result<()> {
+        // Core builds the copy under `<dest>.partial`, syncs it and renames it into place.
+        snap.backup_with(dest, options.encryption.clone()).map(|_| ()).map_err(crate::at_rest::storage_err)
     }
 
     fn open_log(&self, path: &Path) -> io::Result<redb::Database> {

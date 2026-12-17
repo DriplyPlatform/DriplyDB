@@ -18,7 +18,7 @@
 
 #![allow(dead_code)]
 
-use driply_core::{Db, Options};
+use driply_core::{Db, Options, Snapshot};
 use driply_server::vfs::{Vfs, VfsWriter};
 use driply_storage::{BackendOptions, RedbBackend};
 use redb::{BackendError, StorageBackend};
@@ -555,16 +555,42 @@ impl Vfs for SimFs {
         let backend_options =
             BackendOptions { durability: options.durability, owner_only: false, ..BackendOptions::default() };
         let backend = RedbBackend::from_database(db, path.to_path_buf(), backend_options)?;
-        Db::with_backend(Box::new(backend), &options)
+        let backend = driply_storage::wrap_with_encryption(Box::new(backend), options.encryption.as_ref())?;
+        Db::with_backend(backend, &options)
     }
 
-    fn backup_db(&self, _db: &Db, src: &Path, dest: &Path) -> io::Result<()> {
-        // Every commit of `db` has finished and was synced, so the file as it reads now
-        // is one consistent point in time (redb repairs its allocator state on open).
-        let bytes = self.read_file(src)?;
-        let mut out = self.create(dest)?;
-        out.write_all(&bytes)?;
-        out.sync_all()
+    fn backup_snapshot(&self, snap: &Snapshot, dest: &Path, options: &Options) -> io::Result<()> {
+        // What core's `Snapshot::backup` does, onto this disk: every pair the read
+        // snapshot sees, copied into a new database (a new data key under the same
+        // key-encryption key), committed (synced) in one transaction. Apply may have gone
+        // on since the snapshot was taken; the copy is still of that one point in time.
+        if self.exists(dest) {
+            return Err(io::Error::other("backup target exists"));
+        }
+        let err = |e: driply_core::Error| io::Error::other(e.to_string());
+        let file = self.redb_file(dest, true)?;
+        let db = redb::Database::builder().create_with_backend(file).map_err(|e| io::Error::other(e.to_string()))?;
+        let backend_options = BackendOptions { owner_only: false, ..BackendOptions::default() };
+        let backend = RedbBackend::from_database(db, dest.to_path_buf(), backend_options).map_err(err)?;
+        let backend =
+            driply_storage::wrap_with_encryption(Box::new(backend), options.encryption.as_ref()).map_err(err)?;
+        let mut out = backend.write().map_err(err)?;
+        let kv = driply_core::Read::kv(snap);
+        let (mut start, end) = (vec![0u8], vec![0xFFu8]);
+        loop {
+            let page = kv.scan(&start, &end, 1000, false).map_err(err)?;
+            for (k, v) in &page {
+                out.put(k, v).map_err(err)?;
+            }
+            match page.last() {
+                Some((k, _)) if page.len() == 1000 => {
+                    start = k.clone();
+                    start.push(0);
+                }
+                _ => break,
+            }
+        }
+        out.commit().map_err(err)
     }
 
     fn open_log(&self, path: &Path) -> io::Result<redb::Database> {

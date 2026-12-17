@@ -35,7 +35,7 @@ mod common;
 use common::simfs::{SimFs, Survivors};
 use common::Rng;
 use driply_core::{StreamRead as _, Value};
-use driply_server::{Command, CommandResult, GroupStateMachine, Op, OpResult, RedbLogStore, Types};
+use driply_server::{Command, CommandResult, GroupStateMachine, Op, OpResult, Types};
 use openraft::alias::{SnapshotOf, VoteOf};
 use openraft::async_runtime::watch::WatchReceiver as _;
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
@@ -143,7 +143,7 @@ struct Conn {
 
 impl RaftNetworkFactory<C> for NodeNet {
     type Network = Conn;
-    async fn new_client(&mut self, target: u64, _node: &()) -> Conn {
+    async fn new_client(&mut self, target: u64, _node: &openraft::BasicNode) -> Conn {
         Conn { net: self.net.clone(), from: self.from, to: target }
     }
 }
@@ -269,8 +269,8 @@ async fn start(net: &Net, id: u64) -> Result<(), String> {
     let disk = net.lock().disks[&id].clone();
     let vfs: Arc<dyn driply_server::vfs::Vfs> = Arc::new(disk.clone());
     vfs.create_dir_all(&node_dir()).map_err(|e| e.to_string())?;
-    let log = RedbLogStore::open_on(&disk, &node_dir().join("raft.redb")).map_err(|e| format!("log: {e}"))?;
-    let sm = GroupStateMachine::open_on(vfs, &node_dir()).map_err(|e| format!("state: {e}"))?;
+    let log = common::open_log(&disk, &node_dir().join("raft.redb")).map_err(|e| format!("log: {e}"))?;
+    let sm = common::open_sm(vfs, &node_dir()).map_err(|e| format!("state: {e}"))?;
     let network = NodeNet { net: net.clone(), from: id };
     let raft = SimRaft::new(id, config(), network, log, sm.clone()).await.map_err(|e| e.to_string())?;
     net.lock().running.insert(id, Running { raft, sm });
@@ -423,7 +423,7 @@ async fn run_inner(seed: u64, shape: Shape) -> Result<Outcome, String> {
         start(&net, id).await?;
     }
     let first = net.lock().running[&1].raft.clone();
-    first.initialize(BTreeSet::from(NODES)).await.map_err(|e| e.to_string())?;
+    first.initialize(nodes(NODES)).await.map_err(|e| e.to_string())?;
 
     let acked = Arc::new(Mutex::new(Vec::new()));
     let mut clients = Vec::new();
@@ -635,7 +635,7 @@ fn the_checker_notices_a_lost_acknowledged_write() {
             start(&net, id).await?;
         }
         let first = net.lock().running[&1].raft.clone();
-        first.initialize(BTreeSet::from(NODES)).await.map_err(|e| e.to_string())?;
+        first.initialize(nodes(NODES)).await.map_err(|e| e.to_string())?;
         let acked = Arc::new(Mutex::new(Vec::new()));
         client(net.clone(), 0, 5, acked.clone()).await;
         settle(&net).await?;
@@ -649,4 +649,8 @@ fn the_checker_notices_a_lost_acknowledged_write() {
         }
     });
     result.unwrap();
+}
+
+fn nodes(ids: impl IntoIterator<Item = u64>) -> BTreeMap<u64, openraft::BasicNode> {
+    ids.into_iter().map(|id| (id, openraft::BasicNode::default())).collect()
 }

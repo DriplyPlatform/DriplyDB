@@ -8,7 +8,11 @@
 //! This does not test a real transport: no serialization of RPCs, no TLS, no timeouts,
 //! no partial delivery.
 
+use crate::at_rest::AtRest;
 use crate::{DriplyRaft, GroupStateMachine, RedbLogStore, SnapshotFile, TypeConfig};
+
+/// The server key the in-process harness derives its file keys from. Tests only.
+pub const TEST_MASTER_KEY: [u8; 32] = [0x5a; 32];
 use openraft::alias::{SnapshotOf, VoteOf};
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
@@ -85,7 +89,7 @@ pub struct Connection {
 impl RaftNetworkFactory<TypeConfig> for NodeNetwork {
     type Network = Connection;
 
-    async fn new_client(&mut self, target: u64, _node: &()) -> Connection {
+    async fn new_client(&mut self, target: u64, _node: &openraft::BasicNode) -> Connection {
         Connection { router: self.router.clone(), from: self.from, to: target }
     }
 }
@@ -153,10 +157,22 @@ pub struct Node {
 
 impl Node {
     /// Start (or restart) node `id` on the files under `dir` and register it with the router.
+    /// Files are encrypted with keys derived from [`TEST_MASTER_KEY`].
     pub async fn start(id: u64, dir: &Path, router: &Router, config: Arc<Config>) -> io::Result<Node> {
+        Node::start_with(id, dir, router, config, AtRest::from_master(&TEST_MASTER_KEY)).await
+    }
+
+    /// Like [`Node::start`], with the given keys.
+    pub async fn start_with(
+        id: u64,
+        dir: &Path,
+        router: &Router,
+        config: Arc<Config>,
+        at_rest: AtRest,
+    ) -> io::Result<Node> {
         std::fs::create_dir_all(dir)?;
-        let log = RedbLogStore::open(dir.join("raft.redb"))?;
-        let state = GroupStateMachine::open(dir)?;
+        let log = RedbLogStore::open(dir.join("raft.redb"), &at_rest)?;
+        let state = GroupStateMachine::open(dir, at_rest)?;
         let network = NodeNetwork { router: router.clone(), from: id };
         let raft = DriplyRaft::new(id, config, network, log.clone(), state.clone()).await.map_err(crate::io_err)?;
         // Received snapshots land beside the node's own, so the final rename stays on one volume.

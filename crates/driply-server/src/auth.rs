@@ -33,6 +33,7 @@ pub const TOKEN_SECRET_LEN: usize = 43;
 #[derive(Clone)]
 pub struct ServerKey {
     token_hash: [u8; 32],
+    at_rest: crate::at_rest::AtRest,
 }
 
 impl std::fmt::Debug for ServerKey {
@@ -41,7 +42,8 @@ impl std::fmt::Debug for ServerKey {
     }
 }
 
-fn derive(master: &[u8], purpose: &str) -> [u8; 32] {
+/// A 32-byte key for `purpose`, derived from the server key with HMAC-SHA256.
+pub(crate) fn derive(master: &[u8], purpose: &str) -> [u8; 32] {
     let mut mac = <HmacSha256 as KeyInit>::new_from_slice(master).expect("HMAC takes any key length");
     mac.update(b"driply-server key derivation v1\0");
     mac.update(purpose.as_bytes());
@@ -96,7 +98,12 @@ impl ServerKey {
 
     /// From raw key bytes (tests).
     pub fn from_bytes(master: &[u8]) -> ServerKey {
-        ServerKey { token_hash: derive(master, "token-hash") }
+        ServerKey { token_hash: derive(master, "token-hash"), at_rest: crate::at_rest::AtRest::from_master(master) }
+    }
+
+    /// The keys this node encrypts its files with: databases, Raft log, snapshots and backups.
+    pub fn at_rest(&self) -> crate::at_rest::AtRest {
+        self.at_rest.clone()
     }
 
     /// The stored form of a token secret.
