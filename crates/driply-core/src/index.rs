@@ -890,6 +890,19 @@ pub trait IndexRead: Read {
         Ok(load_defs(self.kv(), self.workspace(), cid)?.iter().map(|d| d.info(collection)).collect())
     }
 
+    /// Every index of a collection, resolved for reading, in one catalog read.
+    fn index_handles(&self, collection: &str) -> Result<Vec<IndexHandle>> {
+        validate_name("collection", collection)?;
+        let Some(cid) = self.lookup_name(tag::COLLECTION_NAME, collection)? else {
+            return Ok(Vec::new());
+        };
+        let ws = self.workspace();
+        Ok(load_defs(self.kv(), ws, cid)?
+            .into_iter()
+            .map(|d| IndexHandle { info: d.info(collection), prefix: entry_prefix(ws, d.id), id: d.id })
+            .collect())
+    }
+
     fn open_index(&self, collection: &str, name: &str) -> Result<Option<IndexHandle>> {
         validate_name("collection", collection)?;
         validate_name("index", name)?;
@@ -1765,5 +1778,62 @@ mod tests {
             let key = encode_value(Some(&long));
             assert!(r.lo <= key && key < r.hi, "a cut value's own group must stay inside {op:?}");
         }
+    }
+
+    /// An index declared by a build from before statistics (no counters, bit 4 clear) is
+    /// planned without them until `analyze_index` counts it and turns them on.
+    #[test]
+    fn analyze_index_adds_statistics_to_an_index_without_them() {
+        let path = std::env::temp_dir().join(format!("driply-legacy-index-{}.drip", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::open(&path, crate::Options::default()).unwrap();
+        db.update(|tx| {
+            for i in 0..50i64 {
+                tx.put("c", &format!("r{i:02}"), &Value::map([("n", Value::Int(i % 7))]))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        db.create_index("c", "by_n", "n", &IndexOptions::default()).unwrap();
+        let flags = |db: &Db| db.update(|tx| read_u64(&*tx.kv, &meta_key("feature_flags"))).unwrap().unwrap_or(0);
+        assert_eq!(flags(&db) & FEATURE_INDEX_STATISTICS, FEATURE_INDEX_STATISTICS);
+        // What an older build would have written.
+        db.update(|tx| {
+            let cid = tx.lookup_name(tag::COLLECTION_NAME, "c")?.unwrap();
+            let stored = tx.kv.get(&catalog_key(tx.ws, cid, "by_n"))?.unwrap();
+            let mut def = IndexDef::decode("by_n".into(), &stored)?;
+            def.stats = false;
+            for part in [COUNTERS, ANALYSIS] {
+                tx.kv.delete(&stats_key(tx.ws, def.id, part))?;
+            }
+            tx.store_def(cid, &def)?;
+            tx.set_flag(FEATURE_INDEX_STATISTICS, false)
+        })
+        .unwrap();
+        assert_eq!(flags(&db) & FEATURE_INDEX_STATISTICS, 0);
+        let stats = |db: &Db| {
+            let r = db.read().unwrap();
+            let h = r.open_index("c", "by_n").unwrap().unwrap();
+            r.index_stats(&h).unwrap()
+        };
+        assert!(stats(&db).counters.is_none() && stats(&db).analysis.is_none());
+        // Writes without statistics keep the index right but count nothing.
+        db.put("c", "r00", &Value::map([("n", Value::Str("x".into()))])).unwrap();
+        assert!(stats(&db).counters.is_none());
+
+        assert!(db.analyze_index("c", "by_n").unwrap());
+        assert_eq!(flags(&db) & FEATURE_INDEX_STATISTICS, FEATURE_INDEX_STATISTICS);
+        let s = stats(&db);
+        let c = s.counters.unwrap();
+        assert_eq!(c.entries, 50);
+        assert_eq!(s.analysis.unwrap().entries, 50);
+        // From now on writes keep the counters, and verification checks them.
+        db.delete("c", "r01").unwrap();
+        assert_eq!(stats(&db).counters.unwrap().entries, 49);
+        assert!(db.verify_indexes().unwrap().iter().all(|c| c.is_consistent()));
+        // Unknown names are not an error.
+        assert!(!db.analyze_index("c", "nope").unwrap());
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 }

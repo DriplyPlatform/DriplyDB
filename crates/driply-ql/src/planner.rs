@@ -94,11 +94,18 @@ pub(crate) fn choose<T: Read + ?Sized>(
     if plan.access != Access::Scan || plan.stop_after == Some(0) {
         return Ok(());
     }
+    // Only indexes on a field the leading filters or the sort use can matter.
+    let used = |f: &String| {
+        plan.pushed.iter().any(|p| &p.field == f)
+            || matches!(plan.rest.first(), Some(Op::Sort { field, .. }) if field == f)
+    };
     let mut ready = Vec::new();
-    for info in tx.indexes(&plan.collection)?.into_iter().filter(|i| i.state == IndexState::Ready) {
-        let Some(handle) = tx.open_index(&plan.collection, &info.name)? else { continue };
+    for handle in tx.index_handles(&plan.collection)? {
+        if handle.info.state != IndexState::Ready || !handle.info.fields.iter().any(used) {
+            continue;
+        }
         let stats = tx.index_stats(&handle)?;
-        ready.push(ReadyIndex { info, handle, stats });
+        ready.push(ReadyIndex { info: handle.info.clone(), handle, stats });
     }
     if ready.is_empty() {
         return Ok(());
@@ -141,7 +148,13 @@ pub(crate) fn choose<T: Read + ?Sized>(
         let mut proof = None;
         for r in &ready {
             if let Some(pos) = r.info.fields.iter().position(|f| f == &p.field) {
-                if let Some(answer) = tx.field_holds_only(&r.handle, pos, kind)? {
+                // The counters, already read, answer for any field; without them the
+                // index can still answer for its first field with two bounded reads.
+                let answer = match &r.stats.counters {
+                    Some(c) => Some(c.holds_only(pos, kind)),
+                    None => tx.field_holds_only(&r.handle, pos, kind)?,
+                };
+                if let Some(answer) = answer {
                     proof = Some((answer, &r.info.name));
                     if answer {
                         break;
