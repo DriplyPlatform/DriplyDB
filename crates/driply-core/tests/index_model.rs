@@ -9,13 +9,15 @@
 //! * a ready index read from start to end lists the records in the order written
 //!   down in this file (not taken from the encoder), and random ranges return exactly
 //!   the records the comparison selects in the model;
-//! * the feature flag is set exactly while an index exists.
+//! * the feature flags (bit 0 indexes, bit 4 statistics) are set exactly while an index exists;
+//! * compound indexes (ADR 0015) are ordered by their value tuples, prefix ranges select
+//!   what the model selects, and every index's counters equal what its entries hold.
 //!
 //! Sequences come from fixed seeds, so a failure replays exactly.
 
 use driply_core::{
-    meta_key, BackendKind, Db, DropProgress, Durability, Encryption, Error, IndexOp, IndexOptions, IndexRange,
-    IndexRead, IndexState, Options, Read, Value, INDEX_VALUE_PREFIX_BYTES,
+    meta_key, BackendKind, Db, DropProgress, Durability, Encryption, Error, IndexKind, IndexOp, IndexOptions,
+    IndexRange, IndexRead, IndexState, Options, Read, Value, INDEX_VALUE_PREFIX_BYTES,
 };
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -184,7 +186,7 @@ fn index_order(a: Option<&Value>, b: Option<&Value>) -> Ordering {
 
 #[derive(Debug, Clone, PartialEq)]
 struct MIndex {
-    field: String,
+    fields: Vec<String>,
     state: IndexState,
 }
 
@@ -215,22 +217,60 @@ fn all_entries(db: &Db, coll: &str, name: &str, range: &IndexRange, page: usize)
     }
 }
 
+/// A random value an index range can be built for.
+fn comparable(rng: &mut Rng) -> Value {
+    match rng.below(4) {
+        0 => Value::Null,
+        1 => Value::Bool(rng.below(2) == 0),
+        2 => Value::Int(rng.below(7) as i64 - 3),
+        _ => {
+            let s = strings();
+            Value::Str(s[rng.below(s.len())].clone())
+        }
+    }
+}
+
+/// `field <op> rhs` under DriplyQL's rules, restated here.
+fn holds(op: IndexOp, rhs: &Value, v: Option<&Value>) -> bool {
+    let ord = match (v, rhs) {
+        (Some(Value::Null), Value::Null) => return op == IndexOp::Eq,
+        (Some(_), Value::Null) => return op == IndexOp::Ne,
+        (Some(Value::Bool(a)), Value::Bool(b)) => a.cmp(b),
+        (Some(Value::Int(a)), Value::Int(b)) => a.cmp(b),
+        (Some(Value::Str(a)), Value::Str(b)) => a.cmp(b),
+        _ => return false,
+    };
+    match op {
+        IndexOp::Eq => ord == Ordering::Equal,
+        IndexOp::Ne => ord != Ordering::Equal,
+        IndexOp::Gt => ord == Ordering::Greater,
+        IndexOp::Ge => ord != Ordering::Less,
+        IndexOp::Lt => ord == Ordering::Less,
+        IndexOp::Le => ord != Ordering::Greater,
+    }
+}
+
+fn kind_of(v: Option<&Value>) -> usize {
+    rank(v) as usize
+}
+
 fn check(db: &Db, m: &Model, rng: &mut Rng, ctx: &str) {
     let r = db.read().unwrap();
     let flags = r.kv().get(&meta_key("feature_flags")).unwrap().unwrap();
-    assert_eq!(flags[7], u8::from(!m.indexes.is_empty()), "{ctx}: feature flag");
+    // Every index this build declares keeps statistics, so bits 0 and 4 go together.
+    assert_eq!(flags[7], if m.indexes.is_empty() { 0 } else { 0x11 }, "{ctx}: feature flags");
     for coll in COLLECTIONS {
         let got: Vec<(String, Value)> =
             r.scan(coll, None, 10_000).unwrap().into_iter().map(|x| (x.id, x.value)).collect();
         let want: Vec<(String, Value)> = m.of(coll).into_iter().map(|(id, v)| (id.to_string(), v.clone())).collect();
         assert_eq!(format!("{got:?}"), format!("{want:?}"), "{ctx}: records of {coll}");
-        let listed: Vec<(String, String, IndexState)> =
-            r.indexes(coll).unwrap().into_iter().map(|i| (i.name, i.field, i.state)).collect();
-        let expected: Vec<(String, String, IndexState)> = m
+        let listed: Vec<(String, Vec<String>, IndexState)> =
+            r.indexes(coll).unwrap().into_iter().map(|i| (i.name, i.fields, i.state)).collect();
+        let expected: Vec<(String, Vec<String>, IndexState)> = m
             .indexes
             .iter()
             .filter(|((c, _), _)| c == coll)
-            .map(|((_, n), i)| (n.clone(), i.field.clone(), i.state))
+            .map(|((_, n), i)| (n.clone(), i.fields.clone(), i.state))
             .collect();
         assert_eq!(listed, expected, "{ctx}: indexes of {coll}");
     }
@@ -242,55 +282,71 @@ fn check(db: &Db, m: &Model, rng: &mut Rng, ctx: &str) {
         }
         let records = m.of(coll);
         assert_eq!((v.records, v.entries), (records.len() as u64, records.len() as u64), "{ctx}: {coll}.{name}");
+        let n = ix.fields.len();
+        let tuple = |id: &str| -> Vec<Option<&Value>> {
+            let rec = records.iter().find(|(i, _)| *i == id).expect("entry has a record").1;
+            ix.fields.iter().map(|f| seen(rec, f)).collect()
+        };
+
+        // The counters, worked out from the model.
+        let h = r.open_index(coll, name).unwrap().unwrap();
+        let counters = r.index_stats(&h).unwrap().counters.expect("indexes declared now keep counters");
+        assert_eq!(counters.entries, records.len() as u64, "{ctx}: {coll}.{name} counted entries");
+        for (pos, f) in ix.fields.iter().enumerate() {
+            let mut kinds = [0u64; 9];
+            for (_, rec) in &records {
+                kinds[kind_of(seen(rec, f))] += 1;
+            }
+            assert_eq!(counters.kinds[pos], kinds, "{ctx}: {coll}.{name} kinds of {f}");
+            let only_ints = kinds.iter().enumerate().all(|(k, &c)| c == 0 || k <= IndexKind::Int as usize && k != 2);
+            assert_eq!(r.field_holds_only(&h, pos, IndexKind::Int).unwrap(), Some(only_ints), "{ctx}: {f} ints only");
+        }
+
         // Whole index, in order, with a small page so paging is exercised.
         let ids = all_entries(db, coll, name, &IndexRange::all(), 1 + rng.below(4));
-        let value_of =
-            |id: &str| seen(records.iter().find(|(i, _)| *i == id).expect("entry has a record").1, &ix.field);
         let mut sorted: Vec<&str> = records.iter().map(|(id, _)| *id).collect();
-        sorted.sort_by(|a, b| index_order(value_of(a), value_of(b)).then_with(|| a.cmp(b)));
-        assert_eq!(ids, sorted, "{ctx}: order of {coll}.{name} on {}", ix.field);
+        sorted.sort_by(|a, b| {
+            let (ta, tb) = (tuple(a), tuple(b));
+            ta.iter()
+                .zip(&tb)
+                .map(|(x, y)| index_order(*x, *y))
+                .find(|o| o.is_ne())
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.cmp(b))
+        });
+        assert_eq!(ids, sorted, "{ctx}: order of {coll}.{name} on {:?}", ix.fields);
 
-        // Random ranges against the model.
+        // Random ranges against the model: equality on some leading fields, then a
+        // comparison on the next one (or nothing).
         for _ in 0..4 {
-            let rhs = match rng.below(4) {
-                0 => Value::Null,
-                1 => Value::Bool(rng.below(2) == 0),
-                2 => Value::Int(rng.below(7) as i64 - 3),
-                _ => {
-                    let s = strings();
-                    Value::Str(s[rng.below(s.len())].clone())
-                }
-            };
+            let k = rng.below(n);
+            let equal: Vec<Value> = (0..k).map(|_| comparable(rng)).collect();
+            let rhs = comparable(rng);
             let op = [IndexOp::Eq, IndexOp::Ne, IndexOp::Gt, IndexOp::Ge, IndexOp::Lt, IndexOp::Le][rng.below(6)];
-            let Some(range) = IndexRange::for_filter(op, &rhs) else { continue };
-            let holds = |v: Option<&Value>| -> bool {
-                let ord = match (v, &rhs) {
-                    (Some(Value::Null), Value::Null) => return op == IndexOp::Eq,
-                    (Some(_), Value::Null) => return op == IndexOp::Ne,
-                    (Some(Value::Bool(a)), Value::Bool(b)) => a.cmp(b),
-                    (Some(Value::Int(a)), Value::Int(b)) => a.cmp(b),
-                    (Some(Value::Str(a)), Value::Str(b)) => a.cmp(b),
-                    _ => return false,
-                };
-                match op {
-                    IndexOp::Eq => ord == Ordering::Equal,
-                    IndexOp::Ne => ord != Ordering::Equal,
-                    IndexOp::Gt => ord == Ordering::Greater,
-                    IndexOp::Ge => ord != Ordering::Less,
-                    IndexOp::Lt => ord == Ordering::Less,
-                    IndexOp::Le => ord != Ordering::Greater,
-                }
+            let (range, next) = if k > 0 && rng.below(3) == 0 {
+                (IndexRange::equal_prefix(&equal, n), None)
+            } else {
+                let Some(r) = IndexRange::for_filter(op, &rhs) else { continue };
+                (IndexRange::prefixed(&equal, &r, n), Some((op, &rhs)))
             };
+            let range = range.expect("comparable values always make a range");
             let mut got = all_entries(db, coll, name, &range, 3);
             got.sort();
-            let want: Vec<&str> =
-                records.iter().filter(|(_, v)| holds(seen(v, &ix.field))).map(|(id, _)| *id).collect();
+            let want: Vec<&str> = records
+                .iter()
+                .filter(|(id, _)| {
+                    let t = tuple(id);
+                    equal.iter().enumerate().all(|(i, e)| holds(IndexOp::Eq, e, t[i]))
+                        && next.is_none_or(|(op, rhs)| holds(op, rhs, t[k]))
+                })
+                .map(|(id, _)| *id)
+                .collect();
             if range.is_exact() {
-                assert_eq!(got, want, "{ctx}: {coll}.{name} {op:?} {rhs:?}");
+                assert_eq!(got, want, "{ctx}: {coll}.{name} {equal:?} then {next:?}");
             } else {
                 assert!(
                     want.iter().all(|id| got.iter().any(|g| g == id)),
-                    "{ctx}: {coll}.{name} {op:?} {rhs:?} lost rows"
+                    "{ctx}: {coll}.{name} {equal:?} then {next:?} lost rows"
                 );
             }
         }
@@ -335,7 +391,7 @@ fn run(kind: BackendKind, encrypted: bool, seed: u64, steps: usize) {
                     }
                 }
                 if rng.below(2) == 0 {
-                    let _ = tx.create_index(coll, name, rng.pick(&FIELDS), &accept(encrypted));
+                    let _ = tx.create_compound_index(coll, name, &[rng.pick(&FIELDS), "b"], &accept(encrypted));
                     let _ = tx.build_index(coll, name, 2);
                 } else {
                     let _ = tx.drop_index(coll, name, 2);
@@ -343,20 +399,28 @@ fn run(kind: BackendKind, encrypted: bool, seed: u64, steps: usize) {
                 drop(tx);
             }
             28..=31 => {
-                let field = rng.pick(&FIELDS);
-                let taken = m.indexes.iter().any(|((c, n), i)| c == coll && (n == name || i.field == field));
+                // One field, or a compound index of two or three distinct fields.
+                let mut fields: Vec<&str> = Vec::new();
+                for _ in 0..[1, 1, 2, 3][rng.below(4)] {
+                    let f = rng.pick(&FIELDS);
+                    if !fields.contains(&f) {
+                        fields.push(f);
+                    }
+                }
+                let taken = m.indexes.iter().any(|((c, n), i)| c == coll && (n == name || i.fields == fields));
                 // Either complete at once, or declared only and built later in steps.
                 let whole = rng.below(2) == 0;
-                let res = if whole {
-                    db.create_index(coll, name, field, &accept(encrypted))
-                } else {
-                    db.update(|tx| tx.create_index(coll, name, field, &accept(encrypted)))
+                let res = match (whole, fields.len()) {
+                    (true, 1) => db.create_index(coll, name, fields[0], &accept(encrypted)),
+                    (true, _) => db.create_compound_index(coll, name, &fields, &accept(encrypted)),
+                    (false, 1) => db.update(|tx| tx.create_index(coll, name, fields[0], &accept(encrypted))),
+                    (false, _) => db.update(|tx| tx.create_compound_index(coll, name, &fields, &accept(encrypted))),
                 };
                 match res {
                     Ok(()) => {
                         assert!(!taken, "{ctx}: a duplicate index was accepted");
                         let state = if whole { IndexState::Ready } else { IndexState::Building };
-                        m.indexes.insert(key, MIndex { field: field.to_string(), state });
+                        m.indexes.insert(key, MIndex { fields: fields.iter().map(|f| f.to_string()).collect(), state });
                     }
                     Err(Error::Conflict(_)) => assert!(taken, "{ctx}: unexpected conflict"),
                     Err(e) => panic!("{ctx}: create index: {e}"),

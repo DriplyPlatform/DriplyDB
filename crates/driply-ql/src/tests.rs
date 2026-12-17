@@ -577,6 +577,7 @@ fn sorted_index_reads_break_ties_by_id_and_order_long_strings_exactly() {
     }
     indexed.create_index("t", "by_s", "s", &Default::default()).unwrap();
     let (rp, ri) = (plain.read().unwrap(), indexed.read().unwrap());
+    let mut index_used = 0;
     for op in ["==", ">", ">=", "<", "<="] {
         for tail in ["", "a", "b", "c"] {
             for end in ["", " | count", " | limit 1"] {
@@ -585,12 +586,17 @@ fn sorted_index_reads_break_ties_by_id_and_order_long_strings_exactly() {
                 let (a, b) = (run(&rp, &q, &params, &opts).unwrap(), run(&ri, &q, &params, &opts).unwrap());
                 assert_eq!((ids(&a), a.count), (ids(&b), b.count), "{q} with tail {tail:?}");
                 let plan = explain(&ri, &parse(&q).unwrap(), &params, &opts).unwrap();
-                assert!(plan.contains("access: index by_s"), "{plan}");
+                // When the range holds (nearly) every record, or `limit 1` lets the scan
+                // stop at once, the scan is the cheaper plan and the planner says so.
+                let scan_cheaper = plan.contains("chosen: the ordered scan");
+                assert!(plan.contains("access: index by_s") || scan_cheaper, "{plan}");
+                index_used += usize::from(!scan_cheaper);
                 // Only the string of exactly the kept length is not cut.
                 assert!(tail.is_empty() || !plan.contains("no record is read"), "a cut value was counted: {plan}");
             }
         }
     }
+    assert!(index_used >= 20, "long-string ranges should still use the index where it is cheaper: {index_used}");
 }
 
 #[test]
