@@ -24,6 +24,7 @@ driply-types.workspace = true
 driply-core.workspace = true
 driply-memory.workspace = true
 driply-ql.workspace = true
+driply-search.workspace = true
 # napi6: BigInt support. Thread-safe functions (used to settle promises from worker
 # threads) need napi4. Node 18+, Electron, Bun and Deno all provide napi6 or later.
 napi = { version = "3", default-features = false, features = ["napi6"] }

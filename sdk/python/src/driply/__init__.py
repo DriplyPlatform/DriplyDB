@@ -41,6 +41,17 @@ from ._db import (
     Transaction,
     open,
 )
+from ._search import (
+    Context,
+    ContextItem,
+    Lag,
+    PartStatus,
+    SearchHit,
+    SearchIndex,
+    SearchResult,
+    SearchStatus,
+    SyncReport,
+)
 from ._native import ABI_MINOR, ABI_VERSION, library_abi, library_version
 from ._values import Value
 from .errors import (
@@ -70,6 +81,8 @@ __all__ = [
     "Appended",
     "CancelledError",
     "Checkpoint",
+    "Context",
+    "ContextItem",
     "ConflictError",
     "CorruptionError",
     "Database",
@@ -82,6 +95,8 @@ __all__ = [
     "IndexInfo",
     "IndexReport",
     "Info",
+    "Lag",
+    "PartStatus",
     "InternalError",
     "InvalidInputError",
     "LibraryNotFoundError",
@@ -92,6 +107,11 @@ __all__ = [
     "Record",
     "RejectedRow",
     "Row",
+    "SearchHit",
+    "SearchIndex",
+    "SearchResult",
+    "SearchStatus",
+    "SyncReport",
     "StorageIOError",
     "Task",
     "Transaction",

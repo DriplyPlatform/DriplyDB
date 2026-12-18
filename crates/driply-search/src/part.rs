@@ -3,34 +3,48 @@
 use crate::doc::Chunk;
 use driply_types::Result;
 
-/// How far an index has followed the outbox.
+/// How far an index has followed the database's change feed (ADR 0008, ADR 0011).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Watermark {
     /// The index was emptied and is being refilled from the records. Its contents are
     /// incomplete. If the process stops here, the next run starts the refill again.
     Rebuilding,
-    /// Every outbox event up to and including this sequence number is applied.
-    /// `At(0)` is a new, empty index.
-    At(u64),
+    /// Every change up to and including feed commit `seq` is applied. `token` is the
+    /// feed's token of that commit, so that a database that went back in time (restored
+    /// from an older copy, or lost commits) is noticed even if it was written again
+    /// since. [`Watermark::EMPTY`] (`seq` 0) is a new, empty index.
+    At { seq: u64, token: u64 },
 }
 
 impl Watermark {
+    /// A new, empty index: it is filled from the records before it follows the feed.
+    pub const EMPTY: Watermark = Watermark::At { seq: 0, token: 0 };
+
+    pub fn at(seq: u64, token: u64) -> Watermark {
+        Watermark::At { seq, token }
+    }
     pub fn seq(&self) -> Option<u64> {
         match self {
             Watermark::Rebuilding => None,
-            Watermark::At(n) => Some(*n),
+            Watermark::At { seq, .. } => Some(*seq),
         }
     }
-    pub(crate) fn encode(&self) -> (u8, u64) {
+    pub fn token(&self) -> Option<u64> {
         match self {
-            Watermark::Rebuilding => (0, 0),
-            Watermark::At(n) => (1, *n),
+            Watermark::Rebuilding => None,
+            Watermark::At { token, .. } => Some(*token),
         }
     }
-    pub(crate) fn decode(tag: u8, n: u64) -> Option<Watermark> {
+    pub(crate) fn encode(&self) -> (u8, u64, u64) {
+        match self {
+            Watermark::Rebuilding => (0, 0, 0),
+            Watermark::At { seq, token } => (1, *seq, *token),
+        }
+    }
+    pub(crate) fn decode(tag: u8, seq: u64, token: u64) -> Option<Watermark> {
         match tag {
             0 => Some(Watermark::Rebuilding),
-            1 => Some(Watermark::At(n)),
+            1 => Some(Watermark::At { seq, token }),
             _ => None,
         }
     }

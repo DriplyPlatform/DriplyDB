@@ -3,13 +3,14 @@
 //!
 //! The database stays the only source of truth. A search index is derived data:
 //!
-//! * [`put_document`] writes a document record and an outbox event in the caller's
-//!   transaction, so the two commit together or not at all.
-//! * [`SearchIndex::sync`] (or the background [`Worker`]) follows the outbox, applies
-//!   each change to the indexes, and records how far it got (the watermark) together
-//!   with the index data. Applying a change twice is harmless.
-//! * If an index is lost, damaged, from another database or simply behind a trimmed
-//!   outbox, it is rebuilt from the records. Nothing in the database depends on it.
+//! * Any write to an indexed collection ([`put_document`] or a plain `put`) is recorded
+//!   by the database's change feed (ADR 0011) in the same transaction.
+//! * [`SearchIndex::sync`] (or the background [`Worker`]) follows the feed, applies
+//!   each change to the indexes, and records how far it got (the watermark, a feed
+//!   position) together with the index data. Applying a change twice is harmless.
+//! * If an index is lost, damaged, from another database, behind a trimmed feed, or
+//!   ahead of a database restored from an older copy, it is rebuilt from the records.
+//!   Nothing in the database depends on it.
 //! * [`SearchIndex::search`] asks the indexes for candidates and then reads every
 //!   candidate back from the database before returning it: a deleted record, a record
 //!   whose text changed since it was indexed, or one the caller may not read is
@@ -41,8 +42,10 @@ mod usearch_engine;
 mod vector;
 mod worker;
 
+#[allow(deprecated)]
+pub use doc::note_change;
 pub use doc::{
-    chunk_text, delete_document, get_document, note_change, put_document, Access, Chunk, Document, Embedder,
+    chunk_text, content_revision, delete_document, get_document, put_document, Access, Chunk, Document, Embedder,
     HashEmbedder, META_COLLECTION, OUTBOX_STREAM, PUBLIC,
 };
 pub use fusion::{reciprocal_rank_fusion, Fused};

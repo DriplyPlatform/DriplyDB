@@ -7,12 +7,17 @@
 //! cuts them (Thai split into words by a dictionary, Thai digits read as 0-9).
 //!
 //! Vector recall is opt-in. A memory written with [`remember_embedded`] carries its
-//! embedding and the model that made it, and its write is recorded in the search
-//! outbox, so a vector index opened with [`memory_index_config`] follows it.
-//! [`recall_hybrid`] then combines the keyword ranking with the vector index's nearest
-//! memories by reciprocal rank fusion. Every vector candidate is re-read in the
-//! caller's transaction and dropped if it was deleted, changed since it was indexed,
-//! belongs to another scope or has expired.
+//! embedding and the model that made it. A vector index opened with
+//! [`memory_index_config`] follows the database's change feed (ADR 0011), so every
+//! write and delete reaches it. [`recall_hybrid`] and [`recall_with`] combine the
+//! keyword ranking, the vector index's nearest memories and (optionally) the most recent
+//! memories by reciprocal rank fusion; [`context_with`] builds a budgeted context from
+//! the same candidates. Every vector candidate is re-read in the caller's transaction
+//! and dropped if it was deleted, changed since it was indexed, belongs to another
+//! scope or has expired.
+//!
+//! [`consolidate`] stores a summary the caller wrote (summaries are made outside
+//! Driply) and keeps the evidence links of the memories it replaces.
 //!
 //! Stored content is returned as data only; nothing in this crate interprets or
 //! executes it.
@@ -21,8 +26,8 @@
 
 use driply_core::{Read, WriteTxn};
 use driply_search::{
-    note_change, reciprocal_rank_fusion, Access, Chunk, Document, KeywordEngine, SearchConfig, SearchIndex,
-    SearchRequest, VectorConfig, VectorEngine,
+    reciprocal_rank_fusion, Access, Chunk, Document, KeywordEngine, Lag, SearchConfig, SearchIndex, SearchRequest,
+    VectorConfig, VectorEngine,
 };
 use driply_types::{validate_id, Error, Result, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -174,45 +179,31 @@ fn validate(record: &MemoryRecord) -> Result<()> {
     Ok(())
 }
 
-/// Whether the stored memory was written by [`remember_embedded`], so a vector index
-/// may hold it and must hear about its change.
-fn is_indexed<T: Read + ?Sized>(tx: &T, memory_id: &str) -> Result<bool> {
-    Ok(tx.get(COLLECTION, memory_id)?.is_some_and(|r| r.value.get(FIELD_REVISION).is_some()))
-}
-
 /// Store or replace a memory, without an embedding. Returns its new version.
 ///
-/// Replacing a memory written by [`remember_embedded`] also tells the vector index
-/// (through the outbox), which then drops it.
+/// Replacing a memory written by [`remember_embedded`] removes its embedding, so a
+/// vector index drops it when it applies the change (the change feed tells it).
 pub fn remember(tx: &mut WriteTxn<'_>, record: &MemoryRecord) -> Result<u64> {
     validate(record)?;
-    if is_indexed(tx, &record.memory_id)? {
-        note_change(tx, COLLECTION, &record.memory_id, record.observed_at)?;
-    }
     tx.put(COLLECTION, &record.memory_id, &record.to_value())
 }
 
 /// Delete a memory. Because recall reads the authoritative records directly,
-/// a forgotten memory can never be returned by a later recall. A memory written by
-/// [`remember_embedded`] is also removed from the vector index (through the outbox).
+/// a forgotten memory can never be returned by a later recall, whether or not a
+/// vector index has applied the delete yet.
 pub fn forget(tx: &mut WriteTxn<'_>, memory_id: &str) -> Result<bool> {
-    if is_indexed(tx, memory_id)? {
-        note_change(tx, COLLECTION, memory_id, 0)?;
-    }
     tx.delete(COLLECTION, memory_id)
 }
 
-/// Field holding the outbox sequence number of the last embedded write.
-const FIELD_REVISION: &str = "search_rev";
 /// Field holding the embedding as little-endian `f32`.
 const FIELD_EMBEDDING: &str = "embedding";
 
-/// Store or replace a memory together with its embedding, and record the write in the
-/// search outbox so a vector index over memories ([`memory_index_config`]) picks it up.
+/// Store or replace a memory together with its embedding. A vector index over memories
+/// ([`memory_index_config`]) picks it up from the change feed.
 /// `record.embedding_model_id` must name the model that produced `embedding`; a vector
-/// index only uses memories of its own model. `now_ms` dates the outbox event (used to
-/// report how far behind the index is). Returns the memory's new version.
-pub fn remember_embedded(tx: &mut WriteTxn<'_>, record: &MemoryRecord, embedding: &[f32], now_ms: u64) -> Result<u64> {
+/// index only uses memories of its own model. `now_ms` is no longer used (it dated the
+/// outbox event of the first rounds). Returns the memory's new version.
+pub fn remember_embedded(tx: &mut WriteTxn<'_>, record: &MemoryRecord, embedding: &[f32], _now_ms: u64) -> Result<u64> {
     validate(record)?;
     if record.embedding_model_id.as_deref().is_none_or(str::is_empty) {
         return Err(Error::invalid("an embedded memory must name its embedding model (embedding_model_id)"));
@@ -220,9 +211,7 @@ pub fn remember_embedded(tx: &mut WriteTxn<'_>, record: &MemoryRecord, embedding
     if embedding.is_empty() || embedding.iter().any(|x| !x.is_finite()) {
         return Err(Error::invalid("the embedding must be a non-empty list of finite numbers"));
     }
-    let revision = note_change(tx, COLLECTION, &record.memory_id, now_ms)?;
     let Value::Map(mut map) = record.to_value() else { unreachable!("to_value returns a map") };
-    map.insert(FIELD_REVISION.to_string(), Value::Int(revision as i64));
     map.insert(FIELD_EMBEDDING.to_string(), Value::Bytes(embedding.iter().flat_map(|x| x.to_le_bytes()).collect()));
     tx.put(COLLECTION, &record.memory_id, &Value::Map(map))
 }
@@ -238,10 +227,10 @@ pub fn embedding_of<T: Read + ?Sized>(tx: &T, memory_id: &str) -> Result<Option<
 
 /// How the search index sees a memory record: its content as text, its scope as the
 /// only ACL entry, and its embedding as one chunk covering the whole content. A
-/// memory written without an embedding (no revision) is not indexed.
+/// memory without an embedding is not indexed. The revision the search re-check
+/// compares is computed by the index from this content.
 pub fn memory_document(id: &str, value: &Value) -> Result<Document> {
     let bad = || Error::corrupt(format!("memory record {id:?} is not indexable"));
-    let revision = value.get(FIELD_REVISION).and_then(Value::as_int).filter(|r| *r > 0).ok_or_else(bad)? as u64;
     let text = value.get("content").and_then(Value::as_str).ok_or_else(bad)?.to_string();
     let scope = value.get("scope").and_then(Value::as_str).ok_or_else(bad)?.to_string();
     let model = value.get("embedding_model_id").and_then(Value::as_str).map(str::to_string);
@@ -251,12 +240,11 @@ pub fn memory_document(id: &str, value: &Value) -> Result<Document> {
             let end = u32::try_from(text.len()).map_err(|_| bad())?;
             vec![Chunk { start: 0, end, vector }]
         }
-        _ => Vec::new(),
+        _ => return Err(bad()),
     };
     let mut doc = Document::new(id, &text).with_acl([scope]);
     doc.embedding_model = model;
     doc.chunks = chunks;
-    doc.revision = revision;
     Ok(doc)
 }
 
@@ -283,18 +271,21 @@ pub fn get<T: Read + ?Sized>(tx: &T, memory_id: &str) -> Result<Option<MemoryRec
 pub struct Hit {
     pub record: MemoryRecord,
     /// [`recall`]: BM25 relevance, 0 when the query has no searchable terms.
-    /// [`recall_hybrid`]: the fused score (higher is better, comparable only within
-    /// one answer).
+    /// [`recall_hybrid`] and [`recall_with`]: the fused score (higher is better,
+    /// comparable only within one answer).
     pub score: f64,
 }
 
-/// Where a [`recall_hybrid`] hit came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where a fused recall hit came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Ranks {
     /// Position (from 1) in the keyword ranking, if the words matched.
     pub keyword: Option<usize>,
     /// Position (from 1) among the vector index's nearest memories, if it was one.
     pub vector: Option<usize>,
+    /// Position (from 1) among the most recently observed memories, if recent
+    /// candidates were asked for and it was one.
+    pub recent: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -305,11 +296,31 @@ pub struct Recall {
     /// True when the collection holds more than [`MAX_CANDIDATES`] records, so
     /// some were not considered.
     pub scan_truncated: bool,
-    /// [`recall_hybrid`] only: how far the vector index was behind the database.
-    /// Memories it has not indexed yet can still be found by their words.
-    pub index_lag: Option<driply_search::Lag>,
-    /// [`recall_hybrid`] only: one entry per hit, in the same order. Empty for [`recall`].
+    /// Fused recall with a vector index only: how far the index was behind the
+    /// database. Memories it has not indexed yet can still be found by their words.
+    pub index_lag: Option<Lag>,
+    /// One entry per hit, in the same order: where each hit ranked in each list.
     pub ranks: Vec<Ranks>,
+}
+
+/// Where recall and context candidates come from, beyond the words of the query
+/// (DRIP-005: "retrieve lexical/vector/recent candidates"). The default adds nothing:
+/// keyword recall only, as [`recall`] and [`context`] do.
+#[derive(Clone, Copy, Default)]
+pub struct Retrieval<'a> {
+    /// Nearest memories by meaning: a vector index over memories
+    /// ([`memory_index_config`]) and the query's embedding, made by the caller with the
+    /// index's model. Driply runs no model.
+    pub vector: Option<(&'a SearchIndex, &'a [f32])>,
+    /// Also consider this many of the scope's most recently observed live memories,
+    /// whatever their words. 0: none.
+    pub recent: usize,
+}
+
+impl Retrieval<'_> {
+    fn is_keyword_only(&self) -> bool {
+        self.vector.is_none() && self.recent == 0
+    }
 }
 
 /// The search index's word cutting ([`driply_search::tokenize`]).
@@ -323,16 +334,20 @@ fn tokenize(text: &str) -> Vec<String> {
 /// recently observed, then memory ID. A query with no terms returns the most
 /// recent memories. Expired records (`expires_at <= now_ms`) are skipped.
 pub fn recall<T: Read + ?Sized>(tx: &T, query: &str, scope: &str, limit: usize, now_ms: u64) -> Result<Recall> {
-    let (mut hits, scanned, scan_truncated) = keyword_ranked(tx, query, scope, now_ms)?;
+    let (candidates, scanned, scan_truncated) = live_in_scope(tx, scope, now_ms)?;
+    let mut hits = bm25_ranked(candidates, query);
     hits.truncate(limit);
-    Ok(Recall { hits, scanned, scan_truncated, index_lag: None, ranks: Vec::new() })
+    // With no query terms the order is by recency, not by a keyword match.
+    let matched = !tokenize(query).is_empty();
+    let ranks = (1..=hits.len()).map(|r| Ranks { keyword: matched.then_some(r), ..Ranks::default() }).collect();
+    Ok(Recall { hits, scanned, scan_truncated, index_lag: None, ranks })
 }
 
-/// Every live memory of `scope` matching `query`, ranked as [`recall`] ranks them, with
-/// the number of records read and whether the scan stopped at [`MAX_CANDIDATES`].
-fn keyword_ranked<T: Read + ?Sized>(tx: &T, query: &str, scope: &str, now_ms: u64) -> Result<(Vec<Hit>, usize, bool)> {
+/// Every live memory of `scope` (bounded by [`MAX_CANDIDATES`] records read), with the
+/// number of records read and whether the scan stopped early.
+fn live_in_scope<T: Read + ?Sized>(tx: &T, scope: &str, now_ms: u64) -> Result<(Vec<MemoryRecord>, usize, bool)> {
     validate_id("scope", scope)?;
-    let mut candidates: Vec<(MemoryRecord, Vec<String>)> = Vec::new();
+    let mut candidates = Vec::new();
     let (mut scanned, mut truncated, mut after) = (0usize, false, None::<String>);
     loop {
         let page = tx.scan(COLLECTION, after.as_deref(), 1000)?;
@@ -347,15 +362,33 @@ fn keyword_ranked<T: Read + ?Sized>(tx: &T, query: &str, scope: &str, now_ms: u6
             scanned += 1;
             let m = MemoryRecord::from_value(&rec.id, rec.version, &rec.value)?;
             if m.scope == scope && m.expires_at.is_none_or(|t| t > now_ms) {
-                let tokens = tokenize(&m.content);
-                candidates.push((m, tokens));
+                candidates.push(m);
             }
         }
         if truncated || page_len < 1000 {
             break;
         }
     }
+    Ok((candidates, scanned, truncated))
+}
 
+fn by_rank(a: &Hit, b: &Hit) -> std::cmp::Ordering {
+    b.score
+        .total_cmp(&a.score)
+        .then(b.record.observed_at.cmp(&a.record.observed_at))
+        .then(a.record.memory_id.cmp(&b.record.memory_id))
+}
+
+/// The candidates matching `query`, ranked as [`recall`] ranks them (all of them,
+/// most recent first, when the query has no terms).
+fn bm25_ranked(candidates: Vec<MemoryRecord>, query: &str) -> Vec<Hit> {
+    let candidates: Vec<(MemoryRecord, Vec<String>)> = candidates
+        .into_iter()
+        .map(|m| {
+            let tokens = tokenize(&m.content);
+            (m, tokens)
+        })
+        .collect();
     let terms: BTreeSet<String> = tokenize(query).into_iter().collect();
     let n = candidates.len() as f64;
     let avg_len = candidates.iter().map(|(_, t)| t.len()).sum::<usize>() as f64 / n.max(1.0);
@@ -382,18 +415,14 @@ fn keyword_ranked<T: Read + ?Sized>(tx: &T, query: &str, scope: &str, now_ms: u6
             (terms.is_empty() || score > 0.0).then_some(Hit { record, score })
         })
         .collect();
-    hits.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then(b.record.observed_at.cmp(&a.record.observed_at))
-            .then(a.record.memory_id.cmp(&b.record.memory_id))
-    });
-    Ok((hits, scanned, truncated))
+    hits.sort_by(by_rank);
+    hits
 }
 
 /// Recall by words and by meaning: the keyword ranking of [`recall`] and the memories
 /// nearest to `query_vector` in `index` (opened with [`memory_index_config`]), combined
 /// by reciprocal rank fusion (k = 60). `query_vector` must come from the index's model.
+/// The same as [`recall_with`] with a vector and no recent candidates.
 ///
 /// Each list contributes up to four times `limit` candidates. A vector candidate is
 /// re-read from `tx` and kept only if it still exists unchanged since it was indexed,
@@ -409,61 +438,98 @@ pub fn recall_hybrid<T: Read + ?Sized>(
     limit: usize,
     now_ms: u64,
 ) -> Result<Recall> {
-    validate_id("scope", scope)?;
-    let config = index.config();
-    let Some(vector) = &config.vector else {
-        return Err(Error::invalid("recall_hybrid needs a search index with a vector index"));
-    };
-    if !config.collections.iter().any(|c| c == COLLECTION) {
-        return Err(Error::invalid("recall_hybrid needs a search index over memories (memory_index_config)"));
-    }
-    if query_vector.len() != vector.dimensions {
-        return Err(Error::invalid(format!(
-            "the query vector has {} numbers; the index's model {:?} makes {}",
-            query_vector.len(),
-            vector.model,
-            vector.dimensions
-        )));
-    }
-    let pool = limit.saturating_mul(4).max(20);
-    let (keyword, scanned, scan_truncated) = keyword_ranked(tx, query, scope, now_ms)?;
-    let keyword: Vec<Hit> =
-        if tokenize(query).is_empty() { Vec::new() } else { keyword.into_iter().take(pool).collect() };
+    recall_with(tx, query, scope, limit, now_ms, &Retrieval { vector: Some((index, query_vector)), recent: 0 })
+}
 
-    let request = SearchRequest::vector(query_vector.to_vec(), pool).in_collections([COLLECTION]);
-    let found = index.search_in(tx, &request, &Access::principals([scope]))?;
+/// Recall from every candidate source `retrieval` names: the words of `query` (BM25,
+/// as [`recall`]), the nearest memories in a vector index, and the most recent memories
+/// of the scope, combined by reciprocal rank fusion (k = 60). With the default
+/// `retrieval` this is exactly [`recall`] (BM25 scores, no ranks).
+///
+/// Every candidate is a live memory of `scope` read in `tx`; vector candidates are also
+/// re-checked against the revision the index holds (see [`recall_hybrid`]). The
+/// ranking is deterministic for fixed inputs.
+pub fn recall_with<T: Read + ?Sized>(
+    tx: &T,
+    query: &str,
+    scope: &str,
+    limit: usize,
+    now_ms: u64,
+    retrieval: &Retrieval<'_>,
+) -> Result<Recall> {
+    if retrieval.is_keyword_only() {
+        return recall(tx, query, scope, limit, now_ms);
+    }
+    validate_id("scope", scope)?;
+    let pool = limit.saturating_mul(4).max(20);
+    let (candidates, scanned, scan_truncated) = live_in_scope(tx, scope, now_ms)?;
+    let recent_ids: Vec<String> = if retrieval.recent > 0 {
+        let mut recent: Vec<&MemoryRecord> = candidates.iter().collect();
+        recent.sort_by(|a, b| b.observed_at.cmp(&a.observed_at).then(a.memory_id.cmp(&b.memory_id)));
+        recent.into_iter().take(retrieval.recent).map(|m| m.memory_id.clone()).collect()
+    } else {
+        Vec::new()
+    };
     let mut records: HashMap<String, MemoryRecord> = HashMap::new();
-    let mut vector_ids = Vec::new();
-    for hit in found.hits {
-        // search_in has checked the revision and the scope (the ACL) in this same
-        // transaction; expiry is a memory rule the index does not know.
-        let Some(m) = get(tx, &hit.document.id)? else { continue };
-        if m.scope != scope || m.expires_at.is_some_and(|t| t <= now_ms) {
-            continue;
-        }
-        vector_ids.push(m.memory_id.clone());
+    let keyword: Vec<Hit> = if tokenize(query).is_empty() {
+        Vec::new()
+    } else {
+        bm25_ranked(candidates.clone(), query).into_iter().take(pool).collect()
+    };
+    let keyword_ids: Vec<String> = keyword.iter().map(|h| h.record.memory_id.clone()).collect();
+    for m in candidates {
         records.insert(m.memory_id.clone(), m);
     }
-    let keyword_ids: Vec<String> = keyword.iter().map(|h| h.record.memory_id.clone()).collect();
-    for h in keyword {
-        records.entry(h.record.memory_id.clone()).or_insert(h.record);
+
+    let mut index_lag = None;
+    let mut vector_ids = Vec::new();
+    if let Some((index, query_vector)) = retrieval.vector {
+        let config = index.config();
+        let Some(vector) = &config.vector else {
+            return Err(Error::invalid("vector recall needs a search index with a vector index"));
+        };
+        if !config.collections.iter().any(|c| c == COLLECTION) {
+            return Err(Error::invalid("vector recall needs a search index over memories (memory_index_config)"));
+        }
+        if query_vector.len() != vector.dimensions {
+            return Err(Error::invalid(format!(
+                "the query vector has {} numbers; the index's model {:?} makes {}",
+                query_vector.len(),
+                vector.model,
+                vector.dimensions
+            )));
+        }
+        let request = SearchRequest::vector(query_vector.to_vec(), pool).in_collections([COLLECTION]);
+        let found = index.search_in(tx, &request, &Access::principals([scope]))?;
+        index_lag = Some(found.lag);
+        for hit in found.hits {
+            // search_in has checked the revision and the scope (the ACL) in this same
+            // transaction; expiry is a memory rule the index does not know, and the
+            // scan above holds exactly the live memories of the scope.
+            if records.contains_key(&hit.document.id) {
+                vector_ids.push(hit.document.id);
+            } else if let Some(m) = get(tx, &hit.document.id)? {
+                // Past MAX_CANDIDATES the scan did not see it; apply the same rules.
+                if m.scope == scope && m.expires_at.is_none_or(|t| t > now_ms) {
+                    vector_ids.push(m.memory_id.clone());
+                    records.insert(m.memory_id.clone(), m);
+                }
+            }
+        }
     }
-    let mut fused: Vec<(Hit, Ranks)> = reciprocal_rank_fusion(&[keyword_ids, vector_ids], 60.0)
+
+    let mut fused: Vec<(Hit, Ranks)> = reciprocal_rank_fusion(&[keyword_ids, vector_ids, recent_ids], 60.0)
         .into_iter()
         .filter_map(|f| {
             let record = records.remove(&f.key)?;
-            Some((Hit { record, score: f64::from(f.score) }, Ranks { keyword: f.ranks[0], vector: f.ranks[1] }))
+            let ranks = Ranks { keyword: f.ranks[0], vector: f.ranks[1], recent: f.ranks[2] };
+            Some((Hit { record, score: f64::from(f.score) }, ranks))
         })
         .collect();
-    fused.sort_by(|(a, _), (b, _)| {
-        b.score
-            .total_cmp(&a.score)
-            .then(b.record.observed_at.cmp(&a.record.observed_at))
-            .then(a.record.memory_id.cmp(&b.record.memory_id))
-    });
+    fused.sort_by(|(a, _), (b, _)| by_rank(a, b));
     fused.truncate(limit);
     let (hits, ranks) = fused.into_iter().unzip();
-    Ok(Recall { hits, scanned, scan_truncated, index_lag: Some(found.lag), ranks })
+    Ok(Recall { hits, scanned, scan_truncated, index_lag, ranks })
 }
 
 /// Token estimate used for budgeting: one token per four characters, rounded up.
@@ -509,15 +575,32 @@ pub struct Context {
     /// Memories dropped because an earlier item had the same content.
     pub duplicates_removed: usize,
     pub scan_truncated: bool,
+    /// With a vector index ([`context_with`]): how far it was behind the database.
+    pub index_lag: Option<Lag>,
 }
 
 /// Build a context block: recall, drop duplicate content, then fill the token
 /// budget in rank order. The last item that only partly fits is truncated and
-/// flagged; anything after it is counted in `omitted_for_budget`.
+/// flagged; anything after it is counted in `omitted_for_budget`. Keyword candidates
+/// only; [`context_with`] adds vector and recent candidates.
 pub fn context<T: Read + ?Sized>(tx: &T, request: &ContextRequest, budget_tokens: usize) -> Result<Context> {
+    context_with(tx, request, budget_tokens, &Retrieval::default())
+}
+
+/// The context pipeline of DRIP-005: the scope is the authorization boundary; keyword,
+/// vector and recent candidates (as `retrieval` asks) are fused by [`recall_with`];
+/// duplicates are dropped; the token budget is filled in rank order, with provenance
+/// (`source_refs`, confidence, verification status) and truncation flags. Stored
+/// content is returned as data and never interpreted.
+pub fn context_with<T: Read + ?Sized>(
+    tx: &T,
+    request: &ContextRequest,
+    budget_tokens: usize,
+    retrieval: &Retrieval<'_>,
+) -> Result<Context> {
     /// Do not bother including a fragment shorter than this many tokens.
     const MIN_FRAGMENT_TOKENS: usize = 8;
-    let recalled = recall(tx, &request.query, &request.scope, request.max_items, request.now_ms)?;
+    let recalled = recall_with(tx, &request.query, &request.scope, request.max_items, request.now_ms, retrieval)?;
     let mut out = Context {
         items: Vec::new(),
         budget_tokens,
@@ -526,6 +609,7 @@ pub fn context<T: Read + ?Sized>(tx: &T, request: &ContextRequest, budget_tokens
         omitted_for_budget: 0,
         duplicates_removed: 0,
         scan_truncated: recalled.scan_truncated,
+        index_lag: recalled.index_lag,
     };
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut full = false;
@@ -566,6 +650,94 @@ pub fn context<T: Read + ?Sized>(tx: &T, request: &ContextRequest, budget_tokens
         });
     }
     Ok(out)
+}
+
+/// Prefix of the evidence link [`consolidate`] adds for each memory it summarises.
+pub const MEMORY_REF_PREFIX: &str = "memory:";
+
+/// What [`consolidate`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Consolidated {
+    /// Version of the stored summary.
+    pub version: u64,
+    /// The summary's evidence links, as stored.
+    pub source_refs: Vec<String>,
+    /// Source memories whose expiry was set (with `retire`).
+    pub retired: Vec<String>,
+}
+
+/// Store `summary`, a memory the caller wrote from the memories `sources` (Driply does
+/// not summarise: that runs outside, DRIP-005), keeping their evidence: the summary's
+/// `source_refs` become its own links, then `memory:<id>` for each source, then every
+/// source's own links, without repeats and in that order.
+///
+/// Every source must exist, be live and be in the summary's scope: a consolidation
+/// never moves content across scopes. With `retire`, each source's `expires_at` is set
+/// to `now_ms` (if it was later or unset), so it is no longer recalled but stays in the
+/// database as evidence; it is not deleted. With `embedding`, the summary is stored as
+/// [`remember_embedded`] stores it. All in the caller's transaction.
+pub fn consolidate(
+    tx: &mut WriteTxn<'_>,
+    summary: &MemoryRecord,
+    sources: &[&str],
+    retire: bool,
+    embedding: Option<&[f32]>,
+    now_ms: u64,
+) -> Result<Consolidated> {
+    validate(summary)?;
+    if sources.is_empty() {
+        return Err(Error::invalid("a consolidation needs at least one source memory"));
+    }
+    let mut refs: Vec<String> = Vec::new();
+    let push = |r: String, refs: &mut Vec<String>| {
+        if !refs.contains(&r) {
+            refs.push(r);
+        }
+    };
+    for r in &summary.source_refs {
+        push(r.clone(), &mut refs);
+    }
+    let mut found = Vec::with_capacity(sources.len());
+    for id in sources {
+        if *id == summary.memory_id {
+            return Err(Error::invalid("a summary cannot be one of its own sources"));
+        }
+        let m = get(tx, id)?.ok_or_else(|| Error::invalid(format!("source memory {id:?} does not exist")))?;
+        if m.scope != summary.scope {
+            return Err(Error::invalid(format!(
+                "source memory {id:?} is in another scope; a consolidation stays within one scope"
+            )));
+        }
+        if m.expires_at.is_some_and(|t| t <= now_ms) {
+            return Err(Error::invalid(format!("source memory {id:?} has expired")));
+        }
+        push(format!("{MEMORY_REF_PREFIX}{id}"), &mut refs);
+        found.push(m);
+    }
+    for m in &found {
+        for r in &m.source_refs {
+            push(r.clone(), &mut refs);
+        }
+    }
+    let mut stored = summary.clone();
+    stored.source_refs = refs.clone();
+    let version = match embedding {
+        Some(e) => remember_embedded(tx, &stored, e, now_ms)?,
+        None => remember(tx, &stored)?,
+    };
+    let mut retired = Vec::new();
+    if retire {
+        for m in found {
+            // Rewrite the stored value as it is (keeping an embedding), with the expiry.
+            let mut rec = tx.get(COLLECTION, &m.memory_id)?.ok_or_else(|| Error::conflict("source vanished"))?;
+            if let Value::Map(map) = &mut rec.value {
+                map.insert("expires_at".to_string(), Value::Int(now_ms as i64));
+            }
+            tx.put(COLLECTION, &m.memory_id, &rec.value)?;
+            retired.push(m.memory_id);
+        }
+    }
+    Ok(Consolidated { version, source_refs: refs, retired })
 }
 
 #[cfg(test)]
@@ -718,7 +890,7 @@ mod tests {
     #[test]
     fn hybrid_recall_finds_by_meaning_and_rechecks_every_candidate() {
         let (db, _t) = db("hybrid");
-        // A plain memory writes nothing to the search outbox.
+        // Nothing writes the old search outbox any more.
         db.update(|tx| remember(tx, &MemoryRecord::new("plain", "agent1", "team-a", Kind::Semantic, "lunch menu", 1)))
             .unwrap();
         assert_eq!(db.read().unwrap().stream_head(driply_search::OUTBOX_STREAM).unwrap(), 0);
@@ -758,7 +930,7 @@ mod tests {
         // Words and meaning together: "renewal" (keyword) and the DATES direction agree.
         let both = recall_hybrid(&r, &index, "renewal", &DATES, "team-a", 10, 2_000).unwrap();
         assert_eq!(both.hits[0].record.memory_id, "m2");
-        assert_eq!(both.ranks[0], Ranks { keyword: Some(1), vector: Some(1) });
+        assert_eq!(both.ranks[0], Ranks { keyword: Some(1), vector: Some(1), recent: None });
         assert_eq!(both.index_lag.map(|l| l.events_behind), Some(0));
         drop(r);
 
@@ -781,6 +953,7 @@ mod tests {
         index.sync(&db).unwrap();
         assert_eq!(index.status(&db).unwrap().vector.unwrap().stats.entries, 4, "m1 and m3 left, m7 came");
         assert_eq!(hybrid_ids(&db, &index, "", CONTACT, "team-a", 2_000).first().map(String::as_str), Some("m7"));
+        assert_eq!(db.read().unwrap().stream_head(driply_search::OUTBOX_STREAM).unwrap(), 0);
 
         // Misuse is refused.
         let r = db.read().unwrap();
@@ -789,6 +962,110 @@ mod tests {
         no_model.embedding_model_id = None;
         assert!(db.update(|tx| remember_embedded(tx, &no_model, &CONTACT, 1)).is_err());
         assert!(db.update(|tx| remember_embedded(tx, &embedded("bad", "team-a", "x", 1), &[f32::NAN], 1)).is_err());
+    }
+
+    #[test]
+    fn writes_made_without_the_memory_functions_reach_the_vector_index_through_the_feed() {
+        let (db, _t) = db("feed");
+        db.update(|tx| remember_embedded(tx, &embedded("m1", "s", "alpha", 1), &CONTACT, 0)).unwrap();
+        let index = SearchIndex::open(&db, memory_index_config(MODEL, 3)).unwrap();
+        index.sync(&db).unwrap();
+        assert!(hybrid_ids(&db, &index, "", CONTACT, "s", 0).contains(&"m1".to_string()));
+        // A raw delete and a raw put of an embedded memory, past every memory function.
+        let raw = db.read().unwrap().get(COLLECTION, "m1").unwrap().unwrap().value;
+        db.update(|tx| {
+            tx.delete(COLLECTION, "m1")?;
+            tx.put(COLLECTION, "m2", &raw)
+        })
+        .unwrap();
+        let report = index.sync(&db).unwrap();
+        assert_eq!((report.upserts, report.deletes, report.rebuilt_parts), (1, 1, 0));
+        assert_eq!(index.status(&db).unwrap().vector.unwrap().stats.docs, 1);
+        assert_eq!(hybrid_ids(&db, &index, "", CONTACT, "s", 0), ["m2"]);
+    }
+
+    #[test]
+    fn recent_candidates_and_hybrid_context() {
+        let (db, _t) = db("recent");
+        db.update(|tx| {
+            remember_embedded(tx, &embedded("old", "s", "Acme prefers email", 100), &CONTACT, 0)?;
+            remember_embedded(tx, &embedded("dates", "s", "Renewal due in March", 200), &DATES, 0)?;
+            remember_embedded(tx, &embedded("new", "s", "Coffee machine fixed", 900), &OFFICE, 0)?;
+            remember(tx, &MemoryRecord::new("other", "a", "t", Kind::Semantic, "Acme newest elsewhere", 999))
+        })
+        .unwrap();
+        let index = SearchIndex::open(&db, memory_index_config(MODEL, 3)).unwrap();
+        index.sync(&db).unwrap();
+        let r = db.read().unwrap();
+        // Recent only: the newest memory of the scope comes in although no word matches.
+        let recent = Retrieval { vector: None, recent: 1 };
+        let got = recall_with(&r, "acme", "s", 10, 0, &recent).unwrap();
+        let ids: Vec<_> = got.hits.iter().map(|h| h.record.memory_id.as_str()).collect();
+        assert_eq!(ids, ["new", "old"], "keyword rank 1 and recent rank 1 tie; newer first");
+        assert_eq!(got.ranks[0], Ranks { keyword: None, vector: None, recent: Some(1) });
+        assert!(got.index_lag.is_none());
+        // The default retrieval is plain recall, scores included.
+        assert_eq!(
+            recall_with(&r, "acme", "s", 10, 0, &Retrieval::default()).unwrap(),
+            recall(&r, "acme", "s", 10, 0).unwrap()
+        );
+
+        // Context with all three sources, deterministic, budgeted, with provenance.
+        let req = ContextRequest { query: "email".into(), scope: "s".into(), now_ms: 0, max_items: 10 };
+        let all = Retrieval { vector: Some((&index, &DATES)), recent: 1 };
+        let c = context_with(&r, &req, 1_000, &all).unwrap();
+        let ids: Vec<_> = c.items.iter().map(|i| i.memory_id.as_str()).collect();
+        assert_eq!(ids.len(), 3, "{ids:?}");
+        assert!(ids.contains(&"old") && ids.contains(&"dates") && ids.contains(&"new"), "{ids:?}");
+        assert!(!ids.contains(&"other"), "other scope never appears");
+        assert_eq!(c.index_lag.map(|l| l.is_caught_up()), Some(true));
+        assert_eq!(c, context_with(&r, &req, 1_000, &all).unwrap());
+        assert_eq!(context(&r, &req, 1_000).unwrap().items.len(), 1, "keyword-only context is unchanged");
+        let tight = context_with(&r, &req, 9, &all).unwrap();
+        assert!(tight.estimated_tokens_used <= 9);
+        assert_eq!(tight.items.len() + tight.omitted_for_budget, 3);
+    }
+
+    #[test]
+    fn consolidation_keeps_evidence_links_and_scope() {
+        let (db, _t) = db("consolidate");
+        db.update(|tx| {
+            let mut a = MemoryRecord::new("a", "agent", "s", Kind::Episodic, "Acme called about invoices", 1);
+            a.source_refs = vec!["call://1".into()];
+            remember(tx, &a)?;
+            let mut b = MemoryRecord::new("b", "agent", "s", Kind::Episodic, "Acme emailed about invoices", 2);
+            b.source_refs = vec!["mail://7".into(), "call://1".into()];
+            remember_embedded(tx, &MemoryRecord { embedding_model_id: Some(MODEL.into()), ..b }, &CONTACT, 0)?;
+            remember(tx, &MemoryRecord::new("x", "agent", "elsewhere", Kind::Episodic, "Acme", 3))
+        })
+        .unwrap();
+        let mut summary = MemoryRecord::new("sum", "agent", "s", Kind::Semantic, "Acme asks about invoices", 10);
+        summary.source_refs = vec!["note://summary-run-1".into()];
+        let done = db.update(|tx| consolidate(tx, &summary, &["a", "b"], true, None, 10)).unwrap();
+        assert_eq!(done.source_refs, ["note://summary-run-1", "memory:a", "memory:b", "call://1", "mail://7"]);
+        assert_eq!(done.retired, ["a", "b"]);
+        let r = db.read().unwrap();
+        let stored = get(&r, "sum").unwrap().unwrap();
+        assert_eq!(stored.source_refs, done.source_refs);
+        // Retired sources stay as evidence but are no longer recalled; the summary is.
+        assert_eq!(get(&r, "a").unwrap().unwrap().expires_at, Some(10));
+        assert_eq!(embedding_of(&r, "b").unwrap(), Some(CONTACT.to_vec()), "the embedding is kept");
+        let ids: Vec<_> =
+            recall(&r, "invoices", "s", 10, 10).unwrap().hits.into_iter().map(|h| h.record.memory_id).collect();
+        assert_eq!(ids, ["sum"]);
+        let c =
+            context(&r, &ContextRequest { query: "invoices".into(), scope: "s".into(), now_ms: 10, max_items: 5 }, 100)
+                .unwrap();
+        assert_eq!(c.items[0].source_refs, done.source_refs, "provenance retained after consolidation");
+        drop(r);
+        // Refused: another scope, a missing or expired source, itself, no sources.
+        let other = MemoryRecord::new("s2", "agent", "s", Kind::Semantic, "x", 11);
+        assert!(db.update(|tx| consolidate(tx, &other, &["x"], false, None, 11)).is_err());
+        assert!(db.update(|tx| consolidate(tx, &other, &["missing"], false, None, 11)).is_err());
+        assert!(db.update(|tx| consolidate(tx, &other, &["a"], false, None, 11)).is_err());
+        assert!(db.update(|tx| consolidate(tx, &other, &["s2"], false, None, 11)).is_err());
+        assert!(db.update(|tx| consolidate(tx, &other, &[], false, None, 11)).is_err());
+        assert!(get(&db.read().unwrap(), "s2").unwrap().is_none(), "a refused consolidation writes nothing");
     }
 
     #[test]

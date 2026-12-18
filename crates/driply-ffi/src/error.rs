@@ -8,8 +8,11 @@ pub const DRIPLY_ABI_VERSION: u32 = 1;
 /// Minor version: grows by one each time functions are added, so a caller can tell
 /// whether a library has the functions it needs. 0: the first release. 1: secondary
 /// indexes (`driply_index_*`), `driply_explain`, `driply_import` and
-/// `driply_import_dry_run`. Back to 0 if `DRIPLY_ABI_VERSION` ever changes.
-pub const DRIPLY_ABI_MINOR: u32 = 1;
+/// `driply_import_dry_run`. 2: search indexes (`driply_search_*`, `driply_search`),
+/// search documents (`driply_document_*`), `driply_memory_put_embedded`,
+/// `driply_memory_recall_with` and `driply_memory_context`. Back to 0 if
+/// `DRIPLY_ABI_VERSION` ever changes.
+pub const DRIPLY_ABI_MINOR: u32 = 2;
 
 /// Success.
 pub const DRIPLY_OK: i32 = 0;

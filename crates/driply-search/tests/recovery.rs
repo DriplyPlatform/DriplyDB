@@ -1,14 +1,15 @@
 //! The index is derived data: whatever happens to it, the records are untouched and
 //! the index comes back equal to the database. Covers unsaved work, lost and damaged
 //! files, failures injected at every index operation, an older database behind a
-//! newer index, a trimmed outbox, and a process killed while indexing.
+//! newer index (also when written past it), a trimmed change feed, and a process
+//! killed while indexing.
 
 mod common;
 use common::*;
-use driply_core::{Db, StreamRead};
+use driply_core::{Db, FeedRead, FeedRetention};
 use driply_search::{
     put_document, Access, Candidate, DocInput, ExactVectorIndex, Filter, IndexPart, KeywordEngine, KeywordIndex,
-    PartStats, SearchConfig, SearchIndex, SearchRequest, Storage, VectorEngine, VectorIndex, Watermark, OUTBOX_STREAM,
+    PartStats, SearchConfig, SearchIndex, SearchRequest, Storage, VectorEngine, VectorIndex, Watermark,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -42,17 +43,20 @@ fn work_that_was_not_saved_is_replayed_after_a_restart() {
         for i in 0..10 {
             remove(&db, &format!("d{i}"));
         }
+        let saved = index.status(&db).unwrap().vector.unwrap().durable;
         index.sync(&db).unwrap();
         let status = index.status(&db).unwrap();
-        assert_eq!(status.vector.unwrap().searchable, Watermark::At(90), "{label}");
-        assert_eq!(status.vector.unwrap().durable, Watermark::At(40), "{label}: the vector snapshot is older");
-        // The outbox still holds what the unsaved part needs.
-        assert_eq!(db.read().unwrap().events(OUTBOX_STREAM, 40, 1).unwrap().len(), 1, "{label}");
+        assert_eq!(status.vector.unwrap().searchable.seq(), Some(status.head), "{label}");
+        assert_eq!(status.vector.unwrap().durable, saved, "{label}: the vector snapshot is older");
+        assert_eq!(saved.seq(), Some(status.head - 11), "{label}: one commit of 40 changes and 10 deletes since");
+        // The feed keeps what the unsaved part needs: the index acknowledged only the saved position.
+        let consumer = db.read().unwrap().feed_consumer("search:default").unwrap().unwrap();
+        assert_eq!(Some(consumer.position.seq), saved.seq(), "{label}");
         drop(index); // no flush: as if the process had died here
 
         let index = SearchIndex::open(&db, cfg).unwrap();
         let before = index.status(&db).unwrap();
-        assert_eq!(before.vector.unwrap().searchable, Watermark::At(40), "{label}");
+        assert_eq!(before.vector.unwrap().searchable, saved, "{label}");
         assert!(!before.lag.is_caught_up(), "{label}");
         let report = index.sync(&db).unwrap();
         assert_eq!(report.events, 50, "{label}: replayed from the older watermark");
@@ -125,41 +129,61 @@ fn a_lost_or_damaged_index_is_refilled_and_the_records_are_untouched() {
 
 #[test]
 fn an_index_ahead_of_a_restored_database_is_refilled() {
-    for (keyword, vector) in engines() {
-        let label = format!("{keyword:?}/{vector:?}");
-        let temp = Temp::new("restored");
-        let cfg = config(keyword, vector, Some(temp.index_dir()));
-        let backup = temp.0.join("backup.drip");
-        {
-            let db = temp.db();
-            fill(&db, 0, 20, 1);
-            let index = SearchIndex::open(&db, cfg.clone()).unwrap();
-            index.sync(&db).unwrap();
-            db.backup(&backup).unwrap();
-            fill(&db, 10, 40, 2); // after the backup
-            index.sync(&db).unwrap();
-            index.flush(&db).unwrap();
-            assert_eq!(keyword_ids(&index, &db, "uniqd30v2", &Access::all()), ["d30"], "{label}");
+    // Restored and opened at once, or restored and written past the index's position
+    // first: the feed position's token tells the two histories apart either way (the
+    // outbox rounds could not see the second case).
+    for written_after_restore in [false, true] {
+        for (keyword, vector) in engines() {
+            let label = format!("{keyword:?}/{vector:?} written after restore: {written_after_restore}");
+            let temp = Temp::new("restored");
+            let cfg = config(keyword, vector, Some(temp.index_dir()));
+            let backup = temp.0.join("backup.drip");
+            {
+                let db = temp.db();
+                fill(&db, 0, 20, 1);
+                let index = SearchIndex::open(&db, cfg.clone()).unwrap();
+                index.sync(&db).unwrap();
+                db.backup(&backup).unwrap();
+                fill(&db, 10, 40, 2); // after the backup
+                index.sync(&db).unwrap();
+                index.flush(&db).unwrap();
+                assert_eq!(keyword_ids(&index, &db, "uniqd30v2", &Access::all()), ["d30"], "{label}");
+            }
+            // The operator restores the backup and keeps the newer index directory.
+            let db = open_db(&backup, false);
+            if written_after_restore {
+                for i in 0..5 {
+                    fill(&db, 50 + i, 51 + i, 3);
+                }
+            }
+            let index = SearchIndex::open(&db, cfg).unwrap();
+            let before = index.search(&db, &SearchRequest::keyword("uniqd30v2", 5), &Access::all()).unwrap();
+            assert!(before.hits.is_empty(), "{label}: a document the restored database does not have");
+            assert!(before.lag.rebuilding, "{label}: and the response says the index cannot be relied on yet");
+            let report = index.sync(&db).unwrap();
+            assert_eq!(report.rebuilt_parts, 2, "{label}");
+            assert_index_matches_db(&index, &db, &label);
+            assert_eq!(keyword_ids(&index, &db, "uniqd15v1", &Access::all()), ["d15"], "{label}");
+            if written_after_restore {
+                assert_eq!(keyword_ids(&index, &db, "uniqd52v3", &Access::all()), ["d52"], "{label}");
+            }
         }
-        // The operator restores the backup and keeps the newer index directory.
-        let db = open_db(&backup, false);
-        let index = SearchIndex::open(&db, cfg).unwrap();
-        let before = index.search(&db, &SearchRequest::keyword("uniqd30v2", 5), &Access::all()).unwrap();
-        assert!(before.hits.is_empty(), "{label}: a document the restored database does not have");
-        assert!(before.lag.rebuilding, "{label}: and the response says the index cannot be relied on yet");
-        let report = index.sync(&db).unwrap();
-        assert_eq!(report.rebuilt_parts, 2, "{label}");
-        assert_index_matches_db(&index, &db, &label);
-        assert_eq!(keyword_ids(&index, &db, "uniqd15v1", &Access::all()), ["d15"], "{label}");
     }
 }
 
+/// A database whose feed keeps only the newest commit beyond what registered
+/// consumers need.
+fn tight_feed(db: &Db) {
+    db.enable_change_feed(FeedRetention { keep_commits: 1, max_commits: None }).unwrap();
+}
+
 #[test]
-fn a_changed_configuration_or_a_trimmed_outbox_leads_to_a_refill() {
+fn a_changed_configuration_or_a_trimmed_feed_leads_to_a_refill() {
     for (keyword, vector) in engines() {
         let label = format!("{keyword:?}/{vector:?}");
         let temp = Temp::new("reconfigured");
         let db = temp.db();
+        tight_feed(&db);
         fill(&db, 0, 30, 1);
         db.update(|tx| put_document(tx, "notes", &doc("n1", "uniqn1v1 a note in a second collection", &["*"]), 1))
             .unwrap();
@@ -167,28 +191,42 @@ fn a_changed_configuration_or_a_trimmed_outbox_leads_to_a_refill() {
         let index = SearchIndex::open(&db, cfg.clone()).unwrap();
         index.sync(&db).unwrap();
         index.flush(&db).unwrap();
-        // Everything the index saved has been deleted from the outbox.
-        assert!(db.read().unwrap().events(OUTBOX_STREAM, 0, 10).unwrap().is_empty(), "{label}");
-        assert_eq!(db.read().unwrap().stream_head(OUTBOX_STREAM).unwrap(), 31, "{label}");
         assert!(keyword_ids(&index, &db, "uniqn1v1", &Access::all()).is_empty(), "{label}: notes is not indexed");
         drop(index);
 
-        // Now index both collections: the old data is for another configuration, and
-        // the outbox no longer goes back far enough to replay, so it is refilled.
+        // Now index both collections: the old data is for another configuration, so it
+        // is refilled.
         let mut wider = cfg.clone();
         wider.collections.push("notes".to_string());
-        let index = SearchIndex::open(&db, wider).unwrap();
+        let index = SearchIndex::open(&db, wider.clone()).unwrap();
         let report = index.sync(&db).unwrap();
         assert_eq!((report.rebuilt_parts, report.upserts), (2, 31), "{label}");
         assert_eq!(keyword_ids(&index, &db, "uniqn1v1", &Access::all()), ["n1"], "{label}");
         assert_eq!(keyword_ids(&index, &db, "uniqd3v1", &Access::all()), ["d3"], "{label}");
+        index.flush(&db).unwrap();
+
+        // The index stops holding the feed back; the feed is trimmed past it.
+        assert!(index.release(&db).unwrap(), "{label}");
+        drop(index);
+        for i in 40..45 {
+            fill(&db, i, i + 1, 1);
+        }
+        assert!(db.trim_change_feed().unwrap() > 0, "{label}");
+        let index = SearchIndex::open(&db, wider).unwrap();
+        assert!(index.status(&db).unwrap().lag.rebuilding, "{label}: its position is no longer in the feed");
+        let report = index.sync(&db).unwrap();
+        assert_eq!((report.rebuilt_parts, report.upserts), (2, 36), "{label}: 35 docs and 1 note");
+        assert!(index.sync(&db).unwrap().lag.is_caught_up(), "{label}");
+        assert_eq!(keyword_ids(&index, &db, "uniqn1v1", &Access::all()), ["n1"], "{label}");
+        assert_eq!(keyword_ids(&index, &db, "uniqd42v1", &Access::all()), ["d42"], "{label}");
     }
 }
 
 #[test]
-fn the_outbox_is_kept_until_every_index_of_the_database_has_saved_it() {
+fn the_feed_keeps_commits_until_every_registered_index_has_saved_them() {
     let temp = Temp::new("two-indexes");
     let db = temp.db();
+    tight_feed(&db);
     let named = |name: &str| {
         let mut c = config(KeywordEngine::Basic, VectorEngine::Exact, Some(temp.0.join(name)));
         c.name = name.to_string();
@@ -198,26 +236,34 @@ fn the_outbox_is_kept_until_every_index_of_the_database_has_saved_it() {
     fill(&db, 0, 10, 1);
     fast.sync(&db).unwrap();
     slow.sync(&db).unwrap();
-    let pending = |db: &Db| db.read().unwrap().events(OUTBOX_STREAM, 0, 100).unwrap().len();
-    assert_eq!(pending(&db), 0, "both have saved the first ten");
+    let names: Vec<String> = db.feed_status().unwrap().unwrap().consumers.into_iter().map(|c| c.name).collect();
+    assert_eq!(names, ["search:fast", "search:slow"]);
 
-    fill(&db, 10, 25, 1);
+    for i in 10..25 {
+        fill(&db, i, i + 1, 1);
+    }
     fast.sync(&db).unwrap();
-    assert_eq!(pending(&db), 15, "the slow index still needs them");
+    db.trim_change_feed().unwrap();
     assert_eq!(keyword_ids(&slow, &db, "uniqd20v1", &Access::all()), Vec::<String>::new());
     let report = slow.sync(&db).unwrap();
     assert_eq!((report.events, report.rebuilt_parts), (15, 0), "the slow index replays; it does not start over");
-    assert_eq!(pending(&db), 0);
     assert_index_matches_db(&fast, &db, "fast");
     assert_index_matches_db(&slow, &db, "slow");
 
-    // With trimming off, the outbox keeps everything.
-    let mut keep = named("keeper");
-    keep.trim_outbox = false;
-    let keeper = SearchIndex::open(&db, keep).unwrap();
-    fill(&db, 25, 30, 1);
-    keeper.sync(&db).unwrap();
-    assert_eq!(pending(&db), 5);
+    // An index that does not register is not waited for.
+    let mut loose = named("loose");
+    loose.feed_consumer = false;
+    let loose = SearchIndex::open(&db, loose).unwrap();
+    loose.sync(&db).unwrap();
+    for i in 25..30 {
+        fill(&db, i, i + 1, 1);
+    }
+    fast.sync(&db).unwrap();
+    slow.sync(&db).unwrap();
+    db.trim_change_feed().unwrap();
+    let report = loose.sync(&db).unwrap();
+    assert_eq!(report.rebuilt_parts, 2, "the loose index fell behind the trimmed feed");
+    assert_index_matches_db(&loose, &db, "loose");
 }
 
 // ---------------------------------------------------------------------------
@@ -402,7 +448,7 @@ fn kill_child() {
     let (cfg, encrypted) = kill_config(&dir, &mode);
     let db = open_durable_db(&dir.join("data.drip"), encrypted);
     let index = SearchIndex::open(&db, cfg).unwrap();
-    let mut n = db.read().unwrap().stream_head(OUTBOX_STREAM).unwrap() * 1000;
+    let mut n = db.read().unwrap().feed_head().unwrap().seq * 1000;
     let mut seed = 0x2545_F491_4F6C_DD1Du64 ^ n ^ u64::from(std::process::id());
     let mut next = |below: u64| {
         seed ^= seed << 13;

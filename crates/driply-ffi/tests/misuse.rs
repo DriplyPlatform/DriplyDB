@@ -42,6 +42,12 @@ fn every_data_call(handle: u64) -> Vec<(&'static str, i32)> {
             ("index_list", driply_index_list(handle, c, &mut buf)),
             ("index_verify", driply_index_verify(handle, NONE, &mut buf)),
             ("explain", driply_explain(handle, s("from c | count"), NONE, NONE, &mut buf)),
+            ("document_put", driply_document_put(handle, c, s(r#"{"id":"d","text":"t"}"#), &mut n)),
+            ("document_get", driply_document_get(handle, c, id, &mut buf, &mut found)),
+            ("document_delete", driply_document_delete(handle, c, id, &mut flag)),
+            ("memory_put_embedded", driply_memory_put_embedded(handle, record, s("[1.0]"), &mut n)),
+            ("memory_recall_with", driply_memory_recall_with(handle, 0, s(r#"{"scope":"s"}"#), &mut buf)),
+            ("memory_context", driply_memory_context(handle, 0, s(r#"{"scope":"s","budget_tokens":5}"#), &mut buf)),
         ]
     };
     assert!(buf.ptr.is_null(), "a failed call must not hand out a buffer");
@@ -66,6 +72,7 @@ fn database_only_calls(handle: u64, tmp: &Tmp) -> Vec<(&'static str, i32)> {
             ("index_drop", driply_index_drop(handle, s("c"), s("i"), &mut flag)),
             ("import", driply_import(handle, s(&import), None, std::ptr::null_mut(), &mut buf)),
             ("import_dry_run", driply_import_dry_run(handle, s(&import), &mut buf)),
+            ("search_open", driply_search_open(handle, s(r#"{"collections":["c"]}"#), &mut txn)),
             ("close", driply_close(handle)),
         ]
     };
@@ -498,4 +505,242 @@ fn an_import_behind_a_forgotten_transaction_waits_for_its_timeout_not_forever() 
     expect_err(driply_txn_commit(txn), DRIPLY_CANCELLED);
     assert!(get(db, "c", "from_txn").is_none() && get(db, "c", "x").is_some());
     ok(driply_close(db));
+}
+
+// ---------------------------------------------------------------------------
+// Search, documents and fused memory recall (ABI minor version 2)
+// ---------------------------------------------------------------------------
+
+/// Every function that takes a search index handle.
+fn every_search_call(handle: u64) -> Vec<(&'static str, i32)> {
+    let mut buf = empty_buf();
+    // SAFETY: every pointer is valid for the length of its call.
+    let codes = unsafe {
+        vec![
+            ("search_sync", driply_search_sync(handle, &mut buf)),
+            ("search_rebuild", driply_search_rebuild(handle, &mut buf)),
+            ("search_status", driply_search_status(handle, &mut buf)),
+            ("search_flush", driply_search_flush(handle)),
+            ("search", driply_search(handle, 0, s(r#"{"text":"x"}"#), &mut buf)),
+            ("search_close", driply_search_close(handle)),
+        ]
+    };
+    assert!(buf.ptr.is_null(), "a failed call must not hand out a buffer");
+    codes
+}
+
+#[track_caller]
+fn search_open(db: u64, config: &str) -> u64 {
+    let mut index = 0;
+    // SAFETY: valid pointers.
+    ok(unsafe { driply_search_open(db, s(config), &mut index) });
+    assert_ne!(index, 0);
+    index
+}
+
+#[test]
+fn search_handles_zero_unknown_closed_and_of_the_wrong_kind_are_errors() {
+    let tmp = Tmp::new("search-handles");
+    for (handle, why) in [(0, "handle 0"), (u64::MAX, "a made-up handle")] {
+        all_invalid(every_search_call(handle), why);
+    }
+    let db = open(&tmp.file("a.drip"));
+    let txn = begin(db);
+    // A database or transaction handle where a search index is required.
+    all_invalid(every_search_call(db), "a database handle");
+    assert!(last_error().1.contains("is a database"), "{}", last_error().1);
+    all_invalid(every_search_call(txn), "a transaction handle");
+    ok(driply_txn_abort(txn));
+
+    // A search index handle where a database or transaction is required.
+    let index = search_open(db, r#"{"collections":["c"]}"#);
+    all_invalid(every_data_call(index), "a search index handle");
+    assert!(last_error().1.contains("is a search index"), "{}", last_error().1);
+    all_invalid(database_only_calls(index, &tmp), "a search index handle");
+
+    // Closed: every call fails, closing twice too.
+    ok(driply_search_close(index));
+    all_invalid(every_search_call(index), "a closed search index handle");
+
+    // An index whose database was closed reports that instead of crashing.
+    let index = search_open(db, r#"{"collections":["c"]}"#);
+    ok(driply_close(db));
+    let mut buf = empty_buf();
+    // SAFETY: valid pointers.
+    let message = expect_err(unsafe { driply_search_sync(index, &mut buf) }, DRIPLY_INVALID_INPUT);
+    assert!(message.contains("closed"), "{message}");
+    expect_err(unsafe { driply_search(index, 0, s(r#"{"text":"x"}"#), &mut buf) }, DRIPLY_INVALID_INPUT);
+    ok(driply_search_close(index));
+}
+
+#[test]
+fn search_open_refuses_bad_configurations_and_bad_pointers() {
+    let tmp = Tmp::new("search-open");
+    let db = open(&tmp.file("a.drip"));
+    let mut index = 9u64;
+    let bad_utf8 = b(&[b'{', 0xFF, b'}']);
+    // SAFETY: valid buffers; contents or null outputs are what is wrong.
+    unsafe {
+        let code = driply_search_open(db, s(r#"{"collections":["c"]}"#), std::ptr::null_mut());
+        assert!(expect_err(code, DRIPLY_INVALID_INPUT).contains("out_index"));
+        expect_err(driply_search_open(db, NONE, &mut index), DRIPLY_INVALID_INPUT);
+        assert_eq!(index, 0, "the output handle is 0 after an error");
+        expect_err(driply_search_open(db, bad_utf8, &mut index), DRIPLY_INVALID_INPUT);
+        for config in [
+            "",
+            "[]",
+            "{",
+            "{}",
+            r#"{"collections":[]}"#,
+            r#"{"collections":"c"}"#,
+            r#"{"collections":["c"],"colour":1}"#,
+            r#"{"collections":["bad name"]}"#,
+            r#"{"collections":["_search_meta"]}"#,
+            r#"{"collections":["c"],"keyword":"tantivy"}"#,
+            r#"{"collections":["c"],"keyword":"none"}"#,
+            r#"{"collections":["c"],"vector":{"model":"m"}}"#,
+            r#"{"collections":["c"],"vector":{"model":"m","dimensions":0}}"#,
+            r#"{"collections":["c"],"vector":{"model":"","dimensions":3}}"#,
+            r#"{"collections":["c"],"vector":{"model":"m","dimensions":3,"engine":"usearch"}}"#,
+            r#"{"memory":{"model":"m","dimensions":3},"collections":["c"]}"#,
+            r#"{"memory":{"model":"m","dimensions":3},"keyword":"basic"}"#,
+            r#"{"memory":{"dimensions":3}}"#,
+            r#"{"collections":["c"],"batch_size":0}"#,
+            r#"{"collections":["c"],"name":""}"#,
+        ] {
+            let code = driply_search_open(db, s(config), &mut index);
+            assert_eq!(code, DRIPLY_INVALID_INPUT, "{config} returned {}", name_of(code));
+            assert_eq!(index, 0);
+        }
+        // An index may not turn the change feed on when told not to.
+        let code = driply_search_open(db, s(r#"{"collections":["c"],"enable_change_feed":false}"#), &mut index);
+        assert!(expect_err(code, DRIPLY_INVALID_INPUT).contains("change feed"));
+    }
+    ok(driply_close(db));
+}
+
+#[test]
+fn search_documents_and_fused_recall_refuse_bad_arguments() {
+    let tmp = Tmp::new("search-args");
+    let db = open(&tmp.file("a.drip"));
+    let other = open(&tmp.file("b.drip"));
+    let docs = search_open(db, r#"{"collections":["docs"],"vector":{"model":"m","dimensions":3}}"#);
+    let memory = search_open(db, r#"{"memory":{"model":"m","dimensions":3}}"#);
+    let foreign = search_open(other, r#"{"memory":{"model":"m","dimensions":3}}"#);
+    let (mut buf, mut found, mut n) = (empty_buf(), 0, 0u64);
+    let bad_utf8 = b(&[b'{', 0xFF, b'}']);
+    let record =
+        r#"{"memory_id":"m","owner_id":"o","scope":"s","kind":"working","content":"c","embedding_model_id":"m"}"#;
+    // SAFETY: valid buffers; contents or null outputs are what is wrong.
+    unsafe {
+        // driply_search
+        expect_err(driply_search(docs, 0, s(r#"{"text":"x"}"#), NULL_BUF), DRIPLY_INVALID_INPUT);
+        expect_err(driply_search(docs, 0, NONE, &mut buf), DRIPLY_INVALID_INPUT);
+        expect_err(driply_search(docs, 0, bad_utf8, &mut buf), DRIPLY_INVALID_INPUT);
+        for request in [
+            "{}",
+            "[1]",
+            r#"{"text":"x","colour":1}"#,
+            r#"{"vector":["a","b","c"]}"#,
+            r#"{"vector":[1,2]}"#,
+            r#"{"vector":[1e300,0,0]}"#,
+            r#"{"text":"x","access":{"principals":"alice"}}"#,
+            r#"{"text":"x","collections":["notindexed"]}"#,
+            r#"{"text":"x","limit":-1}"#,
+        ] {
+            let code = driply_search(docs, 0, s(request), &mut buf);
+            assert_eq!(code, DRIPLY_INVALID_INPUT, "{request} returned {}", name_of(code));
+        }
+        let txn = begin(db);
+        let message =
+            expect_err(driply_search(docs, txn, s(r#"{"text":"x","strict":true}"#), &mut buf), DRIPLY_INVALID_INPUT);
+        assert!(message.contains("strict"), "{message}");
+        ok(driply_txn_abort(txn));
+        let message = expect_err(driply_search(docs, other, s(r#"{"text":"x"}"#), &mut buf), DRIPLY_INVALID_INPUT);
+        assert!(message.contains("another database"), "{message}");
+        expect_err(driply_search(docs, docs, s(r#"{"text":"x"}"#), &mut buf), DRIPLY_INVALID_INPUT);
+
+        // Documents
+        expect_err(driply_document_put(db, NONE, s(r#"{"id":"d"}"#), &mut n), DRIPLY_INVALID_INPUT);
+        expect_err(driply_document_put(db, s("docs"), NONE, &mut n), DRIPLY_INVALID_INPUT);
+        expect_err(driply_document_put(db, s("docs"), bad_utf8, &mut n), DRIPLY_INVALID_INPUT);
+        expect_err(driply_document_put(db, bad_utf8, s(r#"{"id":"d"}"#), &mut n), DRIPLY_INVALID_INPUT);
+        for doc in [
+            "{}",
+            r#"{"id":""}"#,
+            r#"{"id":"d","colour":1}"#,
+            r#"{"id":"d","text":"abc","chunks":[{"start":0,"end":3,"vector":[1,0,0]}]}"#,
+            r#"{"id":"d","text":"abc","model":"m","chunks":[{"start":0,"end":9,"vector":[1,0,0]}]}"#,
+            r#"{"id":"d","text":"abc","model":"m","chunks":[{"start":0,"end":3,"vector":[]}]}"#,
+            r#"{"id":"d","text":"abc","model":"m","chunks":[{"start":0,"end":3}]}"#,
+            r#"{"id":"d","text":"abc","model":"m","chunks":[[0,3]]}"#,
+            r#"{"id":"d","acl":"*"}"#,
+        ] {
+            let code = driply_document_put(db, s("docs"), s(doc), &mut n);
+            assert_eq!(code, DRIPLY_INVALID_INPUT, "{doc} returned {}", name_of(code));
+        }
+        expect_err(driply_document_put(db, s("_search_meta"), s(r#"{"id":"d"}"#), &mut n), DRIPLY_INVALID_INPUT);
+        expect_err(driply_document_get(db, s("docs"), s("d"), NULL_BUF, &mut found), DRIPLY_INVALID_INPUT);
+        expect_err(driply_document_get(db, s("docs"), s("d"), &mut buf, NULL_I32), DRIPLY_INVALID_INPUT);
+        expect_err(driply_document_get(db, s("docs"), NONE, &mut buf, &mut found), DRIPLY_INVALID_INPUT);
+        expect_err(driply_document_delete(db, s("docs"), bad_utf8, NULL_I32), DRIPLY_INVALID_INPUT);
+        expect_err(driply_document_delete(db, s("_search_outbox"), s("d"), NULL_I32), DRIPLY_INVALID_INPUT);
+        // A record that is not a document is reported as such, not returned.
+        put(db, "docs", "raw", "1");
+        expect_err(driply_document_get(db, s("docs"), s("raw"), &mut buf, &mut found), DRIPLY_CORRUPTION);
+
+        // Embedded memories
+        expect_err(driply_memory_put_embedded(db, NONE, s("[1]"), &mut n), DRIPLY_INVALID_INPUT);
+        expect_err(driply_memory_put_embedded(db, s(record), NONE, &mut n), DRIPLY_INVALID_INPUT);
+        expect_err(driply_memory_put_embedded(db, s(record), bad_utf8, &mut n), DRIPLY_INVALID_INPUT);
+        for embedding in ["", "{}", "[]", r#"["x"]"#, "[1e300]", "1"] {
+            let code = driply_memory_put_embedded(db, s(record), s(embedding), &mut n);
+            assert_eq!(code, DRIPLY_INVALID_INPUT, "{embedding} returned {}", name_of(code));
+        }
+        let no_model = r#"{"memory_id":"m","owner_id":"o","scope":"s","kind":"working","content":"c"}"#;
+        expect_err(driply_memory_put_embedded(db, s(no_model), s("[1,0,0]"), &mut n), DRIPLY_INVALID_INPUT);
+
+        // Fused recall and context
+        for (index, request) in [
+            (0, "{}"),
+            (0, r#"{"query":"x"}"#),
+            (0, r#"{"scope":"s","vector":[1,0,0]}"#),
+            (memory, r#"{"scope":"s"}"#),
+            (memory, r#"{"scope":"s","vector":[1,0]}"#),
+            (docs, r#"{"scope":"s","vector":[1,0,0]}"#),
+            (foreign, r#"{"scope":"s","vector":[1,0,0]}"#),
+            (db, r#"{"scope":"s","vector":[1,0,0]}"#),
+            (memory, r#"{"scope":"s","vector":[1,0,0],"colour":1}"#),
+            (0, r#"{"scope":"s","recent":-1}"#),
+        ] {
+            let code = driply_memory_recall_with(db, index, s(request), &mut buf);
+            assert_eq!(code, DRIPLY_INVALID_INPUT, "recall {index} {request} returned {}", name_of(code));
+            let with_budget = request.replacen('{', r#"{"budget_tokens":10,"#, 1);
+            let with_budget = with_budget.replace(",}", "}");
+            let code = driply_memory_context(db, index, s(&with_budget), &mut buf);
+            assert_eq!(code, DRIPLY_INVALID_INPUT, "context {index} {with_budget} returned {}", name_of(code));
+        }
+        expect_err(driply_memory_context(db, 0, s(r#"{"scope":"s"}"#), &mut buf), DRIPLY_INVALID_INPUT);
+        expect_err(driply_memory_recall_with(db, 0, s(r#"{"scope":"s"}"#), NULL_BUF), DRIPLY_INVALID_INPUT);
+        expect_err(
+            driply_memory_context(db, 0, s(r#"{"scope":"s","budget_tokens":1}"#), NULL_BUF),
+            DRIPLY_INVALID_INPUT,
+        );
+        expect_err(driply_memory_recall_with(db, 0, NONE, &mut buf), DRIPLY_INVALID_INPUT);
+        expect_err(driply_memory_context(db, 0, bad_utf8, &mut buf), DRIPLY_INVALID_INPUT);
+    }
+    assert!(buf.ptr.is_null());
+    // Nothing above stored a document or a memory.
+    let mut buf = empty_buf();
+    let mut found = 0;
+    // SAFETY: valid pointers.
+    ok(unsafe { driply_memory_get(db, s("m"), &mut buf, &mut found) });
+    assert_eq!(found, 0);
+    ok(unsafe { driply_document_get(db, s("docs"), s("d"), &mut buf, &mut found) });
+    assert_eq!(found, 0);
+    for h in [docs, memory, foreign] {
+        ok(driply_search_close(h));
+    }
+    ok(driply_close(db));
+    ok(driply_close(other));
 }

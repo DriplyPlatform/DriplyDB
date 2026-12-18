@@ -21,6 +21,7 @@ use crate::admin;
 use crate::error::{code_name, Fail};
 use crate::json::parse_value;
 use crate::ops::{self, BackupKey, Target};
+use crate::search;
 use crate::txn::Out;
 use driply_core::{KeySource, Secret};
 use driply_types::Value;
@@ -1066,6 +1067,288 @@ pub unsafe extern "C" fn driply_import_dry_run(
             unsafe { out_json.write(lend(data)) };
         }
         imported.result
+    })
+}
+
+// --- search (ABI minor version 2) ----------------------------------------------
+
+/// Open a search index over the database `db` and write its handle to `out_index`.
+/// `config_json` is either, for documents, `{"collections": [...], "keyword":
+/// "basic" | "none", "vector": {"model", "dimensions"}}` (keyword defaults to
+/// "basic"; vector is optional) or, for memories, `{"memory": {"model",
+/// "dimensions"}}`. Both take `name` (default "default", or "memory"), `dir` (keep
+/// the index there; without it the index lives in memory and is refilled at every
+/// open; on an encrypted database only sealed snapshots are written),
+/// `feed_consumer` (default true), `enable_change_feed` (default true) and
+/// `batch_size`.
+///
+/// The index follows the database's change feed. If the feed is off it is turned
+/// on, which marks the file so that builds without the change feed refuse it; with
+/// `"enable_change_feed": false` the call fails instead. Opening does not fill the
+/// index: call `driply_search_sync`. Close the handle with `driply_search_close`.
+/// The caller supplies every embedding; Driply runs no model.
+#[no_mangle]
+pub unsafe extern "C" fn driply_search_open(
+    db: DriplyHandle,
+    config_json: DriplyStr,
+    out_index: *mut DriplyHandle,
+) -> i32 {
+    call(|| {
+        unsafe { init(out_index, 0, "out_index") }?;
+        let config = unsafe { text(config_json, "config_json") }?;
+        let handle = search::search_open(db, config)?;
+        // SAFETY: checked by `init` above.
+        unsafe { out_index.write(handle) };
+        Ok(())
+    })
+}
+
+/// Close a search index handle. Nothing is saved: call `driply_search_flush` first
+/// if the index (opened with a `dir`) should not replay changes at the next open.
+/// Calls already running with the handle finish first.
+#[no_mangle]
+pub extern "C" fn driply_search_close(index: DriplyHandle) -> i32 {
+    call(|| search::search_close(index))
+}
+
+/// Save the index to its folder now (a sync saves only every so many changes or
+/// seconds) and tell the change feed how far it got, so the feed may drop older
+/// commits. An index without a `dir` keeps nothing on disk; this then only
+/// acknowledges.
+#[no_mangle]
+pub extern "C" fn driply_search_flush(index: DriplyHandle) -> i32 {
+    call(|| search::search_flush(index))
+}
+
+/// Apply every committed change the index has not seen yet (refilling it from the
+/// records when it cannot continue: new, damaged, behind a trimmed feed, or ahead of
+/// a restored database). `out_json` (may be null) receives `{"events", "upserts",
+/// "deletes", "skipped", "rebuilt_parts", "lag": {"events_behind", "rebuilding",
+/// "caught_up"}}`.
+#[no_mangle]
+pub unsafe extern "C" fn driply_search_sync(index: DriplyHandle, out_json: *mut DriplyBuf) -> i32 {
+    call(|| {
+        if !out_json.is_null() {
+            unsafe { init(out_json, EMPTY, "out_json") }?;
+        }
+        let data = search::search_sync(index, false)?;
+        if !out_json.is_null() {
+            // SAFETY: not null, checked by `init` above.
+            unsafe { out_json.write(lend(data)) };
+        }
+        Ok(())
+    })
+}
+
+/// Throw the index contents away and refill them from the records, then sync.
+/// `out_json` (may be null) as for `driply_search_sync`.
+#[no_mangle]
+pub unsafe extern "C" fn driply_search_rebuild(index: DriplyHandle, out_json: *mut DriplyBuf) -> i32 {
+    call(|| {
+        if !out_json.is_null() {
+            unsafe { init(out_json, EMPTY, "out_json") }?;
+        }
+        let data = search::search_sync(index, true)?;
+        if !out_json.is_null() {
+            // SAFETY: not null, checked by `init` above.
+            unsafe { out_json.write(lend(data)) };
+        }
+        Ok(())
+    })
+}
+
+/// Where the index stands: `{"name", "head", "storage": "memory" | "plain" |
+/// "sealed", "lag", "keyword": {"engine", "searchable", "durable", "docs",
+/// "entries", "disk_bytes"} | null, "vector": ... | null}`. `searchable` and
+/// `durable` are change feed commit numbers, or "rebuilding".
+#[no_mangle]
+pub unsafe extern "C" fn driply_search_status(index: DriplyHandle, out_json: *mut DriplyBuf) -> i32 {
+    call(|| {
+        unsafe { init(out_json, EMPTY, "out_json") }?;
+        let data = search::search_status(index)?;
+        // SAFETY: checked by `init` above.
+        unsafe { out_json.write(lend(data)) };
+        Ok(())
+    })
+}
+
+/// Search. `request_json`: `{"text", "vector": [numbers], "limit" (default 10),
+/// "collections", "strict", "oversample", "access": {"principals": [...],
+/// "collections": [...]}}`; `text`, `vector` or both (fused by rank). Without
+/// `access` the caller may read everything. `target` is 0 (search the index's
+/// database as it is now; `strict` catches the index up first) or a database or
+/// transaction handle of the same database (every hit is then re-checked inside
+/// that transaction; `strict` is refused there).
+///
+/// `out_json`: `{"hits": [{"collection", "id", "score", "keyword_rank",
+/// "vector_rank", "chunk", "document"}], "lag", "diagnostics"}`. Every hit was read
+/// back from the database and permitted by `access`; `document` is as stored now,
+/// without chunk vectors. `diagnostics` counts candidates the caller was NOT given;
+/// do not pass it on to an end user.
+#[no_mangle]
+pub unsafe extern "C" fn driply_search(
+    index: DriplyHandle,
+    target: DriplyHandle,
+    request_json: DriplyStr,
+    out_json: *mut DriplyBuf,
+) -> i32 {
+    call(|| {
+        unsafe { init(out_json, EMPTY, "out_json") }?;
+        let request = unsafe { text(request_json, "request_json") }?;
+        let data = search::search(index, target, request)?;
+        // SAFETY: checked by `init` above.
+        unsafe { out_json.write(lend(data)) };
+        Ok(())
+    })
+}
+
+/// Store or replace a search document in `collection` (any name not starting with
+/// `_search`). `document_json`: `{"id", "text", "acl": [principals; "*" for anyone
+/// who may read the collection], "uri", "hash", "lang", "text_ref", "fetched_at",
+/// "model", "chunks": [{"start", "end", "vector": [numbers]}], "meta"}`; chunk
+/// offsets are bytes of `text`; `model` is required with chunks. Writes the
+/// document's revision (a fingerprint of its indexed content) to `out_revision`
+/// (which may be null). Search indexes pick the write up from the change feed.
+#[no_mangle]
+pub unsafe extern "C" fn driply_document_put(
+    target: DriplyHandle,
+    collection: DriplyStr,
+    document_json: DriplyStr,
+    out_revision: *mut u64,
+) -> i32 {
+    call(|| {
+        let collection = unsafe { owned(collection, "collection") }?;
+        let doc = unsafe { text(document_json, "document_json") }?;
+        let revision = search::document_put(&Target::of(target)?, collection, doc)?;
+        if !out_revision.is_null() {
+            // SAFETY: not null; the caller promises it is writable.
+            unsafe { out_revision.write(revision) };
+        }
+        Ok(())
+    })
+}
+
+/// Read a search document, in the shape `driply_document_put` takes plus
+/// `revision`, chunk vectors included. `out_found` is 0 and `out_json` empty when
+/// there is none; a record that is not a document is `DRIPLY_CORRUPTION`.
+#[no_mangle]
+pub unsafe extern "C" fn driply_document_get(
+    target: DriplyHandle,
+    collection: DriplyStr,
+    id: DriplyStr,
+    out_json: *mut DriplyBuf,
+    out_found: *mut i32,
+) -> i32 {
+    call(|| {
+        unsafe { init(out_json, EMPTY, "out_json") }?;
+        unsafe { init(out_found, 0, "out_found") }?;
+        let collection = unsafe { owned(collection, "collection") }?;
+        let id = unsafe { owned(id, "id") }?;
+        let out = search::document_get(&Target::of(target)?, collection, id)?;
+        unsafe { give(out, out_json, out_found) };
+        Ok(())
+    })
+}
+
+/// Delete a search document. Writes 1 to `out_existed` (which may be null) if it
+/// existed. No search returns it after the delete commits, whether or not an index
+/// has caught up.
+#[no_mangle]
+pub unsafe extern "C" fn driply_document_delete(
+    target: DriplyHandle,
+    collection: DriplyStr,
+    id: DriplyStr,
+    out_existed: *mut i32,
+) -> i32 {
+    call(|| {
+        let collection = unsafe { owned(collection, "collection") }?;
+        let id = unsafe { owned(id, "id") }?;
+        let existed = search::document_delete(&Target::of(target)?, collection, id)?;
+        if !out_existed.is_null() {
+            // SAFETY: not null; the caller promises it is writable.
+            unsafe { out_existed.write(i32::from(existed)) };
+        }
+        Ok(())
+    })
+}
+
+/// Store or replace a memory together with its embedding (`embedding_json`: a list
+/// of finite numbers made by the model named in the record's `embedding_model_id`,
+/// which is required). `record_json` as for `driply_memory_put`. A memory search
+/// index (`{"memory": ...}` in `driply_search_open`) of that model picks it up.
+/// Writes the new version to `out_version` (which may be null).
+#[no_mangle]
+pub unsafe extern "C" fn driply_memory_put_embedded(
+    target: DriplyHandle,
+    record_json: DriplyStr,
+    embedding_json: DriplyStr,
+    out_version: *mut u64,
+) -> i32 {
+    call(|| {
+        let record = unsafe { text(record_json, "record_json") }?;
+        let embedding = unsafe { text(embedding_json, "embedding_json") }?;
+        let version = search::memory_put_embedded(&Target::of(target)?, record, embedding)?;
+        if !out_version.is_null() {
+            // SAFETY: not null; the caller promises it is writable.
+            unsafe { out_version.write(version) };
+        }
+        Ok(())
+    })
+}
+
+/// Recall memories from several candidate sources, fused by rank:
+/// `request_json` = `{"query", "scope", "limit" (default 10), "now_ms" (0 or absent:
+/// the system clock), "vector": [numbers], "recent": n}`. `query` matches words;
+/// `vector` (with `index`, a memory search index of the same database) finds
+/// memories by meaning; `recent` adds the n most recently observed memories of the
+/// scope. `index` is 0 when no vector is given. With neither `vector` nor `recent`
+/// this is `driply_memory_recall`.
+///
+/// `out_json`: as for `driply_memory_recall`, plus `"ranks": [{"keyword",
+/// "vector", "recent"}]` (one per hit) and `"index_lag"`. Only live memories of
+/// `scope` are returned, each read in `target`.
+#[no_mangle]
+pub unsafe extern "C" fn driply_memory_recall_with(
+    target: DriplyHandle,
+    index: DriplyHandle,
+    request_json: DriplyStr,
+    out_json: *mut DriplyBuf,
+) -> i32 {
+    call(|| {
+        unsafe { init(out_json, EMPTY, "out_json") }?;
+        let request = unsafe { text(request_json, "request_json") }?;
+        let out = search::memory_recall_with(&Target::of(target)?, index, request)?;
+        unsafe { give(out, out_json, std::ptr::null_mut()) };
+        Ok(())
+    })
+}
+
+/// Build a context block for a prompt (DRIP-005): recall as
+/// `driply_memory_recall_with` does, drop duplicate content, fill `budget_tokens`
+/// in rank order. `request_json` = `{"query", "scope", "budget_tokens",
+/// "max_items" (default 50), "now_ms", "vector", "recent"}`; `index` as for
+/// `driply_memory_recall_with`.
+///
+/// `out_json`: `{"items": [{"memory_id", "content", "truncated",
+/// "estimated_tokens", "score", "kind", "source_refs", "confidence",
+/// "verification_status", "observed_at"}], "budget_tokens",
+/// "estimated_tokens_used", "tokens_are_estimates", "omitted_for_budget",
+/// "duplicates_removed", "scan_truncated", "index_lag"}`. Token counts are
+/// estimates (four characters per token), not a model's tokenizer. Content is
+/// returned as stored data; nothing in it is interpreted.
+#[no_mangle]
+pub unsafe extern "C" fn driply_memory_context(
+    target: DriplyHandle,
+    index: DriplyHandle,
+    request_json: DriplyStr,
+    out_json: *mut DriplyBuf,
+) -> i32 {
+    call(|| {
+        unsafe { init(out_json, EMPTY, "out_json") }?;
+        let request = unsafe { text(request_json, "request_json") }?;
+        let out = search::memory_context(&Target::of(target)?, index, request)?;
+        unsafe { give(out, out_json, std::ptr::null_mut()) };
+        Ok(())
     })
 }
 

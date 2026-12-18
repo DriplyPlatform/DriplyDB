@@ -2,10 +2,10 @@
 
 mod common;
 use common::*;
-use driply_core::{Db, Read, StreamRead, Value};
+use driply_core::{Db, FeedRead, FeedRetention, Read, StreamRead, Value};
 use driply_search::{
-    delete_document, get_document, put_document, Access, Document, KeywordEngine, SearchConfig, SearchIndex,
-    SearchRequest, VectorEngine, Watermark, Worker, OUTBOX_STREAM,
+    content_revision, delete_document, get_document, put_document, Access, Document, KeywordEngine, SearchConfig,
+    SearchIndex, SearchRequest, VectorEngine, Worker, OUTBOX_STREAM,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,8 +28,9 @@ fn the_index_follows_inserts_updates_and_deletes() {
         for i in 0..30 {
             put(db, &doc(&format!("d{i}"), &unique_text(&format!("d{i}"), 1), &["*"]));
         }
+        // A new index is filled from the records once, then follows the feed.
         let report = index.sync(db).unwrap();
-        assert_eq!((report.events, report.upserts, report.deletes, report.rebuilt_parts), (30, 30, 0, 0), "{label}");
+        assert_eq!((report.events, report.upserts, report.deletes, report.rebuilt_parts), (0, 30, 0, 2), "{label}");
         assert_index_matches_db(&index, db, label);
 
         // Update ten, delete ten, add five, all before the next sync.
@@ -158,12 +159,13 @@ fn lag_is_reported_and_strict_search_catches_up_first() {
 
         let behind = index.search(db, &SearchRequest::keyword("pears", 5), &Access::all()).unwrap();
         assert!(behind.hits.is_empty(), "{label}: not indexed yet");
-        assert_eq!(behind.lag.events_behind, 2, "{label}");
-        assert_eq!(behind.lag.oldest_pending_ms, Some(5_000), "{label}");
+        assert_eq!(behind.lag.events_behind, 2, "{label}: two commits behind");
+        assert_eq!(behind.lag.oldest_pending_ms, None, "{label}: feed commits carry no time");
         assert!(!behind.lag.rebuilding && !behind.lag.is_caught_up(), "{label}");
         let status = index.status(db).unwrap();
-        assert_eq!((status.head, status.lag.events_behind), (3, 2), "{label}");
-        assert_eq!(status.keyword.unwrap().searchable, Watermark::At(1), "{label}");
+        assert_eq!(status.head, db.read().unwrap().feed_head().unwrap().seq, "{label}");
+        assert_eq!(status.lag.events_behind, 2, "{label}");
+        assert_eq!(status.keyword.unwrap().searchable.seq(), Some(status.head - 2), "{label}");
 
         let strict = index.search(db, &SearchRequest::keyword("pears", 5).strict(), &Access::all()).unwrap();
         assert_eq!(strict.hits.len(), 1, "{label}");
@@ -172,31 +174,39 @@ fn lag_is_reported_and_strict_search_catches_up_first() {
 }
 
 #[test]
-fn a_document_and_its_outbox_event_commit_together_or_not_at_all() {
+fn a_document_commits_with_its_transaction_and_revisions_follow_content() {
     let temp = Temp::new("atomic");
     let db = temp.db();
-    // A transaction that is dropped leaves neither the record nor the event.
+    let index = SearchIndex::open(&db, config(KeywordEngine::Basic, VectorEngine::Exact, None)).unwrap();
+    index.sync(&db).unwrap();
+    // A transaction that is dropped leaves neither the record nor a feed entry.
+    let head = db.read().unwrap().feed_head().unwrap();
     {
         let mut tx = db.write().unwrap();
         put_document(&mut tx, COLLECTION, &doc("x", "never committed", &["*"]), 1).unwrap();
         assert!(get_document(&tx, COLLECTION, "x").unwrap().is_some(), "visible inside its own transaction");
     }
     assert!(db.get(COLLECTION, "x").unwrap().is_none());
-    assert_eq!(db.read().unwrap().stream_head(OUTBOX_STREAM).unwrap(), 0);
+    assert_eq!(db.read().unwrap().feed_head().unwrap(), head);
+    assert!(index.sync(&db).unwrap().lag.is_caught_up());
 
-    // Revisions are the outbox sequence numbers: they grow across documents, and a
-    // deleted and recreated document does not repeat one.
+    // Revisions are content fingerprints: the same content has the same revision,
+    // other text, ACL or vectors another one, also after a delete and re-create.
     let r1 = put(&db, &doc("x", "one", &["*"]));
     let r2 = put(&db, &doc("y", "two", &["*"]));
+    assert_ne!(r1, r2);
+    assert_eq!(r1, content_revision(&doc("x", "one", &["*"])));
+    assert_ne!(r1, content_revision(&doc("x", "one", &["alice"])), "the ACL is part of it");
     assert!(remove(&db, "x"));
-    assert!(!remove(&db, "x"), "deleting what is not there writes no event");
+    assert!(!remove(&db, "x"));
     let r4 = put(&db, &doc("x", "one again", &["*"]));
-    assert_eq!((r1, r2, r4), (1, 2, 4));
-    assert_eq!(db.read().unwrap().stream_head(OUTBOX_STREAM).unwrap(), 4);
-    assert_eq!(get_document(&db.read().unwrap(), COLLECTION, "x").unwrap().unwrap().revision, 4);
+    assert_ne!(r4, r1);
+    assert_eq!(get_document(&db.read().unwrap(), COLLECTION, "x").unwrap().unwrap().revision, r4);
+    // Nothing writes the old outbox stream.
+    assert_eq!(db.read().unwrap().stream_head(OUTBOX_STREAM).unwrap(), 0);
 
     // Refused input changes nothing.
-    let head = db.read().unwrap().stream_head(OUTBOX_STREAM).unwrap();
+    let head = db.read().unwrap().feed_head().unwrap();
     let mut bad = doc("z", "text", &["*"]);
     bad.chunks[0].vector[0] = f32::NAN;
     assert_eq!(db.update(|tx| put_document(tx, COLLECTION, &bad, 1)).unwrap_err().code(), "invalid_input");
@@ -205,14 +215,83 @@ fn a_document_and_its_outbox_event_commit_together_or_not_at_all() {
     assert!(db.update(|tx| put_document(tx, COLLECTION, &no_model, 1)).is_err());
     assert!(db.update(|tx| put_document(tx, "_search_meta", &Document::new("z", "t"), 1)).is_err());
     assert!(db.update(|tx| delete_document(tx, "_search_outbox", "z", 1)).is_err());
-    assert_eq!(db.read().unwrap().stream_head(OUTBOX_STREAM).unwrap(), head);
+    assert_eq!(db.read().unwrap().feed_head().unwrap(), head);
+}
+
+#[test]
+fn records_written_with_a_plain_put_are_indexed_through_the_change_feed() {
+    each_engine("plain-put", |_, db, index, label| {
+        index.sync(db).unwrap();
+        // A document-shaped value written past put_document (no "rev" field at all).
+        put(db, &doc("raw", "uniqrawv1 written with a plain put", &["*"]));
+        let mut value = db.get(COLLECTION, "raw").unwrap().unwrap().value;
+        if let Value::Map(m) = &mut value {
+            m.remove("rev");
+        }
+        db.update(|tx| {
+            tx.delete(COLLECTION, "raw")?;
+            tx.put(COLLECTION, "plain", &value).map(|_| ())
+        })
+        .unwrap();
+        let report = index.sync(db).unwrap();
+        assert_eq!((report.upserts, report.deletes, report.rebuilt_parts), (1, 1, 0), "{label}");
+        assert_eq!(keyword_ids(&index, db, "uniqrawv1", &Access::all()), ["plain"], "{label}");
+        let hit = index.search(db, &SearchRequest::keyword("uniqrawv1", 5), &Access::all()).unwrap().hits;
+        assert_eq!(hit[0].document.revision, content_revision(&hit[0].document), "{label}");
+        // A raw delete is applied too.
+        db.update(|tx| tx.delete(COLLECTION, "plain").map(|_| ())).unwrap();
+        index.sync(db).unwrap();
+        assert!(keyword_ids(&index, db, "uniqrawv1", &Access::all()).is_empty(), "{label}");
+        assert_index_matches_db(&index, db, label);
+    });
+}
+
+#[test]
+fn an_old_outbox_is_drained_and_its_index_refilled_once() {
+    let temp = Temp::new("migrate");
+    let db = temp.db();
+    // What the outbox rounds left behind: documents with outbox revisions, and events.
+    db.update(|tx| {
+        for i in 0..5u64 {
+            let id = format!("d{i}");
+            let payload =
+                Value::map([("c", Value::from(COLLECTION)), ("i", Value::from(id.as_str())), ("t", Value::Int(1))]);
+            tx.append(OUTBOX_STREAM, &(i + 1).to_string(), &payload)?;
+            let d = doc(&id, &unique_text(&id, 1), &["*"]);
+            put_document(tx, COLLECTION, &d, 1)?;
+            let mut v = tx.get(COLLECTION, &id)?.unwrap().value;
+            if let Value::Map(m) = &mut v {
+                m.insert("rev".into(), Value::Int(i as i64 + 1));
+            }
+            tx.put(COLLECTION, &id, &v)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(!db.read().unwrap().feed_enabled().unwrap());
+    let index = SearchIndex::open(&db, config(KeywordEngine::Basic, VectorEngine::Exact, None)).unwrap();
+    let r = db.read().unwrap();
+    assert!(r.feed_enabled().unwrap(), "opening an index turns the change feed on");
+    assert!(r.events(OUTBOX_STREAM, 0, 10).unwrap().is_empty(), "the old outbox is drained");
+    drop(r);
+    let report = index.sync(&db).unwrap();
+    assert_eq!((report.rebuilt_parts, report.upserts), (2, 5));
+    assert_index_matches_db(&index, &db, "migrated");
+    // An index that may not turn the feed on refuses a database without one.
+    let other = Temp::new("migrate-off");
+    let plain = other.db();
+    let mut cfg = config(KeywordEngine::Basic, VectorEngine::Exact, None);
+    cfg.enable_change_feed = false;
+    assert_eq!(SearchIndex::open(&plain, cfg.clone()).err().unwrap().code(), "invalid_input");
+    plain.enable_change_feed(FeedRetention::default()).unwrap();
+    assert!(SearchIndex::open(&plain, cfg).is_ok());
 }
 
 #[test]
 fn records_that_are_not_documents_and_foreign_models_are_left_out_without_failing() {
     each_engine("skips", |_, db, index, label| {
         put(db, &doc("good", "a proper document about lighthouses", &["*"]));
-        // Written past the helper: no outbox event, not a document.
+        // Not in the document shape: the feed reports it, the index skips it.
         db.put(COLLECTION, "raw", &Value::map([("title", Value::from("lighthouses but not a document"))])).unwrap();
         // Embedded with another model: searchable by words, not by vector.
         let mut other = Document::new("othermodel", "lighthouses seen through another model").with_acl(["*"]);
@@ -299,7 +378,7 @@ fn the_background_worker_keeps_the_index_current_and_saves_it_on_stop() {
         assert!(worker.passes() > 0 && worker.last_error().is_none(), "{:?}", worker.last_error());
         worker.stop();
         let status = index.status(&db).unwrap();
-        assert_eq!(status.vector.unwrap().durable, Watermark::At(50), "stopping the worker saves the index");
+        assert_eq!(status.vector.unwrap().durable.seq(), Some(status.head), "stopping the worker saves the index");
         drop(index);
         // Reopened from disk: nothing to replay. The built-in keyword index keeps
         // nothing on disk, so with it one part is refilled.

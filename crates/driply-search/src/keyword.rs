@@ -60,7 +60,7 @@ impl BasicKeywordIndex {
                 by_key: HashMap::new(),
                 postings: HashMap::new(),
                 total_len: 0,
-                state: Watermark::At(0),
+                state: Watermark::EMPTY,
             }),
         }
     }

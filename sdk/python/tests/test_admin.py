@@ -25,7 +25,7 @@ def _repo_version() -> str:
 
 
 def test_abi_minor_and_package_version_match_the_library():
-    assert driply.ABI_MINOR == 1
+    assert driply.ABI_MINOR == 2
     major, minor = driply.library_abi()
     assert major == driply.ABI_VERSION and minor >= driply.ABI_MINOR
     # The package version is the library's (and the workspace's) version, the Python way.

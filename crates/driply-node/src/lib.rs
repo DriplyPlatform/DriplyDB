@@ -22,6 +22,7 @@
 mod args;
 mod ops;
 mod runtime;
+mod search;
 mod txn;
 mod wire;
 
@@ -291,6 +292,88 @@ impl NativeDb {
     #[napi(getter)]
     pub fn closed(&self) -> bool {
         self.shared.is_closed()
+    }
+
+    /// Open a search index that follows this database's change feed (and turns the
+    /// feed on). Resolves with a `NativeSearch`, or with an error byte string.
+    #[napi]
+    pub fn open_search<'env>(&self, env: &'env Env, config: Uint8Array) -> napi::Result<Object<'env>> {
+        let (reply, promise) = promise::<Either<NativeSearch, Buffer>>(env)?;
+        let config = config.to_vec();
+        let shared = self.shared.clone();
+        let ticket = match shared.enter() {
+            Ok(ticket) => ticket,
+            Err(fail) => {
+                reply.fail(fail);
+                return Ok(promise);
+            }
+        };
+        spawn_read(Box::new(move || {
+            let _ticket = ticket;
+            let opened = runtime::guarded(|| {
+                let config = search::parse_config(decode_args("search config", &config)?)?;
+                let index = shared.with_db(|db| Ok(driply_search::SearchIndex::open(db, config)?))?;
+                Ok(NativeSearch { shared: shared.clone(), index: Mutex::new(Some(Arc::new(index))) })
+            });
+            match opened {
+                Ok(index) => reply.send(Either::A(index)),
+                Err(fail) => reply.fail(fail),
+            }
+        }));
+        Ok(promise)
+    }
+}
+
+/// An open search index (internal; the SDK's `SearchIndex` class wraps it). Its calls
+/// read committed data on the shared read threads.
+#[napi]
+pub struct NativeSearch {
+    shared: Arc<DbShared>,
+    /// `None` once closed.
+    index: Mutex<Option<Arc<driply_search::SearchIndex>>>,
+}
+
+#[napi]
+impl NativeSearch {
+    /// Run one index operation by name (`sync`, `rebuild`, `status`, `search`,
+    /// `recall`, `context`) with encoded arguments.
+    #[napi]
+    pub fn call<'env>(&self, env: &'env Env, op: String, args: Uint8Array) -> napi::Result<Object<'env>> {
+        let (reply, promise) = promise::<Buffer>(env)?;
+        let args = args.to_vec();
+        let Some(index) = lock(&self.index).clone() else {
+            reply.result(Err(Fail::invalid("the search index is closed")));
+            return Ok(promise);
+        };
+        let shared = self.shared.clone();
+        let ticket = match shared.enter() {
+            Ok(ticket) => ticket,
+            Err(fail) => {
+                reply.result(Err(fail));
+                return Ok(promise);
+            }
+        };
+        spawn_read(Box::new(move || {
+            let _ticket = ticket;
+            reply.result(runtime::guarded(|| {
+                let args = decode_args(&op, &args)?;
+                shared.with_db(|db| search::index_call(&op, db, &index, args))
+            }))
+        }));
+        Ok(promise)
+    }
+
+    /// Close the index. Calls already running finish; later calls are refused. Its
+    /// feed registration stays, so the database keeps what the index has not saved.
+    #[napi]
+    pub fn close(&self) {
+        lock(&self.index).take();
+    }
+
+    /// Whether `close` was called.
+    #[napi(getter)]
+    pub fn closed(&self) -> bool {
+        lock(&self.index).is_none()
     }
 }
 

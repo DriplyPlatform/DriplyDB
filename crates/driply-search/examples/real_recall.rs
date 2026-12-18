@@ -51,7 +51,7 @@ fn fill(part: &dyn IndexPart, corpus: &[Vec<f32>]) {
         let chunks = [Chunk { start: 0, end: 0, vector: v.clone() }];
         part.upsert(&DocInput { collection: "c", id: &id, revision: 1, acl: &acl, text: "", chunks: &chunks }).unwrap();
     }
-    part.commit(Watermark::At(1), false).unwrap();
+    part.commit(Watermark::at(1, 1), false).unwrap();
 }
 
 fn driply_top(index: &dyn VectorIndex, q: &[f32], k: usize) -> Vec<u64> {
@@ -237,7 +237,7 @@ fn main() {
                 .upsert(&DocInput { collection: "c", id: &id, revision: 1, acl: &acl, text: "", chunks: &chunks })
                 .unwrap();
         }
-        grown.commit(Watermark::At(1), false).unwrap();
+        grown.commit(Watermark::at(1, 1), false).unwrap();
         let mut times = Vec::new();
         for q in queries.iter().take(200) {
             let t = Instant::now();

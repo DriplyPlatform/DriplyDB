@@ -11,8 +11,8 @@ use std::ffi::c_void;
 #[test]
 fn the_minor_version_says_these_functions_exist() {
     assert_eq!(driply_abi_version(), 1);
-    assert_eq!(driply_abi_minor(), 1);
-    assert_eq!(DRIPLY_ABI_MINOR, 1);
+    assert_eq!(driply_abi_minor(), 2);
+    assert_eq!(DRIPLY_ABI_MINOR, 2);
 }
 
 fn list(target: u64, collection: Option<&str>) -> Json {

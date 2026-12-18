@@ -16,6 +16,13 @@ export interface NativeDb {
   begin(idleTimeoutMs: number): Promise<NativeTxn | Envelope>;
   close(): Promise<Envelope>;
   readonly closed: boolean;
+  openSearch(config: Uint8Array): Promise<NativeSearch | Envelope>;
+}
+
+export interface NativeSearch {
+  call(op: string, args: Uint8Array): Promise<Envelope>;
+  close(): void;
+  readonly closed: boolean;
 }
 
 export interface NativeTxn {

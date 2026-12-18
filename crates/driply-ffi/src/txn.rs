@@ -60,6 +60,8 @@ pub(crate) struct Txn {
     live: Mutex<Option<Live>>,
     /// Why the worker stopped on its own (idle timeout, caught panic).
     stopped: Arc<Mutex<Option<Fail>>>,
+    /// The database this transaction belongs to (a search index must be of the same one).
+    pub db: Arc<DbShared>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -160,7 +162,7 @@ impl Txn {
             let _ = worker.join();
             return Err(fail);
         }
-        Ok(Txn { live: Mutex::new(Some(Live { jobs, worker })), stopped })
+        Ok(Txn { live: Mutex::new(Some(Live { jobs, worker })), stopped, db: shared })
     }
 
     fn finished() -> Fail {

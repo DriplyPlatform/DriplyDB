@@ -6,6 +6,7 @@
 //! Numbers are never reused within a process.
 
 use crate::error::Fail;
+use crate::search::SearchShared;
 use crate::txn::Txn;
 use driply_core::{Db, KdfParams};
 use std::collections::HashMap;
@@ -99,6 +100,16 @@ impl DbShared {
 pub(crate) enum Entry {
     Db(Arc<DbShared>),
     Txn(Arc<Txn>),
+    /// A search index over one database (ABI minor version 2).
+    Search(Arc<SearchShared>),
+}
+
+fn kind(entry: &Entry) -> &'static str {
+    match entry {
+        Entry::Db(_) => "a database",
+        Entry::Txn(_) => "a transaction",
+        Entry::Search(_) => "a search index",
+    }
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -131,13 +142,20 @@ pub(crate) fn get(handle: u64, wanted: &str) -> Result<Entry, Fail> {
 pub(crate) fn db(handle: u64) -> Result<Arc<DbShared>, Fail> {
     match get(handle, "a database handle")? {
         Entry::Db(db) => Ok(db),
-        Entry::Txn(_) => Err(Fail::invalid(format!("handle {handle} is a transaction; expected a database handle"))),
+        other => Err(Fail::invalid(format!("handle {handle} is {}; expected a database handle", kind(&other)))),
     }
 }
 
 pub(crate) fn txn(handle: u64) -> Result<Arc<Txn>, Fail> {
     match get(handle, "a transaction handle")? {
         Entry::Txn(txn) => Ok(txn),
-        Entry::Db(_) => Err(Fail::invalid(format!("handle {handle} is a database; expected a transaction handle"))),
+        other => Err(Fail::invalid(format!("handle {handle} is {}; expected a transaction handle", kind(&other)))),
+    }
+}
+
+pub(crate) fn search(handle: u64) -> Result<Arc<SearchShared>, Fail> {
+    match get(handle, "a search index handle")? {
+        Entry::Search(s) => Ok(s),
+        other => Err(Fail::invalid(format!("handle {handle} is {}; expected a search index handle", kind(&other)))),
     }
 }
