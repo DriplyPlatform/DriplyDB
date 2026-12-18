@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 from ctypes import byref, c_int32, c_uint64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Type, Union
 
@@ -19,6 +19,16 @@ from ._admin import (
     index_infos,
     index_report,
     progress_from_json,
+)
+from ._search import (
+    Context,
+    SearchIndex,
+    as_vector,
+    context_value,
+    document_json,
+    open_search,
+    recall_value,
+    request_json,
 )
 from ._values import Value, decode, encode
 from .errors import InvalidInputError
@@ -120,6 +130,11 @@ class Recall:
     scanned: int
     #: True when there were too many memories to examine them all.
     scan_truncated: bool
+    #: One entry per hit, in the same order: its 1-based rank in each candidate
+    #: list (``{"keyword", "vector", "recent"}``, None where it was not found).
+    ranks: List[Dict[str, Optional[int]]] = field(default_factory=list)
+    #: How far behind the database the vector index was; None when none was searched.
+    index_lag: Optional[Any] = None
 
 
 @dataclass(frozen=True)
@@ -181,6 +196,34 @@ def _query_args(
         _name("query", text),
         native.text(encode(dict(params)) if params else None),
         native.text(json.dumps(options) if options else None),
+    )
+
+
+def _index_handle(index: Optional[SearchIndex]) -> int:
+    if index is None:
+        return 0
+    if not isinstance(index, SearchIndex):
+        raise InvalidInputError(f"index must be a SearchIndex, got {type(index).__name__}")
+    return index._handle
+
+
+def _memory_request(
+    query: str, scope: str, now_ms: Optional[int], vector: Optional[Sequence[float]], recent: int, **extra: Any
+) -> native.Str:
+    if not isinstance(query, str):
+        raise InvalidInputError(f"query must be a string, got {type(query).__name__}")
+    if not isinstance(scope, str):
+        raise InvalidInputError(f"scope must be a string, got {type(scope).__name__}")
+    return request_json(
+        "request",
+        {
+            "query": query,
+            "scope": scope,
+            "now_ms": None if now_ms is None else _uint("now_ms", now_ms),
+            "vector": None if vector is None else as_vector("vector", vector),
+            "recent": _uint("recent", recent) or None,
+            **extra,
+        },
     )
 
 
@@ -326,6 +369,7 @@ class _Operations:
         memory_id: str,
         content: str,
         *,
+        embedding: Optional[Sequence[float]] = None,
         owner_id: str,
         scope: str,
         kind: str = "semantic",
@@ -340,7 +384,11 @@ class _Operations:
     ) -> int:
         """Store or replace a memory and return its version. ``kind`` is one of
         working, episodic, semantic, procedural, shared, prospective. Times are
-        milliseconds since 1970 and default to now."""
+        milliseconds since 1970 and default to now.
+
+        With ``embedding`` (computed by the caller with the model named in
+        ``embedding_model_id``, which is then required) the memory is stored with
+        it, and a memory search index of that model finds it by meaning."""
         record = {
             "memory_id": memory_id,
             "owner_id": owner_id,
@@ -361,7 +409,11 @@ class _Operations:
         except (TypeError, ValueError) as e:
             raise InvalidInputError(f"memory record cannot be written as JSON: {e}") from e
         version = c_uint64(0)
-        native.call("driply_memory_put", self._handle, native.text(text), byref(version))
+        if embedding is None:
+            native.call("driply_memory_put", self._handle, native.text(text), byref(version))
+        else:
+            vector = native.text(json.dumps(as_vector("embedding", embedding)))
+            native.call("driply_memory_put_embedded", self._handle, native.text(text), vector, byref(version))
         return version.value
 
     def memory(self, memory_id: str) -> Optional[Memory]:
@@ -374,14 +426,89 @@ class _Operations:
         native.call("driply_memory_forget", self._handle, _name("memory_id", memory_id), byref(existed))
         return bool(existed.value)
 
-    def recall(self, query: str, *, scope: str, limit: int = 10, now_ms: Optional[int] = None) -> Recall:
-        """The memories in ``scope`` that best match the words of ``query``, best first."""
+    def recall(
+        self,
+        query: str,
+        *,
+        scope: str,
+        limit: int = 10,
+        now_ms: Optional[int] = None,
+        vector: Optional[Sequence[float]] = None,
+        index: Optional[SearchIndex] = None,
+        recent: int = 0,
+    ) -> Recall:
+        """The memories in ``scope`` that best match the words of ``query``, best first.
+
+        With ``vector`` and a memory ``index`` (see :meth:`Database.open_search`)
+        memories are also found by meaning; with ``recent`` the newest memories
+        are candidates too. The candidate lists are fused by rank."""
+        if vector is not None or index is not None or recent:
+            return self._recall_with(query, scope, limit, now_ms, vector, index, recent)
         data = native.call_json(
             "driply_memory_recall", self._handle, _name("query", query), _name("scope", scope), _uint("limit", limit, 32), _uint("now_ms", now_ms or 0)
         )
         out = decode(data or b"{}")
         hits = [Hit(Memory(**h["record"]), h["score"]) for h in out["hits"]]
-        return Recall(hits, out["scanned"], out["scan_truncated"])
+        return Recall(hits, out["scanned"], out["scan_truncated"], **recall_value(out))
+
+    def _recall_with(
+        self,
+        query: str,
+        scope: str,
+        limit: int,
+        now_ms: Optional[int],
+        vector: Optional[Sequence[float]],
+        index: Optional[SearchIndex],
+        recent: int,
+    ) -> Recall:
+        request = _memory_request(query, scope, now_ms, vector, recent, limit=limit)
+        data = native.call_json("driply_memory_recall_with", self._handle, _index_handle(index), request)
+        out = decode(data or b"{}")
+        hits = [Hit(Memory(**h["record"]), h["score"]) for h in out["hits"]]
+        return Recall(hits, out["scanned"], out["scan_truncated"], **recall_value(out))
+
+    def context(
+        self,
+        query: str,
+        *,
+        scope: str,
+        budget_tokens: int,
+        max_items: Optional[int] = None,
+        now_ms: Optional[int] = None,
+        vector: Optional[Sequence[float]] = None,
+        index: Optional[SearchIndex] = None,
+        recent: int = 0,
+    ) -> Context:
+        """The memories of ``scope`` for a prompt: recalled as :meth:`recall` does,
+        duplicates dropped, filled into ``budget_tokens`` (estimated) in rank order."""
+        request = _memory_request(
+            query, scope, now_ms, vector, recent, budget_tokens=_uint("budget_tokens", budget_tokens), max_items=max_items
+        )
+        data = native.call_json("driply_memory_context", self._handle, _index_handle(index), request)
+        return context_value(decode(data or b"{}"))
+
+    # --- search documents ---
+
+    def put_document(self, collection: str, document: Mapping[str, Any]) -> int:
+        """Store or replace a search document: ``{"id", "text", "acl", "uri", "hash",
+        "lang", "text_ref", "fetched_at", "model", "chunks": [{"start", "end",
+        "vector"}], "meta"}``. Search indexes of the collection pick it up from the
+        change feed. Returns its revision (a fingerprint of its content)."""
+        revision = c_uint64(0)
+        native.call("driply_document_put", self._handle, _name("collection", collection), document_json(document), byref(revision))
+        return revision.value
+
+    def document(self, collection: str, id: str) -> Optional[Dict[str, Any]]:
+        """A search document (chunk vectors included) with its revision, or None."""
+        data = native.call_json(
+            "driply_document_get", self._handle, _name("collection", collection), _name("id", id), found=True
+        )
+        return None if data is None else decode(data)
+
+    def delete_document(self, collection: str, id: str) -> bool:
+        existed = c_int32(0)
+        native.call("driply_document_delete", self._handle, _name("collection", collection), _name("id", id), byref(existed))
+        return bool(existed.value)
 
     # --- agent state ---
 
@@ -509,6 +636,38 @@ class Database(_Operations):
 
     def info(self) -> Info:
         return Info(**decode(native.call_json("driply_info", self._handle) or b"{}"))
+
+    def open_search(
+        self,
+        *,
+        collections: Optional[Sequence[str]] = None,
+        keyword: Optional[str] = None,
+        vector: Optional[Mapping[str, Any]] = None,
+        memory: Optional[Mapping[str, Any]] = None,
+        name: Optional[str] = None,
+        dir: Optional[PathLike] = None,
+        feed_consumer: Optional[bool] = None,
+        enable_change_feed: Optional[bool] = None,
+        batch_size: Optional[int] = None,
+    ) -> SearchIndex:
+        """Open a search index that follows this database's change feed (turning
+        the feed on). Give ``collections`` (with ``keyword`` "basic" or "none" and
+        optionally ``vector={"model", "dimensions"}``) for search documents, or
+        ``memory={"model", "dimensions"}`` for embedded memories. Without ``dir``
+        the index lives in memory and is refilled on open; on an encrypted database
+        its files are sealed. Call :meth:`SearchIndex.sync` before searching."""
+        config = {
+            "collections": None if collections is None else list(collections),
+            "keyword": keyword,
+            "vector": None if vector is None else dict(vector),
+            "memory": None if memory is None else dict(memory),
+            "name": name,
+            "dir": None if dir is None else os.fspath(dir),
+            "feed_consumer": feed_consumer,
+            "enable_change_feed": enable_change_feed,
+            "batch_size": batch_size,
+        }
+        return open_search(self._handle, self, config)
 
     def backup(
         self,

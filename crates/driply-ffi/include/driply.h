@@ -57,8 +57,11 @@
 // Minor version: grows by one each time functions are added, so a caller can tell
 // whether a library has the functions it needs. 0: the first release. 1: secondary
 // indexes (`driply_index_*`), `driply_explain`, `driply_import` and
-// `driply_import_dry_run`. Back to 0 if `DRIPLY_ABI_VERSION` ever changes.
-#define DRIPLY_ABI_MINOR 1
+// `driply_import_dry_run`. 2: search indexes (`driply_search_*`, `driply_search`),
+// search documents (`driply_document_*`), `driply_memory_put_embedded`,
+// `driply_memory_recall_with` and `driply_memory_context`. Back to 0 if
+// `DRIPLY_ABI_VERSION` ever changes.
+#define DRIPLY_ABI_MINOR 2
 
 // Success.
 #define DRIPLY_OK 0
@@ -492,6 +495,144 @@ int32_t driply_import(driply_handle db,
 // As with `driply_import`, `out_json` may hold a report also when an error is returned.
 int32_t driply_import_dry_run(driply_handle db,
                               struct driply_str options_json,
+                              struct driply_buf *out_json);
+
+// Open a search index over the database `db` and write its handle to `out_index`.
+// `config_json` is either, for documents, `{"collections": [...], "keyword":
+// "basic" | "none", "vector": {"model", "dimensions"}}` (keyword defaults to
+// "basic"; vector is optional) or, for memories, `{"memory": {"model",
+// "dimensions"}}`. Both take `name` (default "default", or "memory"), `dir` (keep
+// the index there; without it the index lives in memory and is refilled at every
+// open; on an encrypted database only sealed snapshots are written),
+// `feed_consumer` (default true), `enable_change_feed` (default true) and
+// `batch_size`.
+//
+// The index follows the database's change feed. If the feed is off it is turned
+// on, which marks the file so that builds without the change feed refuse it; with
+// `"enable_change_feed": false` the call fails instead. Opening does not fill the
+// index: call `driply_search_sync`. Close the handle with `driply_search_close`.
+// The caller supplies every embedding; Driply runs no model.
+int32_t driply_search_open(driply_handle db,
+                           struct driply_str config_json,
+                           driply_handle *out_index);
+
+// Close a search index handle. Nothing is saved: call `driply_search_flush` first
+// if the index (opened with a `dir`) should not replay changes at the next open.
+// Calls already running with the handle finish first.
+int32_t driply_search_close(driply_handle index);
+
+// Save the index to its folder now (a sync saves only every so many changes or
+// seconds) and tell the change feed how far it got, so the feed may drop older
+// commits. An index without a `dir` keeps nothing on disk; this then only
+// acknowledges.
+int32_t driply_search_flush(driply_handle index);
+
+// Apply every committed change the index has not seen yet (refilling it from the
+// records when it cannot continue: new, damaged, behind a trimmed feed, or ahead of
+// a restored database). `out_json` (may be null) receives `{"events", "upserts",
+// "deletes", "skipped", "rebuilt_parts", "lag": {"events_behind", "rebuilding",
+// "caught_up"}}`.
+int32_t driply_search_sync(driply_handle index, struct driply_buf *out_json);
+
+// Throw the index contents away and refill them from the records, then sync.
+// `out_json` (may be null) as for `driply_search_sync`.
+int32_t driply_search_rebuild(driply_handle index, struct driply_buf *out_json);
+
+// Where the index stands: `{"name", "head", "storage": "memory" | "plain" |
+// "sealed", "lag", "keyword": {"engine", "searchable", "durable", "docs",
+// "entries", "disk_bytes"} | null, "vector": ... | null}`. `searchable` and
+// `durable` are change feed commit numbers, or "rebuilding".
+int32_t driply_search_status(driply_handle index, struct driply_buf *out_json);
+
+// Search. `request_json`: `{"text", "vector": [numbers], "limit" (default 10),
+// "collections", "strict", "oversample", "access": {"principals": [...],
+// "collections": [...]}}`; `text`, `vector` or both (fused by rank). Without
+// `access` the caller may read everything. `target` is 0 (search the index's
+// database as it is now; `strict` catches the index up first) or a database or
+// transaction handle of the same database (every hit is then re-checked inside
+// that transaction; `strict` is refused there).
+//
+// `out_json`: `{"hits": [{"collection", "id", "score", "keyword_rank",
+// "vector_rank", "chunk", "document"}], "lag", "diagnostics"}`. Every hit was read
+// back from the database and permitted by `access`; `document` is as stored now,
+// without chunk vectors. `diagnostics` counts candidates the caller was NOT given;
+// do not pass it on to an end user.
+int32_t driply_search(driply_handle index,
+                      driply_handle target,
+                      struct driply_str request_json,
+                      struct driply_buf *out_json);
+
+// Store or replace a search document in `collection` (any name not starting with
+// `_search`). `document_json`: `{"id", "text", "acl": [principals; "*" for anyone
+// who may read the collection], "uri", "hash", "lang", "text_ref", "fetched_at",
+// "model", "chunks": [{"start", "end", "vector": [numbers]}], "meta"}`; chunk
+// offsets are bytes of `text`; `model` is required with chunks. Writes the
+// document's revision (a fingerprint of its indexed content) to `out_revision`
+// (which may be null). Search indexes pick the write up from the change feed.
+int32_t driply_document_put(driply_handle target,
+                            struct driply_str collection,
+                            struct driply_str document_json,
+                            uint64_t *out_revision);
+
+// Read a search document, in the shape `driply_document_put` takes plus
+// `revision`, chunk vectors included. `out_found` is 0 and `out_json` empty when
+// there is none; a record that is not a document is `DRIPLY_CORRUPTION`.
+int32_t driply_document_get(driply_handle target,
+                            struct driply_str collection,
+                            struct driply_str id,
+                            struct driply_buf *out_json,
+                            int32_t *out_found);
+
+// Delete a search document. Writes 1 to `out_existed` (which may be null) if it
+// existed. No search returns it after the delete commits, whether or not an index
+// has caught up.
+int32_t driply_document_delete(driply_handle target,
+                               struct driply_str collection,
+                               struct driply_str id,
+                               int32_t *out_existed);
+
+// Store or replace a memory together with its embedding (`embedding_json`: a list
+// of finite numbers made by the model named in the record's `embedding_model_id`,
+// which is required). `record_json` as for `driply_memory_put`. A memory search
+// index (`{"memory": ...}` in `driply_search_open`) of that model picks it up.
+// Writes the new version to `out_version` (which may be null).
+int32_t driply_memory_put_embedded(driply_handle target,
+                                   struct driply_str record_json,
+                                   struct driply_str embedding_json,
+                                   uint64_t *out_version);
+
+// Recall memories from several candidate sources, fused by rank:
+// `request_json` = `{"query", "scope", "limit" (default 10), "now_ms" (0 or absent:
+// the system clock), "vector": [numbers], "recent": n}`. `query` matches words;
+// `vector` (with `index`, a memory search index of the same database) finds
+// memories by meaning; `recent` adds the n most recently observed memories of the
+// scope. `index` is 0 when no vector is given. With neither `vector` nor `recent`
+// this is `driply_memory_recall`.
+//
+// `out_json`: as for `driply_memory_recall`, plus `"ranks": [{"keyword",
+// "vector", "recent"}]` (one per hit) and `"index_lag"`. Only live memories of
+// `scope` are returned, each read in `target`.
+int32_t driply_memory_recall_with(driply_handle target,
+                                  driply_handle index,
+                                  struct driply_str request_json,
+                                  struct driply_buf *out_json);
+
+// Build a context block for a prompt (DRIP-005): recall as
+// `driply_memory_recall_with` does, drop duplicate content, fill `budget_tokens`
+// in rank order. `request_json` = `{"query", "scope", "budget_tokens",
+// "max_items" (default 50), "now_ms", "vector", "recent"}`; `index` as for
+// `driply_memory_recall_with`.
+//
+// `out_json`: `{"items": [{"memory_id", "content", "truncated",
+// "estimated_tokens", "score", "kind", "source_refs", "confidence",
+// "verification_status", "observed_at"}], "budget_tokens",
+// "estimated_tokens_used", "tokens_are_estimates", "omitted_for_budget",
+// "duplicates_removed", "scan_truncated", "index_lag"}`. Token counts are
+// estimates (four characters per token), not a model's tokenizer. Content is
+// returned as stored data; nothing in it is interpreted.
+int32_t driply_memory_context(driply_handle target,
+                              driply_handle index,
+                              struct driply_str request_json,
                               struct driply_buf *out_json);
 
 #ifdef __cplusplus

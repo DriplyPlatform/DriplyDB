@@ -5,7 +5,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { InvalidInputError } from "./errors";
-import { binding, created, unwrap, type NativeDb, type NativeTxn } from "./native";
+import { binding, created, unwrap, type NativeDb, type NativeSearch, type NativeTxn } from "./native";
 import { encode, type Value } from "./wire";
 
 export * from "./errors";
@@ -112,11 +112,195 @@ export interface Hit {
   record: Memory;
 }
 
+/** How a recalled memory was found: its 1-based rank in each list, or null. */
+export interface Ranks {
+  keyword: number | null;
+  vector: number | null;
+  recent: number | null;
+}
+
 export interface Recall {
   hits: Hit[];
   scanned: number;
   /** True when there were more records than recall considers, so some were skipped. */
   scanTruncated: boolean;
+  /** One entry per hit, in the same order. */
+  ranks: Ranks[];
+  /** How far behind the database the vector index was; null when none was searched. */
+  indexLag: Lag | null;
+}
+
+/** How far a search index is behind its database's change feed. */
+export interface Lag {
+  /** Commits (of any collection) the index has not applied yet. */
+  eventsBehind: number;
+  /** True while (part of) the index must be refilled from the database. */
+  rebuilding: boolean;
+  caughtUp: boolean;
+}
+
+/** One piece of a document's text with the embedding the caller computed for it. */
+export interface Chunk {
+  /** Character offsets (Unicode scalar values) into the text. */
+  start: number;
+  end: number;
+  vector: number[];
+}
+
+/** A search document to write. */
+export interface DocumentInput {
+  id: string;
+  text?: string;
+  /** Principals that may read it; "*" for everyone. Empty: nobody but full access. */
+  acl?: string[];
+  uri?: string | null;
+  hash?: string | null;
+  lang?: string | null;
+  textRef?: string | null;
+  fetchedAt?: number | null;
+  /** The embedding model the chunk vectors came from. */
+  model?: string | null;
+  chunks?: Chunk[];
+  meta?: Value;
+  /** Ignored: a document that was read can be written back. */
+  revision?: number;
+}
+
+/** A search document as stored. `revision` is a fingerprint of its content. */
+export interface Document extends Required<Omit<DocumentInput, "chunks">> {
+  /** Chunk vectors are included by `document()`, left out of search hits. */
+  chunks: { start: number; end: number; vector?: number[] }[];
+  revision: number;
+}
+
+export interface SearchHit {
+  collection: string;
+  id: string;
+  score: number;
+  keywordRank: number | null;
+  vectorRank: number | null;
+  chunk: { index: number; start: number; end: number } | null;
+  /** The current document, read from the database (not from the index). */
+  document: Document;
+}
+
+export interface SearchResult {
+  hits: SearchHit[];
+  lag: Lag;
+  diagnostics: {
+    keywordCandidates: number;
+    vectorCandidates: number;
+    droppedDeleted: number;
+    droppedStale: number;
+    droppedForbidden: number;
+    rounds: number;
+  };
+}
+
+export interface SyncReport {
+  events: number;
+  upserts: number;
+  deletes: number;
+  skipped: number;
+  rebuiltParts: number;
+  lag: Lag;
+}
+
+export interface SearchPartStatus {
+  engine: string;
+  /** Feed sequence the part answers from, or "rebuilding". */
+  searchable: number | "rebuilding";
+  /** Feed sequence saved to disk, or "rebuilding". */
+  durable: number | "rebuilding";
+  docs: number;
+  entries: number;
+  diskBytes: number;
+}
+
+export interface SearchStatus {
+  name: string;
+  /** The change feed's head sequence. */
+  head: number;
+  /** "memory", "plain" or "sealed" (encrypted database). */
+  storage: string;
+  lag: Lag;
+  keyword: SearchPartStatus | null;
+  vector: SearchPartStatus | null;
+}
+
+/** Who is asking. Not a security boundary inside one process (threat model). */
+export interface Access {
+  /** Leave out for every document; otherwise only documents whose ACL names one of these or "*". */
+  principals?: string[];
+  /** Leave out for every collection of the index. */
+  collections?: string[];
+}
+
+export interface SearchRequest {
+  text?: string;
+  /** The query embedding, from the same model as the documents' chunks. */
+  vector?: number[] | Float32Array;
+  limit?: number;
+  collections?: string[];
+  strict?: boolean;
+  oversample?: number;
+  access?: Access;
+}
+
+/** A search index over document collections, or (with `memory`) over embedded memories. */
+export interface SearchIndexOptions {
+  collections?: string[];
+  keyword?: "basic" | "none";
+  vector?: { model: string; dimensions: number; engine?: "exact" };
+  memory?: { model: string; dimensions: number };
+  name?: string;
+  /** Folder for the index files. Left out: the index lives in memory and is refilled on open. */
+  dir?: string;
+  /** Register with the change feed so it keeps what the index has not saved (default true). */
+  feedConsumer?: boolean;
+  /** Turn the database's change feed on if it is off (default true; false refuses to open then). */
+  enableChangeFeed?: boolean;
+  batchSize?: number;
+}
+
+export interface RecallOptions {
+  scope: string;
+  limit?: number;
+  nowMs?: Uint;
+  /** Also take this many of the most recently observed memories as candidates. */
+  recent?: number;
+}
+
+export interface ContextOptions {
+  scope: string;
+  budgetTokens: number;
+  maxItems?: number;
+  nowMs?: Uint;
+  recent?: number;
+}
+
+export interface ContextItem {
+  memoryId: string;
+  content: string;
+  truncated: boolean;
+  estimatedTokens: number;
+  score: number;
+  kind: MemoryKind;
+  sourceRefs: string[];
+  confidence: number;
+  verificationStatus: string;
+  observedAt: number;
+}
+
+export interface Context {
+  items: ContextItem[];
+  budgetTokens: number;
+  estimatedTokensUsed: number;
+  tokensAreEstimates: boolean;
+  omittedForBudget: number;
+  duplicatesRemoved: number;
+  scanTruncated: boolean;
+  indexLag: Lag | null;
 }
 
 export interface Info {
@@ -230,6 +414,44 @@ function obj(what: string, v: unknown, allowed?: readonly string[]): { [key: str
 function val(what: string, v: unknown): unknown {
   if (v === undefined) throw new InvalidInputError(`${what}: undefined cannot be stored (use null)`);
   return v;
+}
+
+/** An embedding: a list of finite numbers. */
+function vec(what: string, v: unknown): number[] {
+  const list = v instanceof Float32Array || v instanceof Float64Array ? Array.from(v) : v;
+  if (!Array.isArray(list) || !list.every((x) => typeof x === "number" && Number.isFinite(x))) {
+    throw new InvalidInputError(`${what} must be a list of finite numbers`);
+  }
+  return list as number[];
+}
+
+function optVec(what: string, v: unknown): number[] | undefined {
+  return v === undefined || v === null ? undefined : vec(what, v);
+}
+
+function recallArgs(query: string, options: RecallOptions, vector?: unknown): { [key: string]: unknown } {
+  const o = obj("options", options, ["scope", "limit", "nowMs", "recent"]);
+  return {
+    query: name("query", query),
+    scope: name("scope", o.scope),
+    limit: optUint("limit", o.limit),
+    nowMs: optUint("nowMs", o.nowMs),
+    recent: optUint("recent", o.recent),
+    vector,
+  };
+}
+
+function contextArgs(query: string, options: ContextOptions, vector?: unknown): { [key: string]: unknown } {
+  const o = obj("options", options, ["scope", "budgetTokens", "maxItems", "nowMs", "recent"]);
+  return {
+    query: name("query", query),
+    scope: name("scope", o.scope),
+    budgetTokens: uint("budgetTokens", o.budgetTokens),
+    maxItems: optUint("maxItems", o.maxItems),
+    nowMs: optUint("nowMs", o.nowMs),
+    recent: optUint("recent", o.recent),
+    vector,
+  };
 }
 
 /** Which key a call carries, as the addon reads it: 0 none, 1 raw, 2 passphrase. */
@@ -390,15 +612,46 @@ export abstract class Operations {
     return (await this.write("forget", { memoryId: name("memoryId", memoryId) })) as boolean;
   }
 
-  /** Memory records of `scope` that match `query`, best first. */
-  async recall(query: string, options: { scope: string; limit?: number; nowMs?: Uint }): Promise<Recall> {
-    const o = obj("options", options, ["scope", "limit", "nowMs"]);
-    return (await this.read("recall", {
-      query: name("query", query),
-      scope: name("scope", o.scope),
-      limit: optUint("limit", o.limit),
-      nowMs: optUint("nowMs", o.nowMs),
-    })) as Recall;
+  /**
+   * Memory records of `scope` that match `query`, best first. With `recent`, the
+   * newest memories are candidates too, fused with the keyword matches. To search
+   * by meaning as well, use `SearchIndex.recall` on a memory index.
+   */
+  async recall(query: string, options: RecallOptions): Promise<Recall> {
+    return (await this.read("recall", recallArgs(query, options))) as Recall;
+  }
+
+  /** The memories of `scope` that fit a token budget, for a model's context. */
+  async context(query: string, options: ContextOptions): Promise<Context> {
+    return (await this.read("context", contextArgs(query, options))) as Context;
+  }
+
+  /** Store a memory with the embedding the caller computed for its content. Returns its new version. */
+  async rememberEmbedded(record: MemoryInput, embedding: number[] | Float32Array): Promise<number> {
+    if (typeof record !== "object" || record === null) throw new InvalidInputError("record must be an object");
+    return (await this.write("rememberEmbedded", { record, embedding: vec("embedding", embedding) })) as number;
+  }
+
+  // search documents
+
+  /** Write a search document. Returns its revision (a fingerprint of its content). */
+  async putDocument(collection: string, document: DocumentInput): Promise<number> {
+    if (typeof document !== "object" || document === null) throw new InvalidInputError("document must be an object");
+    const chunks = document.chunks?.map((c) => ({ ...c, vector: vec("chunk vector", c?.vector) }));
+    return (await this.write("putDocument", {
+      collection: name("collection", collection),
+      document: chunks === undefined ? document : { ...document, chunks },
+    })) as number;
+  }
+
+  /** A search document with its chunk vectors, or null. */
+  async document(collection: string, id: string): Promise<Document | null> {
+    return (await this.read("document", { collection: name("collection", collection), id: name("id", id) })) as Document | null;
+  }
+
+  /** Delete a search document. Returns whether it existed. */
+  async deleteDocument(collection: string, id: string): Promise<boolean> {
+    return (await this.write("deleteDocument", { collection: name("collection", collection), id: name("id", id) })) as boolean;
   }
 
   // agent state
@@ -598,6 +851,84 @@ export class Database extends Operations {
   /** `await using db = await open(...)`: closes the database (if still open). */
   async [asyncDispose](): Promise<void> {
     if (!this.closed) await this.close();
+  }
+
+  /**
+   * Open a search index that follows this database's change feed (turning the
+   * feed on). Give `collections` for search documents or `memory` for embedded
+   * memories. Call `sync()` to bring it up to date before searching.
+   */
+  async openSearch(options: SearchIndexOptions): Promise<SearchIndex> {
+    const o = obj("options", options, [
+      "collections", "keyword", "vector", "memory", "name", "dir", "feedConsumer", "enableChangeFeed", "batchSize",
+    ]);
+    return new SearchIndex(created(await this.#native.openSearch(encode(o, "search config"))));
+  }
+}
+
+/**
+ * A search index (keyword, vector or both). Every hit is checked against the
+ * database before it is returned: deleted, changed or forbidden documents are
+ * dropped. Its calls read committed data.
+ */
+export class SearchIndex {
+  #native: NativeSearch;
+
+  /** @internal Use `db.openSearch()`. */
+  constructor(native: NativeSearch) {
+    this.#native = native;
+  }
+
+  /** Whether `close` was called. */
+  get closed(): boolean {
+    return this.#native.closed;
+  }
+
+  async #call(op: string, args: { [key: string]: unknown }): Promise<unknown> {
+    return unwrap(await this.#native.call(op, encode(args, op)));
+  }
+
+  /** Apply the changes committed since the last sync (refilling parts that need it). */
+  async sync(): Promise<SyncReport> {
+    return (await this.#call("sync", {})) as SyncReport;
+  }
+
+  /** Throw the index data away and refill it from the database. */
+  async rebuild(): Promise<SyncReport> {
+    return (await this.#call("rebuild", {})) as SyncReport;
+  }
+
+  /**
+   * Save the index to its `dir` now (a sync saves only every so many changes or
+   * seconds) and tell the change feed how far it got.
+   */
+  async flush(): Promise<void> {
+    await this.#call("flush", {});
+  }
+
+  async status(): Promise<SearchStatus> {
+    return (await this.#call("status", {})) as SearchStatus;
+  }
+
+  /** Search by words, by an embedding, or both (fused). */
+  async search(request: SearchRequest): Promise<SearchResult> {
+    const o = obj("request", request, ["text", "vector", "limit", "collections", "strict", "oversample", "access"]);
+    return (await this.#call("search", { ...o, vector: optVec("vector", o.vector) })) as SearchResult;
+  }
+
+  /** Recall memories by words, meaning (`vector`) and recency, fused. Needs a memory index. */
+  async recall(query: string, vector: number[] | Float32Array, options: RecallOptions): Promise<Recall> {
+    return (await this.#call("recall", recallArgs(query, options, vec("vector", vector)))) as Recall;
+  }
+
+  /** Like `Database.context`, with memories found by meaning too. */
+  async context(query: string, vector: number[] | Float32Array, options: ContextOptions): Promise<Context> {
+    return (await this.#call("context", contextArgs(query, options, vec("vector", vector)))) as Context;
+  }
+
+  /** Stop using the index; nothing is saved (see `flush`). Its feed registration stays (ADR 0008). */
+  close(): void {
+    this.#native.close();
   }
 }
 

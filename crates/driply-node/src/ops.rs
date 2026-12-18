@@ -7,7 +7,7 @@ use driply_core::{
     now_ms, BackendKind, Checkpoint, Durability, Event, Info, KdfParams, Options, Read, Record, StateRead, StreamRead,
     Task, TaskStatus, WriteTxn,
 };
-use driply_memory::{Hit, Kind, MemoryRecord, Recall};
+use driply_memory::{Kind, MemoryRecord};
 use driply_ql::{ExecOptions, Output};
 use driply_types::Value;
 use std::collections::BTreeMap;
@@ -16,19 +16,19 @@ use std::time::{Duration, Instant};
 /// Default and largest page for `scan` and `events` when the caller gives no limit.
 const DEFAULT_LIMIT: usize = 100;
 
-fn int(n: u64) -> Value {
+pub fn int(n: u64) -> Value {
     Value::Int(i64::try_from(n).unwrap_or(i64::MAX))
 }
 
-fn opt_int(n: Option<u64>) -> Value {
+pub fn opt_int(n: Option<u64>) -> Value {
     n.map(int).unwrap_or(Value::Null)
 }
 
-fn opt_str(s: &Option<String>) -> Value {
+pub fn opt_str(s: &Option<String>) -> Value {
     s.as_ref().map(|s| Value::Str(s.clone())).unwrap_or(Value::Null)
 }
 
-fn obj<const N: usize>(pairs: [(&str, Value); N]) -> Value {
+pub fn obj<const N: usize>(pairs: [(&str, Value); N]) -> Value {
     Value::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
 
@@ -36,7 +36,7 @@ fn found<T>(item: Option<T>, f: impl FnOnce(&T) -> Value) -> Value {
     item.as_ref().map(f).unwrap_or(Value::Null)
 }
 
-fn clock(now: Option<u64>) -> u64 {
+pub fn clock(now: Option<u64>) -> u64 {
     now.unwrap_or_else(now_ms)
 }
 
@@ -68,7 +68,7 @@ fn event(e: &Event) -> Value {
     obj([("seq", int(e.seq)), ("eventId", Value::Str(e.event_id.clone())), ("payload", e.payload.clone())])
 }
 
-fn strings(items: &[String]) -> Value {
+pub fn strings(items: &[String]) -> Value {
     Value::List(items.iter().map(|s| Value::Str(s.clone())).collect())
 }
 
@@ -101,7 +101,7 @@ fn query_output(out: &Output) -> Value {
     obj([("rows", Value::List(rows)), ("count", opt_int(out.count)), ("scanned", int(out.scanned))])
 }
 
-fn memory(m: &MemoryRecord) -> Value {
+pub fn memory(m: &MemoryRecord) -> Value {
     obj([
         ("memoryId", Value::Str(m.memory_id.clone())),
         ("ownerId", Value::Str(m.owner_id.clone())),
@@ -117,19 +117,6 @@ fn memory(m: &MemoryRecord) -> Value {
         ("verificationStatus", Value::Str(m.verification_status.clone())),
         ("embeddingModelId", opt_str(&m.embedding_model_id)),
         ("version", int(m.version)),
-    ])
-}
-
-fn recall(r: &Recall) -> Value {
-    let hits = r
-        .hits
-        .iter()
-        .map(|Hit { record, score }| obj([("score", Value::Float(*score)), ("record", memory(record))]))
-        .collect();
-    obj([
-        ("hits", Value::List(hits)),
-        ("scanned", int(r.scanned as u64)),
-        ("scanTruncated", Value::Bool(r.scan_truncated)),
     ])
 }
 
@@ -204,7 +191,7 @@ fn query_args(a: &mut Args) -> Result<(String, BTreeMap<String, Value>, ExecOpti
     Ok((text, params, opts))
 }
 
-fn memory_record(mut f: Args) -> Result<MemoryRecord> {
+pub fn memory_record(mut f: Args) -> Result<MemoryRecord> {
     let now = now_ms();
     let mut m = MemoryRecord::new(
         &f.str("memoryId")?,
@@ -252,9 +239,10 @@ pub enum OpKind {
 pub fn kind_of(op: &str) -> Option<OpKind> {
     Some(match op {
         "get" | "scan" | "query" | "explain" | "events" | "streamHead" | "consumerOffset" | "memory" | "recall"
-        | "getCheckpoint" | "getTask" => OpKind::Read,
+        | "context" | "document" | "getCheckpoint" | "getTask" => OpKind::Read,
         "put" | "delete" | "append" | "ack" | "resetConsumer" | "trim" | "remember" | "forget" | "checkpoint"
-        | "createTask" | "leaseTask" | "finishTask" | "reconcileTask" => OpKind::Write,
+        | "putDocument" | "deleteDocument" | "rememberEmbedded" | "createTask" | "leaseTask" | "finishTask"
+        | "reconcileTask" => OpKind::Write,
         _ => return None,
     })
 }
@@ -306,12 +294,8 @@ pub fn read(op: &str, r: &dyn Read, mut a: Args) -> Result<Value> {
             a.finish()?;
             found(driply_memory::get(r, &id)?, memory)
         }
-        "recall" => {
-            let (query, scope) = (a.str("query")?, a.str("scope")?);
-            let (limit, now) = (a.opt_usize("limit")?.unwrap_or(10), a.opt_u64("nowMs")?);
-            a.finish()?;
-            recall(&driply_memory::recall(r, &query, &scope, limit, clock(now))?)
-        }
+        "recall" | "context" => crate::search::memory_read(op, r, None, a)?,
+        "document" => crate::search::document_get(r, a)?,
         "getCheckpoint" => {
             let agent = a.str("agent")?;
             a.finish()?;
@@ -375,6 +359,9 @@ pub fn write(op: &str, t: &mut WriteTxn<'_>, mut a: Args) -> Result<Value> {
             a.finish()?;
             Value::Bool(driply_memory::forget(t, &id)?)
         }
+        "putDocument" => crate::search::document_put(t, a)?,
+        "deleteDocument" => crate::search::document_delete(t, a)?,
+        "rememberEmbedded" => crate::search::remember_embedded(t, a)?,
         "checkpoint" => {
             let (agent, expected, payload) =
                 (a.str("agent")?, a.opt_u64("expectedVersion")?.unwrap_or(0), a.value("payload"));

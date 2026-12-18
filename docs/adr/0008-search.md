@@ -270,13 +270,65 @@ stored in the record (`search_rev`); (3) `put_document`, `note_change` and the o
 once (fingerprint change). The re-check rule stays the same. Until then, a record written without going through
 these functions is not indexed.
 
+## Third round (17 December 2026): the change feed, fused memory recall, the SDKs
+
+**The index follows the core change feed (ADR 0011), not its own outbox.**
+
+- **Position.** A part's watermark is a change feed position: commit number plus the random token of that commit
+  (`Watermark::At { seq, token }`; `Watermark::EMPTY` is "nothing applied yet"). Snapshots store both. The
+  database id is part of the index identity (`{meta id}|{database id}|{config fingerprint}`), so an index directory
+  filled by another database, or by a copy that was given a new id, is discarded on open.
+- **Reading.** `sync` reads the feed from the lowest part position in batches of `batch_size` commits, keeps the
+  record puts and deletes of the indexed collections, reads each changed record once from one snapshot (the latest
+  state wins) and applies it to every part that is behind. Any write reaches the index: `put_document`, a plain
+  `put`, a DriplyQL write, an import, `remember_embedded`. Nothing has to go through Driply's helpers any more.
+- **Divergence.** Before the first sync after open, every part's position is checked against the feed
+  (`feed_read(position, 1)`); afterwards the head is compared on every status and search. A position the feed no
+  longer holds (`FellBehind`: trimmed past it), one whose token does not match (`Diverged`: the database was
+  restored or lost commits, then written again), or one ahead of the head, makes that part rebuild from the
+  records. This closes known limit (4) of T41: a database that went back in time and was written past the index's
+  old position before the index was opened is now detected, because the token of that commit number differs
+  (`an_index_ahead_of_a_restored_database_is_refilled`).
+- **Revision.** The revision a hit is re-checked against is now `content_revision(doc)`: a 63-bit FNV-1a
+  fingerprint of the document as indexed (text, ACL, chunks, model, URI, hash, language, metadata), never 0.
+  `put_document` stores it in the record (`rev`) and returns it; a record without `rev` (written by plain `put`)
+  gets it computed on read. Re-check rule unchanged: exists, same revision, ACL permits. Two different contents
+  with the same fingerprint would let a stale index entry pass the re-check (about 1 in 2^63 per pair; the
+  returned document is still the current one from the database, so nothing stale or forbidden is shown).
+- **Retention.** Each index registers as feed consumer `search:<name>` (`SearchConfig::feed_consumer`, default on)
+  and acknowledges the position it has saved to disk (memory-only indexes acknowledge what they have applied), so
+  the feed keeps the commits a saved index still needs and drops the rest. `SearchIndex::release` unregisters an
+  index that will not be used again; `flush` saves and acknowledges now.
+- **Turning the feed on.** Opening an index turns the change feed on if it is off (`enable_change_feed`, default
+  on; with `false` the open is refused). That sets the feature-flag bit of ADR 0011 in the catalog; the on-disk
+  format stays v1 and the golden fixtures are unchanged. A refused configuration is checked before anything is
+  written, so it leaves the feed off.
+- **Lag.** `events_behind` now counts feed commits behind (of any collection, so unrelated writes count too);
+  `rebuilding` is also true for an index never filled. `oldest_pending_ms` is always `None`: the feed keeps no
+  commit times.
+- **Migration from the outbox.** On open, any `_search_outbox` events are trimmed (force), and the configuration
+  fingerprint went to `v3`, so an index built from the outbox is refilled once from the records. Old document
+  records keep their `rev` field (the outbox sequence number); it is ignored on read and replaced by the
+  fingerprint. `note_change` is deprecated and does nothing. Encrypted databases: unchanged, sealed snapshots only
+  (owner decision of 16 December 2026).
+
+**Memory (`driply-memory`).** `remember`, `forget` and `remember_embedded` write the record only; the memory vector
+index (`memory_index_config`) follows the change feed like any other index. Recall and context take a
+`Retrieval { vector: Option<(&SearchIndex, &[f32])>, recent: usize }`: keyword candidates (BM25), vector candidates
+(re-checked: exists, same scope, not expired, same revision) and the `recent` newest memories of the scope, fused
+by reciprocal rank (k = 60); `Recall::ranks` says which lists found each hit, `index_lag` how far the index was
+behind. `context_with` builds the prompt context from the fused list (DRIP-005). `consolidate` writes a summary
+memory whose `source_refs` keep the evidence: the sources' own references plus `memory:<id>` for each source;
+with `retire` the sources expire (they stay readable by id, not recalled). The caller supplies every embedding.
+
+**C ABI 1.2, Python and Node.** See ADR 0007 section 15 and ADR 0012 section 11. Only the engines built without C
+or C++ are offered there (keyword "basic", vector "exact"); Tantivy and USearch stay Rust-only features.
+
 ## Hooks for work outside this branch
 
 - **DriplyQL `search` stage**: built in the second round (below).
 - **Vector candidates in `driply-memory` recall**: built in the second round (below), with the outbox.
-- **A change feed in `driply-core`** (every committed change to chosen collections, in commit order) would make
-  `put_document` and `note_change` unnecessary and let any record be indexed. Another branch is adding one (with
-  long-lived snapshots); this branch still uses the outbox. How to switch is described under "Second round".
+- **A change feed in `driply-core`**: built (ADR 0011) and used since the third round.
 - **A key-derivation hook in `driply-storage`** (derive a sub-key from the database's data key) would replace the key
   record; not needed for correctness.
 - **Grephi adapter**: not started. It would write documents through `put_document` and read through `search`.
@@ -322,3 +374,12 @@ these functions is not indexed.
    milliseconds). Still for the owner: whether to accept that recommendation, and whether half precision should
    become a setting for large indexes.
 6. **Who reviews** the snapshot sealing (same question as T27 for ADR 0003)?
+7. **Opening an index turns the change feed on** (third round). Recommendation: keep; an index cannot work
+   without it, and a caller that wants the feed off passes `enable_change_feed: false` and gets an error.
+8. **Every index registers as a feed consumer by default**, so an index that is never opened again holds the feed
+   back until `max_commits` (ADR 0011) drops it. Recommendation: keep the default (a saved index then never
+   needs a full refill after a restart); document `release` for indexes that are retired.
+9. **Content fingerprint as the revision** instead of the record version: survives restores and needs no write
+   by Driply, at a ~2^-63 collision chance per pair (third round). Recommendation: accept.
+10. **Consolidation in the ABI and SDKs**: built in Rust only (`driply_memory::consolidate`). Recommendation: add
+    it to the ABI in the next minor version once its shape has been used.

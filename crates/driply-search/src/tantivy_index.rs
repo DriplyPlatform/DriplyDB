@@ -70,22 +70,28 @@ fn schema() -> (Schema, Fields) {
 }
 
 fn payload(identity: &str, state: Watermark) -> String {
-    let (tag, seq) = state.encode();
-    format!("{identity}\n{tag} {seq}")
+    let (tag, seq, token) = state.encode();
+    format!("{identity}\n{tag} {seq} {token}")
 }
 
 /// The state recorded by the last commit, if it was written for this identity.
-/// `Ok(None)`: another index's data. A never-committed index is `At(0)`.
+/// `Ok(None)`: another index's data. A never-committed index is `Watermark::EMPTY`.
 fn committed_state(index: &Index, identity: &str) -> Result<Option<Watermark>> {
     let metas = index.load_metas().map_err(tv)?;
     let Some(p) = metas.payload else {
-        return Ok(if metas.segments.is_empty() { Some(Watermark::At(0)) } else { None });
+        return Ok(if metas.segments.is_empty() { Some(Watermark::EMPTY) } else { None });
     };
     let Some((found, state)) = p.rsplit_once('\n') else { return Ok(None) };
     if found != identity {
         return Ok(None);
     }
-    let parsed = state.split_once(' ').and_then(|(tag, seq)| Watermark::decode(tag.parse().ok()?, seq.parse().ok()?));
+    let mut fields = state.split(' ').map(str::parse::<u64>);
+    let parsed = match (fields.next(), fields.next(), fields.next(), fields.next()) {
+        (Some(Ok(tag)), Some(Ok(seq)), Some(Ok(token)), None) => {
+            u8::try_from(tag).ok().and_then(|tag| Watermark::decode(tag, seq, token))
+        }
+        _ => None,
+    };
     // An unreadable state is treated as an interrupted rebuild: start it again.
     Ok(Some(parsed.unwrap_or(Watermark::Rebuilding)))
 }
@@ -116,7 +122,7 @@ impl TantivyKeywordIndex {
             Storage::Memory => {
                 let ram = RamDirectory::create();
                 let index = Index::create(ram.clone(), schema, IndexSettings::default()).map_err(tv)?;
-                (index, Some(ram), Watermark::At(0))
+                (index, Some(ram), Watermark::EMPTY)
             }
             Storage::Plain { dir, .. } => {
                 let path = dir.join(PLAIN_DIR);
@@ -130,7 +136,7 @@ impl TantivyKeywordIndex {
                         }
                         std::fs::create_dir_all(&path)?;
                         let index = Index::create_in_dir(&path, schema).map_err(tv)?;
-                        (index, None, Watermark::At(0))
+                        (index, None, Watermark::EMPTY)
                     }
                 }
             }
@@ -152,7 +158,7 @@ impl TantivyKeywordIndex {
                     None => {
                         let ram = RamDirectory::create();
                         let index = Index::create(ram.clone(), schema, IndexSettings::default()).map_err(tv)?;
-                        (index, Some(ram), Watermark::At(0))
+                        (index, Some(ram), Watermark::EMPTY)
                     }
                 }
             }

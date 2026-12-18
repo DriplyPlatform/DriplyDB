@@ -62,8 +62,8 @@ impl<E: VectorEngineImpl> Inner<E> {
             docs: HashMap::new(),
             by_key: HashMap::new(),
             next_key: 1,
-            state: Watermark::At(0),
-            durable: Watermark::At(0),
+            state: Watermark::EMPTY,
+            durable: Watermark::EMPTY,
         })
     }
 
@@ -80,9 +80,10 @@ impl<E: VectorEngineImpl> Inner<E> {
     fn encode(&self, identity: &str, dimensions: usize) -> Result<Vec<u8>> {
         let mut w = Writer::default();
         w.str(identity);
-        let (tag, seq) = self.state.encode();
+        let (tag, seq, token) = self.state.encode();
         w.u8(tag);
         w.u64(seq);
+        w.u64(token);
         w.u32(dimensions as u32);
         w.u64(self.next_key);
         w.u64(self.docs.len() as u64);
@@ -108,8 +109,8 @@ impl<E: VectorEngineImpl> Inner<E> {
         if r.str()? != identity {
             return Err(bad("belongs to another index or configuration"));
         }
-        let (tag, seq) = (r.u8()?, r.u64()?);
-        let state = Watermark::decode(tag, seq).ok_or_else(|| bad("unknown state"))?;
+        let (tag, seq, token) = (r.u8()?, r.u64()?, r.u64()?);
+        let state = Watermark::decode(tag, seq, token).ok_or_else(|| bad("unknown state"))?;
         if r.u32()? as usize != dimensions {
             return Err(bad("wrong number of dimensions"));
         }

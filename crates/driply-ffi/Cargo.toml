@@ -22,6 +22,9 @@ lmdb = ["driply-core/lmdb"]
 driply-types.workspace = true
 driply-core.workspace = true
 driply-memory.workspace = true
+# Search indexes and documents (ABI minor version 2). Default features only: the
+# built-in keyword index and exact vectors, pure Rust.
+driply-search.workspace = true
 driply-ql.workspace = true
 # Data import (JSON Lines, JSON, CSV; SQLite with the `sqlite` feature). Not in
 # [workspace.dependencies], so a path dependency, like driply-cli's.

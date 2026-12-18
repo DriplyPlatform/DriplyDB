@@ -19,8 +19,9 @@ from .errors import BY_STATUS, DriplyError, LibraryNotFoundError
 #: The C ABI version this SDK was written against (the major number: must match).
 ABI_VERSION = 1
 #: The lowest minor ABI version this SDK works with. Minor version 1 added
-#: secondary indexes, explain and import.
-ABI_MINOR = 1
+#: secondary indexes, explain and import; 2 added search indexes, search
+#: documents, embedded memories and fused recall.
+ABI_MINOR = 2
 
 KEY_NONE, KEY_RAW, KEY_PASSPHRASE = 0, 1, 2
 
@@ -141,6 +142,20 @@ _STATUS_FUNCTIONS: dict[str, list[Any]] = {
     "driply_explain": [_H, Str, Str, Str, _OUT_BUF],
     "driply_import": [_H, Str, PROGRESS_FN, c_void_p, _OUT_BUF],
     "driply_import_dry_run": [_H, Str, _OUT_BUF],
+    # ABI minor version 2
+    "driply_search_open": [_H, Str, _OUT_U64],
+    "driply_search_close": [_H],
+    "driply_search_sync": [_H, _OUT_BUF],
+    "driply_search_rebuild": [_H, _OUT_BUF],
+    "driply_search_status": [_H, _OUT_BUF],
+    "driply_search_flush": [_H],
+    "driply_search": [_H, _H, Str, _OUT_BUF],
+    "driply_document_put": [_H, Str, Str, _OUT_U64],
+    "driply_document_get": [_H, Str, Str, _OUT_BUF, _OUT_I32],
+    "driply_document_delete": [_H, Str, Str, _OUT_I32],
+    "driply_memory_put_embedded": [_H, Str, Str, _OUT_U64],
+    "driply_memory_recall_with": [_H, _H, Str, _OUT_BUF],
+    "driply_memory_context": [_H, _H, Str, _OUT_BUF],
 }
 
 _lib: Optional[ctypes.CDLL] = None

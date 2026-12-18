@@ -889,6 +889,7 @@ dependencies = [
  "driply-import",
  "driply-memory",
  "driply-ql",
+ "driply-search",
  "driply-types",
  "serde_json",
 ]
@@ -936,6 +937,7 @@ dependencies = [
  "driply-core",
  "driply-memory",
  "driply-ql",
+ "driply-search",
  "driply-types",
  "napi",
  "napi-build",

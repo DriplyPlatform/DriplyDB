@@ -100,12 +100,12 @@ fn the_returned_document_is_the_current_one_from_the_database() {
     each_engine("current", |db, index, label| {
         let mut d = doc("a", "the indexed words", &["*"]);
         d.canonical_uri = Some("https://example.test/a".into());
-        put(db, &d);
+        let revision = put(db, &d);
         index.sync(db).unwrap();
         let hit = &index.search(db, &SearchRequest::keyword("indexed", 1), &Access::all()).unwrap().hits[0];
         assert_eq!(hit.document.text, "the indexed words", "{label}");
         assert_eq!(hit.document.canonical_uri.as_deref(), Some("https://example.test/a"), "{label}");
-        assert_eq!((hit.collection.as_str(), hit.document.revision), (COLLECTION, 1), "{label}");
+        assert_eq!((hit.collection.as_str(), hit.document.revision), (COLLECTION, revision), "{label}");
     });
 }
 
@@ -199,7 +199,7 @@ fn the_database_recheck_holds_even_when_the_index_lies() {
     let db = temp.db();
     let allowed = put(&db, &doc("allowed", "anything", &["carol"]));
     let secret = put(&db, &doc("secret", "anything", &["alice"]));
-    db.update(|tx| put_document(tx, "private", &doc("elsewhere", "anything", &["*"]), 1)).unwrap();
+    let elsewhere = db.update(|tx| put_document(tx, "private", &doc("elsewhere", "anything", &["*"]), 1)).unwrap();
     let future = put(&db, &doc("future", "anything", &["carol"]));
     let candidate = |collection: &str, id: &str, revision: u64, score: f32| Candidate {
         collection: collection.into(),
@@ -212,13 +212,13 @@ fn the_database_recheck_holds_even_when_the_index_lies() {
         candidate(COLLECTION, "secret", secret, 9.0), // exists, right revision, not carol's
         candidate(COLLECTION, "ghost", 1, 8.0),       // never existed
         candidate(COLLECTION, "future", future + 50, 7.0), // a revision that was never written
-        candidate("private", "elsewhere", 3, 6.0),    // a collection carol may not read
+        candidate("private", "elsewhere", elsewhere, 6.0), // a collection carol may not read
         candidate(COLLECTION, "allowed", allowed, 5.0), // the only legitimate hit
     ];
     let mut cfg = SearchConfig::new([COLLECTION, "private"]);
     cfg.vector = config(KeywordEngine::Basic, VectorEngine::Exact, None).vector;
     let index = SearchIndex::open_with(&db, cfg, |_, _| {
-        let lying = || Lying { canned: canned.clone(), state: Mutex::new(Watermark::At(0)) };
+        let lying = || Lying { canned: canned.clone(), state: Mutex::new(Watermark::EMPTY) };
         Ok((Some(Box::new(lying()) as Box<dyn KeywordIndex>), Some(Box::new(lying()) as Box<dyn VectorIndex>)))
     })
     .unwrap();

@@ -1,12 +1,13 @@
-//! The document and chunk schema (ADR 0008), the transactional write helpers that keep
-//! the outbox in step with the records, and the caller's access description.
+//! The document and chunk schema (ADR 0008), the write helpers, the content revision the
+//! re-check compares, and the caller's access description.
 
 use crate::text::tokenize;
-use driply_core::{Read, StreamRead, WriteTxn};
+use driply_core::{Read, WriteTxn};
 use driply_types::{validate_id, validate_name, Error, Result, Value};
 
-/// Stream that carries one event per document change. Written only by
-/// [`put_document`] and [`delete_document`], in the same transaction as the record.
+/// Stream that carried one event per document change before indexes followed the core
+/// change feed (ADR 0008, third round). Nothing writes it any more; opening a
+/// [`crate::SearchIndex`] on a database that still has events in it deletes them once.
 pub const OUTBOX_STREAM: &str = "_search_outbox";
 /// Collection holding one small record per search index (its identity and, for an
 /// encrypted database, the key that seals its files).
@@ -48,9 +49,9 @@ pub struct Document {
     pub chunks: Vec<Chunk>,
     /// Free-form application data, carried untouched and not searched.
     pub metadata: Value,
-    /// Assigned by [`put_document`]: the outbox sequence number of the write. It grows
-    /// with every write in the database, so a deleted and recreated document never
-    /// repeats a revision. Ignored on input.
+    /// [`content_revision`] of what is indexed (text, ACL, model, chunks). Set by
+    /// [`put_document`] and by the index when it reads a record; ignored on input. A
+    /// search hit is returned only if the record's revision now equals the one indexed.
     pub revision: u64,
 }
 
@@ -175,7 +176,12 @@ impl Document {
                 _ => Err(bad()),
             }
         };
-        let revision = value.get("rev").and_then(Value::as_int).filter(|r| *r > 0).ok_or_else(bad)? as u64;
+        // Written by put_document; absent from a record written with a plain put.
+        let revision = match value.get("rev") {
+            None | Some(Value::Null) => 0,
+            Some(Value::Int(r)) if *r >= 0 => *r as u64,
+            _ => return Err(bad()),
+        };
         let acl = match value.get("acl") {
             Some(Value::List(items)) => {
                 items.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(bad)).collect::<Result<Vec<_>>>()?
@@ -203,7 +209,7 @@ impl Document {
                 .collect::<Result<Vec<_>>>()?,
             _ => return Err(bad()),
         };
-        Ok(Document {
+        let mut doc = Document {
             id: id.to_string(),
             canonical_uri: opt("uri")?,
             content_hash: opt("hash")?,
@@ -220,8 +226,56 @@ impl Document {
             chunks,
             metadata: value.get("meta").cloned().unwrap_or(Value::Null),
             revision,
-        })
+        };
+        if doc.revision == 0 {
+            doc.revision = content_revision(&doc);
+        }
+        Ok(doc)
     }
+}
+
+/// A 63-bit fingerprint of everything a search index holds for a document: text, ACL,
+/// embedding model and chunks (offsets and vector bits). Never 0.
+///
+/// The index stores it with each entry, and a search returns a hit only if the record
+/// read back now has the same fingerprint, so a document whose text changed since it
+/// was indexed is never returned for its old words. It replaces the outbox sequence
+/// number of the first two rounds: unlike a record version, it cannot repeat for other
+/// content after a delete and re-create, except by a 64-bit hash collision (then a hit
+/// may be ranked by its old content; it is still read back and permission-checked).
+/// FNV-1a: stable across builds and platforms, because indexes on disk keep it.
+pub fn content_revision(doc: &Document) -> u64 {
+    struct Fnv(u64);
+    impl Fnv {
+        fn bytes(&mut self, b: &[u8]) {
+            self.u64(b.len() as u64);
+            for x in b {
+                self.0 = (self.0 ^ u64::from(*x)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        fn u64(&mut self, n: u64) {
+            for x in n.to_le_bytes() {
+                self.0 = (self.0 ^ u64::from(x)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+    h.bytes(doc.text.as_bytes());
+    h.u64(doc.acl.len() as u64);
+    for a in &doc.acl {
+        h.bytes(a.as_bytes());
+    }
+    h.bytes(doc.embedding_model.as_deref().unwrap_or("").as_bytes());
+    h.u64(doc.chunks.len() as u64);
+    for c in &doc.chunks {
+        h.u64(u64::from(c.start));
+        h.u64(u64::from(c.end));
+        h.u64(c.vector.len() as u64);
+        for x in &c.vector {
+            h.u64(u64::from(x.to_bits()));
+        }
+    }
+    (h.0 & (i64::MAX as u64)).max(1)
 }
 
 fn check_collection(collection: &str) -> Result<()> {
@@ -232,57 +286,34 @@ fn check_collection(collection: &str) -> Result<()> {
     Ok(())
 }
 
-fn outbox_event(tx: &mut WriteTxn<'_>, collection: &str, id: &str, now_ms: u64) -> Result<u64> {
-    let seq = tx
-        .stream_head(OUTBOX_STREAM)?
-        .checked_add(1)
-        .ok_or_else(|| Error::corrupt("the search outbox has no sequence numbers left"))?;
-    let payload = Value::map([
-        ("c", Value::Str(collection.to_string())),
-        ("i", Value::Str(id.to_string())),
-        ("t", Value::Int(now_ms as i64)),
-    ]);
-    let appended = tx.append(OUTBOX_STREAM, &seq.to_string(), &payload)?;
-    if appended.duplicate || appended.seq != seq {
-        return Err(Error::corrupt("the search outbox is out of step with its head"));
-    }
-    Ok(seq)
-}
-
-/// Record in the outbox that record `id` of `collection` was written or deleted, in the
-/// caller's transaction. For records in another shape than [`Document`] (see
-/// [`crate::SearchConfig::decode`]); [`put_document`] and [`delete_document`] call it
-/// themselves. Returns the event's sequence number, which such a record must store as
-/// its revision so that a search can tell whether it changed since it was indexed.
-pub fn note_change(tx: &mut WriteTxn<'_>, collection: &str, id: &str, now_ms: u64) -> Result<u64> {
+/// Kept for source compatibility with the outbox rounds; does nothing now. Every write
+/// reaches an index through the core change feed (ADR 0011), whoever makes it, so no
+/// separate note is needed. Returns 0.
+#[deprecated(note = "search indexes follow the core change feed; plain writes are indexed")]
+pub fn note_change(_tx: &mut WriteTxn<'_>, collection: &str, id: &str, _now_ms: u64) -> Result<u64> {
     check_collection(collection)?;
     validate_id("record id", id)?;
-    outbox_event(tx, collection, id, now_ms)
+    Ok(0)
 }
 
-/// Store or replace a document and record the change in the outbox, both in the
-/// caller's transaction. Returns the document's new revision. `now_ms` is only used to
-/// report how old unindexed changes are.
-pub fn put_document(tx: &mut WriteTxn<'_>, collection: &str, doc: &Document, now_ms: u64) -> Result<u64> {
+/// Store or replace a document in the caller's transaction, after checking its shape.
+/// Returns its revision ([`content_revision`]). Indexes pick the write up from the
+/// change feed. `now_ms` is no longer used (kept for source compatibility).
+pub fn put_document(tx: &mut WriteTxn<'_>, collection: &str, doc: &Document, _now_ms: u64) -> Result<u64> {
     check_collection(collection)?;
     doc.validate()?;
-    let revision = outbox_event(tx, collection, &doc.id, now_ms)?;
     let mut stored = doc.clone();
-    stored.revision = revision;
+    stored.revision = content_revision(doc);
     tx.put(collection, &doc.id, &stored.to_value())?;
-    Ok(revision)
+    Ok(stored.revision)
 }
 
-/// Delete a document and record the change in the outbox. Returns whether it existed.
-/// After the transaction commits no search can return the document, whether or not
-/// the index has caught up: every hit is read back from the database first.
-pub fn delete_document(tx: &mut WriteTxn<'_>, collection: &str, id: &str, now_ms: u64) -> Result<bool> {
+/// Delete a document. Returns whether it existed. After the transaction commits no
+/// search can return the document, whether or not the index has caught up: every hit
+/// is read back from the database first.
+pub fn delete_document(tx: &mut WriteTxn<'_>, collection: &str, id: &str, _now_ms: u64) -> Result<bool> {
     check_collection(collection)?;
     validate_id("document id", id)?;
-    if tx.get(collection, id)?.is_none() {
-        return Ok(false);
-    }
-    outbox_event(tx, collection, id, now_ms)?;
     tx.delete(collection, id)
 }
 
@@ -444,7 +475,7 @@ mod tests {
         d.fetched_at = Some(7);
         d.metadata = Value::map([("k", Value::Int(1))]);
         d.chunk_and_embed(&HashEmbedder::new(8), 16, 4).unwrap();
-        d.revision = 9;
+        d.revision = content_revision(&d);
         assert!(d.chunks.len() > 1);
         let back = Document::from_value("a/b", &d.to_value()).unwrap();
         assert_eq!(back, d);
@@ -456,7 +487,8 @@ mod tests {
             Value::Null,
             Value::Int(3),
             Value::map([("rev", Value::Int(1))]),
-            Value::map([("rev", Value::Int(0)), ("acl", Value::List(vec![])), ("text", Value::from("x"))]),
+            Value::map([("rev", Value::Int(-1)), ("acl", Value::List(vec![])), ("text", Value::from("x"))]),
+            Value::map([("acl", Value::List(vec![])), ("text", Value::from("x"))]),
         ] {
             assert_eq!(Document::from_value("x", &v).unwrap_err().code(), "corruption");
         }

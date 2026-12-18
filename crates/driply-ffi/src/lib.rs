@@ -23,6 +23,7 @@ mod error;
 mod json;
 mod ops;
 mod registry;
+mod search;
 mod txn;
 
 pub use abi::*;

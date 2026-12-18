@@ -245,7 +245,7 @@ fn main() {
         c.vector =
             vector.map(|engine| VectorConfig { engine, model: embedder.model_id().to_string(), dimensions: args.dims });
         c.dir = dir;
-        c.trim_outbox = false; // keep the events so the comparison index below can replay too
+        c.feed_consumer = false;
         c.snapshot_min_interval = Duration::from_secs(3600);
         c
     };

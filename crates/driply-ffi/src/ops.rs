@@ -29,7 +29,20 @@ impl Target {
         Ok(match registry::get(handle, "a database or transaction handle")? {
             Entry::Db(db) => Target::Db(db),
             Entry::Txn(txn) => Target::Txn(txn),
+            Entry::Search(_) => {
+                return Err(Fail::invalid(format!(
+                    "handle {handle} is a search index; expected a database or transaction handle"
+                )))
+            }
         })
+    }
+
+    /// The database this target belongs to.
+    pub(crate) fn shared(&self) -> &Arc<DbShared> {
+        match self {
+            Target::Db(db) => db,
+            Target::Txn(txn) => &txn.db,
+        }
     }
 
     pub(crate) fn read(&self, job: ReadJob) -> Result<Out, Fail> {
@@ -40,7 +53,7 @@ impl Target {
         }
     }
 
-    fn write(&self, job: WriteJob) -> Result<Out, Fail> {
+    pub(crate) fn write(&self, job: WriteJob) -> Result<Out, Fail> {
         match self {
             Target::Db(shared) => shared.with_db(|db| Ok(db.update(job)?)),
             Target::Txn(txn) => txn.run(job),
@@ -55,7 +68,7 @@ fn found(j: Option<serde_json::Value>) -> Out {
     }
 }
 
-fn clock(now: u64) -> u64 {
+pub(crate) fn clock(now: u64) -> u64 {
     if now == 0 {
         now_ms()
     } else {

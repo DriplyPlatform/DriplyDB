@@ -125,6 +125,11 @@ pub(crate) struct Fields {
 
 impl Fields {
     /// `None` (the argument was left out) is an empty object.
+    /// An object already parsed, for example one element of a list.
+    pub fn from_map(what: &'static str, map: Map<String, Json>) -> Fields {
+        Fields { what, map }
+    }
+
     pub fn parse(what: &'static str, text: Option<&str>) -> Result<Fields> {
         let map = match text {
             None => Map::new(),
@@ -295,10 +300,17 @@ pub(crate) fn memory(m: &MemoryRecord) -> Json {
     })
 }
 
+/// A recall answer. `ranks` (one per hit: where it came from) and `index_lag` are
+/// filled by fused recall (ABI minor version 2) and empty / null otherwise.
 pub(crate) fn recall(r: &Recall) -> Json {
     let hits: Vec<Json> =
         r.hits.iter().map(|Hit { record, score }| json!({ "score": score, "record": memory(record) })).collect();
-    json!({ "hits": hits, "scanned": r.scanned, "scan_truncated": r.scan_truncated })
+    let ranks: Vec<Json> =
+        r.ranks.iter().map(|k| json!({ "keyword": k.keyword, "vector": k.vector, "recent": k.recent })).collect();
+    json!({
+        "hits": hits, "scanned": r.scanned, "scan_truncated": r.scan_truncated, "ranks": ranks,
+        "index_lag": r.index_lag.as_ref().map(crate::search::lag_json),
+    })
 }
 
 /// Read a memory record from JSON. Times left out default to `now_ms`; `version`

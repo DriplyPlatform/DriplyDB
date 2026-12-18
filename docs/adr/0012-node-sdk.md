@@ -188,6 +188,20 @@ and cannot drift from it. It compiles to CommonJS, which loads with both `requir
 Electron, Bun and Deno. `npm run typecheck` also compiles `test/types-check.ts`, where each misuse line carries
 `@ts-expect-error`: if a type became too loose, that line would compile and the check would fail.
 
+### 11. Search and fused memory recall (17 December 2026)
+
+The addon calls `driply-search` and `driply-memory` directly, like everything else. New on `Database` and
+`Transaction`: `putDocument`, `document`, `deleteDocument`, `rememberEmbedded`, `recall(query, { scope, limit,
+nowMs, recent })` (`recent` is new; results gained `ranks` and `indexLag`) and `context(query, { scope,
+budgetTokens, maxItems, nowMs, recent })`. `db.openSearch(options)` returns a `SearchIndex` (a `NativeSearch`
+object in the addon) with `sync`, `rebuild`, `flush`, `status`, `search`, `recall(query, vector, options)`,
+`context(query, vector, options)` and `close`. Its calls run on the shared read threads against committed data;
+unlike the C ABI, a search or a recall by meaning inside a transaction is not offered (the transaction's own
+recall and context work, by words and recency). Embeddings are arrays of numbers or `Float32Array`s, checked
+for finiteness before they leave JavaScript. Engines: basic keyword and exact vector only. Tests:
+`test/search.test.mjs` (4 tests: documents through the feed with re-checks and ACLs, sealed snapshots on an
+encrypted database, fused memory recall and context, 40 misuse cases).
+
 ## What was verified, and what was not
 
 Verified on Windows 11 x86_64 (this machine), Node 26.14, addon built in the `dev` profile:
@@ -236,3 +250,5 @@ Not verified:
 4. **Lowest supported Node version.** The package says 18.17 (Node-API 6 is far older); CI tests 22 and 24.
    Node 18 and 20 are past their end of life. Recommendation: say 20 or newer.
 5. **Module format.** CommonJS today (works everywhere). Recommendation: keep it until someone needs ESM-only.
+6. **Searching inside a transaction from Node** (section 11). Recommendation: add when a caller needs it; the
+   engine side (`search_in`) exists.
