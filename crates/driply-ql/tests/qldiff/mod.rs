@@ -11,6 +11,10 @@
 //! traces must be identical: write results, rows, `count`, `scanned`, and error versus
 //! no error (with the same error).
 //!
+//! Each backend also runs the input on a database with an index on most fields and four
+//! compound indexes (so the cost-based planner has real choices), and an eighth of the
+//! inputs on an encrypted copy of that: every answer must equal the one without indexes.
+//!
 //! Three more checks need no second backend:
 //! * the stored data (full and paged scans, point reads) must equal an in-memory model
 //!   of the writes, so both backends cannot silently agree on wrong data;
@@ -400,6 +404,8 @@ pub struct Stats {
 /// Fields with an index in the databases opened "with indexes": every field a query
 /// can name except the pseudo-fields, which cannot be indexed.
 const INDEXED: &[(&str, &[&str])] = &[("r", &["n", "s", "b", "f", "v", "value", "x"]), ("q", &["n", "s"])];
+const COMPOUND: &[(&str, &[&str])] =
+    &[("r", &["n", "s"]), ("r", &["s", "b", "n"]), ("r", &["b", "x"]), ("q", &["s", "n"])];
 
 /// One query's answer without `scanned`, which an index is meant to change.
 struct Loose {
@@ -538,7 +544,8 @@ struct Open {
     _temp: Temp,
 }
 
-type Pool = Vec<((BackendKind, bool), Rc<Open>)>;
+/// Per backend: 0 without indexes, 1 with indexes, 2 with indexes and encrypted.
+type Pool = Vec<((BackendKind, u8), Rc<Open>)>;
 
 thread_local! {
     // Never dropped by the thread-local destructor: at process exit on Windows/ASan that
@@ -553,9 +560,10 @@ pub fn close_databases() {
     OPEN.with(|open| open.borrow_mut().clear());
 }
 
-fn database(kind: BackendKind, indexed: bool) -> Rc<Open> {
+fn database(kind: BackendKind, variant: u8) -> Rc<Open> {
+    let (indexed, encrypted) = (variant > 0, variant == 2);
     OPEN.with(|open| {
-        if let Some((_, o)) = open.borrow().iter().find(|(k, _)| *k == (kind, indexed)) {
+        if let Some((_, o)) = open.borrow().iter().find(|(k, _)| *k == (kind, variant)) {
             return o.clone();
         }
         let temp = Temp(
@@ -569,18 +577,29 @@ fn database(kind: BackendKind, indexed: bool) -> Rc<Open> {
         );
         // A file left by an earlier crashed run with the same name would be reopened.
         drop(Temp(temp.0.clone(), kind));
-        let db = Db::open(&temp.0, Options { backend: kind, durability: fast(kind), ..Options::default() })
-            .unwrap_or_else(|e| panic!("open {}: {e}", kind.as_str()));
+        let options = Options {
+            backend: kind,
+            durability: fast(kind),
+            encryption: encrypted.then(|| driply_core::Encryption::raw_key([5; 32])),
+            ..Options::default()
+        };
+        let db = Db::open(&temp.0, options).unwrap_or_else(|e| panic!("open {}: {e}", kind.as_str()));
         if indexed {
+            let reveal = driply_core::IndexOptions { reveal_values_in_encrypted_file: encrypted };
             for (coll, fields) in INDEXED {
                 for field in *fields {
-                    db.create_index(coll, &format!("by_{field}"), field, &Default::default())
+                    db.create_index(coll, &format!("by_{field}"), field, &reveal)
                         .unwrap_or_else(|e| panic!("create index on {coll}.{field}: {e}"));
                 }
             }
+            // Compound indexes next to the single ones, so the cost-based planner chooses.
+            for (coll, fields) in COMPOUND {
+                db.create_compound_index(coll, &format!("by_{}", fields.join("_")), fields, &reveal)
+                    .unwrap_or_else(|e| panic!("create index on {coll}.{fields:?}: {e}"));
+            }
         }
         let o = Rc::new(Open { db, _temp: temp });
-        open.borrow_mut().push(((kind, indexed), o.clone()));
+        open.borrow_mut().push(((kind, variant), o.clone()));
         o
     })
 }
@@ -602,11 +621,13 @@ fn run_on(
     ids: &[String],
     ctx: &str,
     metamorphic: bool,
-    indexed: bool,
+    variant: u8,
     stats: &mut Stats,
 ) -> (Vec<String>, Vec<Loose>) {
-    let ctx = format!("{ctx}\nbackend: {}{}", kind.as_str(), if indexed { " with indexes" } else { "" });
-    let open = database(kind, indexed);
+    let indexed = variant > 0;
+    let what = ["", " with indexes", " with indexes, encrypted"][usize::from(variant)];
+    let ctx = format!("{ctx}\nbackend: {}{what}", kind.as_str());
+    let open = database(kind, variant);
     let db = &open.db;
     let mut trace = Vec::new();
     let mut loose = Vec::new();
@@ -688,37 +709,21 @@ pub fn check(data: &[u8], kinds: &[BackendKind], allow_bulk: bool) -> Stats {
     let mut index_plans = 0;
     for &kind in kinds {
         let mut s = Stats::default();
-        let (trace, loose) = run_on(kind, &case, &ids, &ctx, first.is_none(), false, &mut s);
+        let (trace, loose) = run_on(kind, &case, &ids, &ctx, first.is_none(), 0, &mut s);
         // The same input on a database with indexes: the writes must give the same
         // results and every query the same answer as without indexes.
         let mut si = Stats::default();
-        let (itrace, iloose) = run_on(kind, &case, &ids, &ctx, first.is_none(), true, &mut si);
+        let (itrace, iloose) = run_on(kind, &case, &ids, &ctx, first.is_none(), 1, &mut si);
         if first.is_none() {
             index_plans = si.index_plans;
         }
-        let writes = |t: &[String]| -> Vec<String> {
-            t.iter().filter(|l| l.starts_with("put ") || l.starts_with("delete ")).cloned().collect()
-        };
-        assert!(writes(&trace) == writes(&itrace), "{ctx}\n{}: writes differ with indexes", kind.as_str());
-        assert_eq!(loose.len(), iloose.len(), "{ctx}\nquery counts differ with indexes");
-        for (plain, with) in loose.iter().zip(&iloose) {
-            let qctx = format!("{ctx}\nbackend: {}\nquery: {}", kind.as_str(), plain.text);
-            assert!(
-                plain.unbounded == with.unbounded,
-                "{qctx}\nindexes change the answer\n without: {}\n    with: {}",
-                plain.unbounded,
-                with.unbounded
-            );
-            // With the input's own `max_scan_rows`, an index may answer a query whose scan
-            // would pass the bound. That is the only difference allowed, and the answer
-            // must then be the unbounded one. An index never fails where the scan succeeds.
-            let rescued = plain.over_bound && !with.over_bound && with.bounded == with.unbounded;
-            assert!(
-                plain.bounded == with.bounded || rescued,
-                "{qctx}\nindexes change the bounded answer\n without: {}\n    with: {}",
-                plain.bounded,
-                with.bounded
-            );
+        same_with_indexes(&ctx, kind, (&trace, &loose), (&itrace, &iloose));
+        // An eighth of the inputs also run on an encrypted database with the same indexes
+        // (encryption is slow in debug builds).
+        if data.len().is_multiple_of(8) {
+            let mut se = Stats::default();
+            let (etrace, eloose) = run_on(kind, &case, &ids, &ctx, false, 2, &mut se);
+            same_with_indexes(&ctx, kind, (&trace, &loose), (&etrace, &eloose));
         }
         match &first {
             None => {
@@ -735,6 +740,36 @@ pub fn check(data: &[u8], kinds: &[BackendKind], allow_bulk: bool) -> Stats {
     }
     stats.index_plans = index_plans;
     stats
+}
+
+/// The same input on a database with indexes: the writes must give the same results and
+/// every query the same answer as without indexes.
+fn same_with_indexes(ctx: &str, kind: BackendKind, plain: (&[String], &[Loose]), indexed: (&[String], &[Loose])) {
+    let ((trace, loose), (itrace, iloose)) = (plain, indexed);
+    let writes = |t: &[String]| -> Vec<String> {
+        t.iter().filter(|l| l.starts_with("put ") || l.starts_with("delete ")).cloned().collect()
+    };
+    assert!(writes(trace) == writes(itrace), "{ctx}\n{}: writes differ with indexes", kind.as_str());
+    assert_eq!(loose.len(), iloose.len(), "{ctx}\nquery counts differ with indexes");
+    for (plain, with) in loose.iter().zip(iloose) {
+        let qctx = format!("{ctx}\nbackend: {}\nquery: {}", kind.as_str(), plain.text);
+        assert!(
+            plain.unbounded == with.unbounded,
+            "{qctx}\nindexes change the answer\n without: {}\n    with: {}",
+            plain.unbounded,
+            with.unbounded
+        );
+        // With the input's own `max_scan_rows`, an index may answer a query whose scan
+        // would pass the bound. That is the only difference allowed, and the answer
+        // must then be the unbounded one. An index never fails where the scan succeeds.
+        let rescued = plain.over_bound && !with.over_bound && with.bounded == with.unbounded;
+        assert!(
+            plain.bounded == with.bounded || rescued,
+            "{qctx}\nindexes change the bounded answer\n without: {}\n    with: {}",
+            plain.bounded,
+            with.bounded
+        );
+    }
 }
 
 /// Fast commits for tests. LMDB refuses `NoSync` (threat model T32), so it runs durable.

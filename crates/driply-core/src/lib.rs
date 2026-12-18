@@ -24,8 +24,10 @@ pub use feed::{
     FEATURE_CHANGE_FEED,
 };
 pub use index::{
-    indexed_value, DropProgress, IndexCheck, IndexEntry, IndexHandle, IndexInfo, IndexKind, IndexOp, IndexOptions,
-    IndexRange, IndexRead, IndexState, FEATURE_SECONDARY_INDEXES, INDEX_VALUE_PREFIX_BYTES, MAX_INDEXES_PER_COLLECTION,
+    indexed_value, DropProgress, IndexAnalysis, IndexCheck, IndexCounters, IndexEntry, IndexHandle, IndexInfo,
+    IndexKind, IndexOp, IndexOptions, IndexRange, IndexRead, IndexState, IndexStats, ANALYSIS_BOUNDS,
+    FEATURE_INDEX_STATISTICS, FEATURE_SECONDARY_INDEXES, INDEX_KINDS, INDEX_VALUE_PREFIX_BYTES,
+    MAX_INDEXES_PER_COLLECTION, MAX_INDEX_FIELDS,
 };
 pub use migrate::{MigrationPlan, MigrationPolicy, MigrationStep};
 pub use snapshot::{ReaderInfo, Snapshot};
@@ -42,9 +44,10 @@ use std::time::Duration;
 /// On-disk logical format written by this build. Other versions are rejected.
 pub const FORMAT_VERSION: u64 = 1;
 /// Feature-flag bits this build understands. Bit 0: the file declares secondary indexes
-/// (ADR 0006). Bit 1: the file keeps a change feed (ADR 0011). A build that does not know a
+/// (ADR 0006). Bit 1: the file keeps a change feed (ADR 0011). Bit 4: an index has several
+/// fields or keeps statistics (ADR 0015). A build that does not know a
 /// set bit refuses the file.
-pub const KNOWN_FEATURE_FLAGS: u64 = FEATURE_SECONDARY_INDEXES | FEATURE_CHANGE_FEED;
+pub const KNOWN_FEATURE_FLAGS: u64 = FEATURE_SECONDARY_INDEXES | FEATURE_CHANGE_FEED | FEATURE_INDEX_STATISTICS;
 /// Hard cap on rows returned by a single scan call.
 pub const MAX_SCAN_LIMIT: usize = 10_000;
 
@@ -392,6 +395,7 @@ impl Db {
             encrypted: self.backend.is_encrypted(),
             flags: None,
             index_defs: HashMap::new(),
+            index_counters: HashMap::new(),
             feed_changes: Vec::new(),
             feed_slots: HashMap::new(),
         })
@@ -554,6 +558,8 @@ pub struct WriteTxn<'a> {
     flags: Option<u64>,
     /// Index definitions per collection id, read once per transaction and collection.
     index_defs: HashMap<u32, Rc<Vec<index::IndexDef>>>,
+    /// Index counters (ADR 0015) as this transaction last wrote them, by index id.
+    index_counters: HashMap<u32, index::IndexCounters>,
     /// What this transaction changed, for the change feed (only when it is on).
     feed_changes: Vec<feed::Change>,
     /// Position in `feed_changes` of the change to each thing, so a later change replaces it.

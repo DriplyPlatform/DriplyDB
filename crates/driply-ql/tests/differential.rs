@@ -13,8 +13,8 @@
 //! Strings include quotes, backslashes, newlines, accents and CJK, rendered into query
 //! text by code that does not share the tokenizer's logic.
 
-use driply_core::{BackendKind, Db, Durability, Options, Value};
-use driply_ql::{run, ExecOptions, Params};
+use driply_core::{BackendKind, Db, Durability, Encryption, IndexOptions, Options, Value};
+use driply_ql::{run, ExecOptions, Params, PlanCache};
 use rusqlite::{params_from_iter, types::Value as Sql, Connection};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -261,7 +261,7 @@ impl Drop for Temp {
     }
 }
 
-fn scenario(seed: u64, queries: usize) {
+fn scenario(seed: u64, queries: usize) -> usize {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     // Build a data set with updates and deletes, so versions vary and records go away.
     let mut model: BTreeMap<&str, Rec> = BTreeMap::new();
@@ -305,13 +305,25 @@ fn scenario(seed: u64, queries: usize) {
     let (mut nonempty, mut counted, mut sorted, mut limited) = (0, 0, 0, 0);
     let mut index_plans = 0;
 
-    // Every backend twice: without indexes, and with an index on each field. Odd seeds
-    // declare the indexes before the writes (kept up to date by them), even seeds after
-    // (built over the finished data).
-    for (kind, indexed) in BackendKind::available().into_iter().flat_map(|k| [(k, false), (k, true)]) {
+    // Every backend three times: without indexes; with an index on each field; and
+    // with compound indexes next to single ones (encrypted for some seeds) so the planner has
+    // real choices, each query also run twice through a plan cache. Odd seeds declare
+    // the indexes before the writes (kept up to date by them), even seeds after (built
+    // over the finished data).
+    let mut compound_plans = 0;
+    for (kind, mode) in BackendKind::available().into_iter().flat_map(|k| [(k, 0), (k, 1), (k, 2)]) {
+        let indexed = mode > 0;
+        // Encryption is slow in debug builds; three of the eight seeds run it.
+        let encrypted = mode == 2 && seed % 3 == 0;
         let declare = |db: &Db| {
+            let reveal = IndexOptions { reveal_values_in_encrypted_file: encrypted };
             for field in ["n", "s", "b"] {
-                db.create_index("r", &format!("by_{field}"), field, &Default::default()).unwrap();
+                db.create_index("r", &format!("by_{field}"), field, &reveal).unwrap();
+            }
+            if mode == 2 {
+                for fields in [&["n", "s"][..], &["b", "n"], &["s", "b", "n"]] {
+                    db.create_compound_index("r", &format!("by_{}", fields.join("_")), fields, &reveal).unwrap();
+                }
             }
         };
         static N: AtomicUsize = AtomicUsize::new(0);
@@ -325,7 +337,13 @@ fn scenario(seed: u64, queries: usize) {
             kind,
         );
         let _ = std::fs::remove_file(&temp.0);
-        let db = Db::open(&temp.0, Options { backend: kind, durability: fast(kind), ..Options::default() }).unwrap();
+        let options = Options {
+            backend: kind,
+            durability: fast(kind),
+            encryption: encrypted.then(|| Encryption::raw_key([9; 32])),
+            ..Options::default()
+        };
+        let db = Db::open(&temp.0, options).unwrap();
         if indexed && seed % 2 == 1 {
             declare(&db);
         }
@@ -358,20 +376,31 @@ fn scenario(seed: u64, queries: usize) {
             }
         }
         let snapshot = db.read().unwrap();
+        let cache = PlanCache::new(64);
         for (stages, text, params) in &cases {
-            let ctx = format!("{} indexed={indexed} seed={seed} query: {text} params: {params:?}", kind.as_str());
+            let ctx = format!("{} mode={mode} seed={seed} query: {text} params: {params:?}", kind.as_str());
             if indexed {
                 let plan =
-                    driply_ql::explain(&snapshot, &driply_ql::parse(text).unwrap(), params, &ExecOptions::default());
-                index_plans += usize::from(plan.unwrap().contains("access: index "));
+                    driply_ql::explain(&snapshot, &driply_ql::parse(text).unwrap(), params, &ExecOptions::default())
+                        .unwrap();
+                index_plans += usize::from(plan.contains("access: index "));
+                compound_plans += usize::from(plan.contains("access: index ") && plan.contains(" on fields "));
             }
             let out = run(&snapshot, text, params, &ExecOptions::default()).unwrap_or_else(|e| panic!("{ctx}: {e}"));
-            let got = match out.count {
+            let answer = |out: driply_ql::Output| match out.count {
                 Some(n) => Answer::Count(n),
                 None => Answer::Rows(out.rows.into_iter().map(|r| (r.id, r.version, r.fields)).collect()),
             };
+            let got = answer(out);
             let want = sqlite_answer(&conn, stages);
             assert_eq!(got, want, "{ctx}");
+            if mode == 2 {
+                // The second run reuses the remembered access path.
+                for _ in 0..2 {
+                    let out = cache.run(&snapshot, text, params, &ExecOptions::default()).unwrap();
+                    assert_eq!(answer(out), want, "{ctx} (through the plan cache)");
+                }
+            }
             if kind == BackendKind::available()[0] && !indexed {
                 match &want {
                     Answer::Count(n) => counted += usize::from(*n > 0),
@@ -389,13 +418,18 @@ fn scenario(seed: u64, queries: usize) {
         index_plans * 10 > queries,
         "seed {seed}: only {index_plans} index plans over all backends for {queries} queries"
     );
+    compound_plans
 }
 
 #[test]
 fn driplyql_agrees_with_sqlite_on_random_pipelines() {
+    let mut compound = 0;
     for seed in [1, 2, 3, 4, 5, 6, 0xFACE, 20_261_213] {
-        scenario(seed, 250);
+        compound += scenario(seed, 250);
     }
+    // The compound indexes must really be chosen sometimes, or they were not compared.
+    assert!(compound > 20, "only {compound} queries used a compound index");
+    eprintln!("{compound} queries used a compound index");
 }
 
 /// Fast commits for tests. LMDB refuses `NoSync` (threat model T32), so it runs durable.

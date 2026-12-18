@@ -27,22 +27,34 @@
 //!   otherwise [`DEFAULT_SEARCH_TOP`]. Later stages work on those rows only. Every
 //!   match is read again from the query's own snapshot and dropped if it was deleted,
 //!   changed since it was indexed, or is not readable by the caller.
-//! * `as_of` parses but is a gated extension, refused at planning.
+//! * `as_of $position` must be the first stage (ADR 0015). It runs the rest of the query
+//!   on the database as it was at a change-feed position (see [`position_text`]). That
+//!   works when the position is the newest commit, when a [`Snapshot`] taken at that
+//!   position is passed in [`QueryContext::snapshots`], or when the change feed shows
+//!   that no record of the collection changed since. Otherwise it is refused: the feed
+//!   keeps which records changed, not their old values (ADR 0011).
+//! * The access path (scan, point lookup, index) is chosen by estimated cost from index
+//!   statistics, but only among plans whose answer is certain to equal the scan's
+//!   (ADR 0006, ADR 0015). [`explain`] shows the candidates, their estimates and why
+//!   one was chosen.
 
 #![forbid(unsafe_code)]
 
+pub mod adaptive;
+mod asof;
 mod parser;
+mod planner;
 
+pub use asof::{parse_position, position_text, AsOfAnswer};
 pub use parser::parse;
 
-use driply_core::{
-    IndexEntry, IndexInfo, IndexKind, IndexOp, IndexRange, IndexRead, IndexState, NameCache, Read, Record,
-};
+use driply_core::{IndexEntry, IndexRange, IndexRead, NameCache, Read, Record, Snapshot};
 use driply_storage::KvRead;
 use driply_types::{Error, Result, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -139,6 +151,26 @@ pub struct Output {
     /// For a `search` query: how far the search index was behind the database. Its
     /// matches are always re-checked, so lag means missing results, never wrong ones.
     pub index_lag: Option<IndexLag>,
+    /// How the records were read, in a few words: `scan`, `point`, `search`,
+    /// `index NAME`, `index NAME (count)`, `index NAME (sorted)`, or `scan (index NAME
+    /// passed the bound)`.
+    pub access: String,
+    /// The access path came from a [`PlanCache`] instead of being chosen again.
+    pub plan_cached: bool,
+    /// For an `as_of` query: how the past state was reached.
+    pub as_of: Option<AsOfAnswer>,
+}
+
+/// What a query may use besides its transaction. All optional.
+#[derive(Clone, Copy, Default)]
+pub struct QueryContext<'a> {
+    /// The search index for a `search` stage.
+    pub search: Option<&'a dyn SearchSource>,
+    /// Snapshots an `as_of` stage may read from: one whose change-feed head is the
+    /// asked position answers the query.
+    pub snapshots: &'a [Snapshot],
+    /// Where to record the query's shape, latency and reads (DRIP-015).
+    pub workload: Option<&'a adaptive::Workload>,
 }
 
 // ---------------------------------------------------------------------------
@@ -232,17 +264,32 @@ enum Access {
     },
 }
 
+/// `sort field | limit n` right after the filters, read in index order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Ordered {
+    /// Position of the sort field in the index. Every field before it is fixed by an
+    /// equality filter.
+    pos: usize,
+    descending: bool,
+    n: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct IndexPlan {
     name: String,
-    field: String,
+    fields: Vec<String>,
     /// The part of the index the covered filters select.
     range: IndexRange,
     /// Positions in `pushed` of the filters the range stands for.
     covered: Vec<usize>,
-    /// `sort field | limit n` right after the filters: read in index order
-    /// (descending when the flag is set) and stop after `n` matches.
-    ordered: Option<(bool, u64)>,
+    /// Read in index order (descending when the flag is set) and stop after `n` matches.
+    ordered: Option<Ordered>,
+    /// Estimated entries in `range` (NaN: not estimated, the path came from the cache).
+    estimate: f64,
+    /// `estimate` is an exact count, not an estimate.
+    counted: bool,
+    /// Estimated cost in record reads.
+    cost: f64,
 }
 
 impl IndexPlan {
@@ -266,6 +313,12 @@ struct Plan {
     rest: Vec<Op>,
     /// Why an index that looked usable was not used, for `explain`.
     notes: Vec<String>,
+    /// The `as_of` position, if the query has one.
+    as_of: Option<driply_core::FeedPosition>,
+    /// The candidates the planner weighed and the outcome, for `explain`.
+    choice: Vec<String>,
+    /// The access path came from the plan cache.
+    cached: bool,
 }
 
 fn bind(param: &Param, params: &Params) -> Result<Value> {
@@ -295,10 +348,30 @@ fn plan(query: &Query, params: &Params, opts: &ExecOptions) -> Result<Plan> {
     }
     let mut ops = Vec::with_capacity(query.stages.len());
     let mut search: Option<String> = None;
+    let mut as_of = None;
     for (i, stage) in query.stages.iter().enumerate() {
-        if let Stage::Search(param) = stage {
+        if let Stage::AsOf(param) = stage {
             if i != 0 {
-                return Err(Error::invalid(format!("`search` must be the first stage, not stage {}", i + 1)));
+                return Err(Error::invalid(format!("`as_of` must be the first stage, not stage {}", i + 1)));
+            }
+            match bind(param, params)? {
+                Value::Str(text) => as_of = Some(parse_position(&text)?),
+                other => {
+                    return Err(Error::invalid(format!(
+                        "`as_of` takes a change-feed position (a string), not {}",
+                        other.type_name()
+                    )))
+                }
+            }
+            continue;
+        }
+        if let Stage::Search(param) = stage {
+            let first = if as_of.is_some() { 1 } else { 0 };
+            if i != first {
+                return Err(Error::invalid(format!(
+                    "`search` must be the first stage (after `as_of`, if any), not stage {}",
+                    i + 1
+                )));
             }
             match bind(param, params)? {
                 Value::Str(text) => search = Some(text),
@@ -341,27 +414,28 @@ fn plan(query: &Query, params: &Params, opts: &ExecOptions) -> Result<Plan> {
             Stage::Sort { field, descending } => Op::Sort { field: field.clone(), descending: *descending },
             Stage::Limit(n) => Op::Limit(*n),
             Stage::Count => Op::Count,
-            Stage::Search(_) => unreachable!("handled above"),
-            Stage::AsOf(_) => {
-                return Err(Error::invalid("`as_of` is a gated extension and is not enabled in this build"))
-            }
+            Stage::Search(_) | Stage::AsOf(_) => unreachable!("handled above"),
         });
     }
+    let base = Plan {
+        collection: query.collection.clone(),
+        access: Access::Scan,
+        pushed: Vec::new(),
+        stop_after: None,
+        count_while_reading: false,
+        rest: Vec::new(),
+        notes: Vec::new(),
+        as_of,
+        choice: Vec::new(),
+        cached: false,
+    };
     if let Some(text) = search {
         // Every later stage works on the matches, in the order written.
         let top = match ops.first() {
             Some(Op::Limit(n)) => *n,
             _ => DEFAULT_SEARCH_TOP,
         };
-        return Ok(Plan {
-            collection: query.collection.clone(),
-            access: Access::Search { text, top },
-            pushed: Vec::new(),
-            stop_after: None,
-            count_while_reading: false,
-            rest: ops,
-            notes: Vec::new(),
-        });
+        return Ok(Plan { access: Access::Search { text, top }, rest: ops, ..base });
     }
     let split = ops.iter().position(|op| !matches!(op, Op::Filter(_))).unwrap_or(ops.len());
     let rest = ops.split_off(split);
@@ -384,133 +458,7 @@ fn plan(query: &Query, params: &Params, opts: &ExecOptions) -> Result<Plan> {
         _ => None,
     };
     let count_while_reading = matches!(rest.first(), Some(Op::Count));
-    Ok(Plan {
-        collection: query.collection.clone(),
-        access,
-        pushed,
-        stop_after,
-        count_while_reading,
-        rest,
-        notes: Vec::new(),
-    })
-}
-
-/// Replace a scan by an index read where the answer is certain to be the same.
-///
-/// The scan is the definition of the result, including its errors: a filter that
-/// meets a field of another type fails the query. An index read skips records, so
-/// it is only chosen when no skipped record could have failed a filter:
-/// * the filter turned into an index range must come after nothing but filters that
-///   cannot fail (on `id` or `_version`, against `null`, or on an indexed field);
-/// * a filter on an indexed field cannot fail when the index shows that the field
-///   holds only values of the compared type, null, or nothing. That is checked here
-///   with two bounded reads, so the choice is made per execution.
-///
-/// Choice when several indexes qualify: a sorted read of the sort field's own range,
-/// then the first equality filter, then the first range filter, then a sorted read
-/// of the whole index for `sort | limit`. There are no statistics.
-fn choose_index<T: Read + ?Sized>(tx: &T, plan: &mut Plan) -> Result<()> {
-    if plan.access != Access::Scan || plan.stop_after == Some(0) {
-        return Ok(());
-    }
-    let ready: Vec<IndexInfo> =
-        tx.indexes(&plan.collection)?.into_iter().filter(|i| i.state == IndexState::Ready).collect();
-    if ready.is_empty() {
-        return Ok(());
-    }
-    struct Candidate {
-        name: String,
-        field: String,
-        range: IndexRange,
-        covered: Vec<usize>,
-    }
-    let mut candidates: Vec<Candidate> = Vec::new();
-    let mut all_safe = true;
-    for (i, p) in plan.pushed.iter().enumerate() {
-        if matches!(p.field.as_str(), "id" | "_version") {
-            continue; // type-checked when the query was planned
-        }
-        let index = ready.iter().find(|x| x.field == p.field);
-        if !matches!(p.rhs, Value::Null) {
-            // Can fail on a record holding another type, unless an index rules that out.
-            let clean = match index {
-                None => false,
-                Some(ix) => match tx.open_index(&plan.collection, &ix.name)? {
-                    Some(h) => tx.index_holds_only(&h, IndexKind::of(Some(&p.rhs)))?,
-                    None => false,
-                },
-            };
-            if !clean {
-                if let Some(ix) = index {
-                    plan.notes.push(format!(
-                        "index {} not used for `{} {} {}`: some record holds a {} of another type, which the scan must report",
-                        ix.name,
-                        p.field,
-                        p.op.symbol(),
-                        show(&p.rhs),
-                        p.field
-                    ));
-                }
-                all_safe = false;
-                break;
-            }
-        }
-        let Some(ix) = index else { continue };
-        let op = match p.op {
-            Cmp::Eq => IndexOp::Eq,
-            Cmp::Ne => IndexOp::Ne,
-            Cmp::Gt => IndexOp::Gt,
-            Cmp::Ge => IndexOp::Ge,
-            Cmp::Lt => IndexOp::Lt,
-            Cmp::Le => IndexOp::Le,
-        };
-        let Some(range) = IndexRange::for_filter(op, &p.rhs) else { continue };
-        match candidates.iter_mut().find(|c| c.name == ix.name) {
-            Some(c) => {
-                c.range = c.range.intersect(&range);
-                c.covered.push(i);
-            }
-            None => {
-                candidates.push(Candidate { name: ix.name.clone(), field: ix.field.clone(), range, covered: vec![i] })
-            }
-        }
-    }
-    // `sort f | limit n` directly after the filters can stop early in index order, but
-    // only if no filter can fail on a record the early stop never reads.
-    let sorted = match (plan.rest.first(), plan.rest.get(1)) {
-        (Some(Op::Sort { field, descending }), Some(Op::Limit(n))) if all_safe => {
-            ready.iter().find(|x| &x.field == field).map(|ix| (ix, *descending, *n))
-        }
-        _ => None,
-    };
-    let chosen = if let Some(pos) = sorted.and_then(|(ix, ..)| candidates.iter().position(|c| c.name == ix.name)) {
-        let c = candidates.swap_remove(pos);
-        let (_, descending, n) = sorted.expect("checked above");
-        Some(IndexPlan {
-            name: c.name,
-            field: c.field,
-            range: c.range,
-            covered: c.covered,
-            ordered: Some((descending, n)),
-        })
-    } else if let Some(pos) =
-        candidates.iter().position(|c| c.range.is_single_value()).or(if candidates.is_empty() { None } else { Some(0) })
-    {
-        let c = candidates.swap_remove(pos);
-        Some(IndexPlan { name: c.name, field: c.field, range: c.range, covered: c.covered, ordered: None })
-    } else {
-        sorted.map(|(ix, descending, n)| IndexPlan {
-            name: ix.name.clone(),
-            field: ix.field.clone(),
-            range: IndexRange::all(),
-            covered: Vec::new(),
-            ordered: Some((descending, n)),
-        })
-    };
-    if let Some(ip) = chosen {
-        plan.access = Access::Index(ip);
-    }
-    Ok(())
+    Ok(Plan { access, pushed, stop_after, count_while_reading, rest, ..base })
 }
 
 // ---------------------------------------------------------------------------
@@ -711,34 +659,37 @@ fn read_index<'p, T: Read + ?Sized>(
         }
     }
 
-    if let Some((descending, n)) = ip.ordered {
-        // Walk the distinct values in sort order. Inside one value the entries are in id
-        // order, which is the tie-break `sort` uses in both directions.
+    if let Some(Ordered { pos, descending, n }) = ip.ordered {
+        // Walk the distinct values of the sort field in sort order (the fields before it
+        // are fixed). Inside one value of the index's last field the entries are in id
+        // order, which is the tie-break `sort` uses in both directions. When fields follow
+        // the sort field, a group is ordered by them instead, so its ids are sorted here.
+        let ids_in_order = pos + 1 == ip.fields.len();
         let mut range = ip.range.clone();
         while c.matched < n {
             check_deadline(opts)?;
             let peek = tx.index_entries(&index, &range, None, 1, descending)?;
             let Some(first) = peek.first() else { break };
-            let value_key = first.value_key().to_vec();
-            let group = range.only_value(&value_key);
+            let group_key = first.group_key(pos + 1).to_vec();
+            let group = range.only_value(&group_key);
             // Long strings share an entry prefix: those rows are ordered here instead.
-            let mut unordered: Option<Vec<Row>> = first.is_truncated().then(Vec::new);
+            let truncated = first.is_truncated_at(pos);
+            let streaming = ids_in_order && !truncated;
+            let mut collected: Vec<String> = Vec::new();
             let mut after: Option<Vec<u8>> = None;
             'group: loop {
                 // Ask for no more entries than rows still wanted, so a small `limit` stays
                 // inside a small read bound.
-                let want = if unordered.is_some() { 256 } else { (n - c.matched).min(256) };
+                let want = if streaming { (n - c.matched).min(256) } else { 256 };
                 let Some(p) = page(&group, after.as_deref(), want)? else { return Ok(None) };
                 for e in &p {
-                    let row = fetch(&e.id)?;
-                    match &mut unordered {
-                        Some(rows) => rows.push(row),
-                        None => {
-                            c.accept(row)?;
-                            if c.matched >= n {
-                                break 'group;
-                            }
+                    if streaming {
+                        c.accept(fetch(&e.id)?)?;
+                        if c.matched >= n {
+                            break 'group;
                         }
+                    } else {
+                        collected.push(e.id.clone());
                     }
                 }
                 match p.last() {
@@ -746,13 +697,27 @@ fn read_index<'p, T: Read + ?Sized>(
                     _ => break,
                 }
             }
-            for row in sort_rows(unordered.unwrap_or_default(), &ip.field, descending) {
-                if c.matched >= n {
-                    break;
+            if truncated {
+                let mut rows = Vec::with_capacity(collected.len());
+                for id in &collected {
+                    rows.push(fetch(id)?);
                 }
-                c.accept(row)?;
+                for row in sort_rows(rows, &ip.fields[pos], descending) {
+                    if c.matched >= n {
+                        break;
+                    }
+                    c.accept(row)?;
+                }
+            } else {
+                collected.sort();
+                for id in &collected {
+                    if c.matched >= n {
+                        break;
+                    }
+                    c.accept(fetch(id)?)?;
+                }
             }
-            range = if descending { range.below_value(&value_key) } else { range.above_value(&value_key) };
+            range = if descending { range.below_value(&group_key) } else { range.above_value(&group_key) };
         }
         return Ok(Some(c));
     }
@@ -799,7 +764,7 @@ fn read_index<'p, T: Read + ?Sized>(
 
 /// Execute a parsed query against a read or write transaction.
 pub fn execute<T: Read + ?Sized>(tx: &T, query: &Query, params: &Params, opts: &ExecOptions) -> Result<Output> {
-    execute_with(tx, query, params, opts, None)
+    execute_ctx(tx, query, params, opts, &QueryContext::default())
 }
 
 fn no_search_index() -> Error {
@@ -848,16 +813,65 @@ pub fn execute_with<T: Read + ?Sized>(
     opts: &ExecOptions,
     search: Option<&dyn SearchSource>,
 ) -> Result<Output> {
-    let mut plan = plan(query, params, opts)?;
-    check_deadline(opts)?;
-    choose_index(tx, &mut plan)?;
+    execute_ctx(tx, query, params, opts, &QueryContext { search, ..Default::default() })
+}
+
+/// Like [`execute`], with everything a query may use besides its transaction: a search
+/// index, snapshots for `as_of`, and a workload recorder.
+pub fn execute_ctx<T: Read + ?Sized>(
+    tx: &T,
+    query: &Query,
+    params: &Params,
+    opts: &ExecOptions,
+    ctx: &QueryContext<'_>,
+) -> Result<Output> {
+    run_query(tx, query, params, opts, ctx, None)
+}
+
+fn run_query<T: Read + ?Sized>(
+    tx: &T,
+    query: &Query,
+    params: &Params,
+    opts: &ExecOptions,
+    ctx: &QueryContext<'_>,
+    cache: Option<(&PlanCache, String)>,
+) -> Result<Output> {
+    let started = Instant::now();
+    let result = (|| {
+        let plan = plan(query, params, opts)?;
+        check_deadline(opts)?;
+        match plan.as_of {
+            None => run_plan(tx, plan, opts, ctx, cache.as_ref(), None),
+            Some(position) => match asof::resolve(tx, &position, &plan.collection, ctx.snapshots, opts)? {
+                (None, answer) => run_plan(tx, plan, opts, ctx, cache.as_ref(), Some(answer)),
+                (Some(snapshot), answer) => run_plan(snapshot, plan, opts, ctx, cache.as_ref(), Some(answer)),
+            },
+        }
+    })();
+    if let Some(w) = ctx.workload {
+        w.record(query, &result, started.elapsed());
+    }
+    result
+}
+
+fn run_plan<T: Read + ?Sized>(
+    tx: &T,
+    mut plan: Plan,
+    opts: &ExecOptions,
+    ctx: &QueryContext<'_>,
+    cache: Option<&(&PlanCache, String)>,
+    as_of: Option<AsOfAnswer>,
+) -> Result<Output> {
+    planner::choose(tx, &mut plan, opts, cache)?;
     let plan = &plan;
 
     let mut index_lag = None;
+    let mut access = String::new();
     let read = match &plan.access {
         Access::Search { text, top } => {
-            let (c, lag) = read_search(tx, plan, text, *top, opts, search)?;
+            let (c, lag) = read_search(tx, plan, text, *top, opts, ctx.search)?;
             index_lag = Some(lag);
+            access.push_str("search");
             c
         }
         Access::Point(id) => {
@@ -868,12 +882,27 @@ pub fn execute_with<T: Read + ?Sized>(
                     c.accept(to_row(rec))?;
                 }
             }
+            access.push_str("point");
             c
         }
-        Access::Scan => read_scan(tx, plan, opts)?,
+        Access::Scan => {
+            access.push_str("scan");
+            read_scan(tx, plan, opts)?
+        }
         Access::Index(ip) => match read_index(tx, plan, ip, opts)? {
-            Some(c) => c,
-            None => read_scan(tx, plan, opts)?,
+            Some(c) => {
+                access = format!("index {}", ip.name);
+                if ip.counts_entries(plan) {
+                    access.push_str(" (count)");
+                } else if ip.ordered.is_some() {
+                    access.push_str(" (sorted)");
+                }
+                c
+            }
+            None => {
+                access = format!("scan (index {} passed the bound)", ip.name);
+                read_scan(tx, plan, opts)?
+            }
         },
     };
     let Collector { mut rows, matched, scanned, .. } = read;
@@ -904,7 +933,7 @@ pub fn execute_with<T: Read + ?Sized>(
             }
         }
     }
-    Ok(Output { rows, count, scanned, index_lag })
+    Ok(Output { rows, count, scanned, index_lag, access, plan_cached: plan.cached, as_of })
 }
 
 /// Parse and execute in one step.
@@ -924,19 +953,35 @@ pub fn run_with<T: Read + ?Sized>(
 }
 
 /// Remembers parsed queries by their text, so a query run many times is tokenized and
-/// parsed once. Parameters are bound, and the access path (scan, point lookup or
-/// index) is chosen, on every run: that choice depends on the parameter values and on
-/// what the indexes hold at that moment, so it is not cached.
+/// parsed once, and remembers the access path chosen for each text and parameter types
+/// (ADR 0015).
 ///
-/// Holds at most `capacity` queries; when full it is emptied and starts again.
+/// A remembered path is reused only while the ready indexes of the collection are the
+/// same (names and fields), no index was analysed again, and the number of records
+/// differs by at most a quarter from when it was chosen; otherwise it is chosen again.
+/// Reusing a path skips the cost estimates, never the checks that make an index read
+/// give the scan's answer: those run on every execution, with the parameter values of
+/// that execution.
+///
+/// Holds at most `capacity` queries and as many paths; when full it is emptied and
+/// starts again.
 pub struct PlanCache {
     parsed: Mutex<HashMap<String, Arc<Query>>>,
+    paths: Mutex<HashMap<String, planner::CachedPath>>,
     capacity: usize,
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 
 impl PlanCache {
     pub fn new(capacity: usize) -> PlanCache {
-        PlanCache { parsed: Mutex::new(HashMap::new()), capacity: capacity.max(1) }
+        PlanCache {
+            parsed: Mutex::new(HashMap::new()),
+            paths: Mutex::new(HashMap::new()),
+            capacity: capacity.max(1),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
     }
 
     /// The parsed form of `text`, from the cache when it was parsed before. Text that
@@ -956,7 +1001,7 @@ impl PlanCache {
     }
 
     pub fn run<T: Read + ?Sized>(&self, tx: &T, text: &str, params: &Params, opts: &ExecOptions) -> Result<Output> {
-        execute(tx, &*self.parse(text)?, params, opts)
+        self.run_ctx(tx, text, params, opts, &QueryContext::default())
     }
 
     /// Like [`PlanCache::run`], with a search index for the `search` stage.
@@ -968,15 +1013,64 @@ impl PlanCache {
         opts: &ExecOptions,
         search: Option<&dyn SearchSource>,
     ) -> Result<Output> {
-        execute_with(tx, &*self.parse(text)?, params, opts, search)
+        self.run_ctx(tx, text, params, opts, &QueryContext { search, ..Default::default() })
     }
 
+    /// Like [`PlanCache::run`], with a [`QueryContext`].
+    pub fn run_ctx<T: Read + ?Sized>(
+        &self,
+        tx: &T,
+        text: &str,
+        params: &Params,
+        opts: &ExecOptions,
+        ctx: &QueryContext<'_>,
+    ) -> Result<Output> {
+        let query = self.parse(text)?;
+        run_query(tx, &query, params, opts, ctx, Some((self, planner::cache_key(text, params))))
+    }
+
+    /// Queries remembered.
     pub fn len(&self) -> usize {
         self.parsed.lock().map(|m| m.len()).unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Access paths remembered.
+    pub fn paths(&self) -> usize {
+        self.paths.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// How often a remembered path was reused, and how often one had to be chosen.
+    pub fn path_hits(&self) -> (u64, u64) {
+        (self.hits.load(AtomicOrdering::Relaxed), self.misses.load(AtomicOrdering::Relaxed))
+    }
+
+    /// Forget every access path (parsed queries stay).
+    pub fn clear_paths(&self) {
+        if let Ok(mut m) = self.paths.lock() {
+            m.clear();
+        }
+    }
+
+    fn path(&self, key: &str) -> Option<planner::CachedPath> {
+        self.paths.lock().ok().and_then(|m| m.get(key).cloned())
+    }
+
+    fn remember_path(&self, key: &str, path: planner::CachedPath) {
+        if let Ok(mut m) = self.paths.lock() {
+            if m.len() >= self.capacity && !m.contains_key(key) {
+                m.clear();
+            }
+            m.insert(key.to_string(), path);
+        }
+    }
+
+    fn count(&self, hit: bool) {
+        let counter = if hit { &self.hits } else { &self.misses };
+        counter.fetch_add(1, AtomicOrdering::Relaxed);
     }
 }
 
@@ -996,10 +1090,10 @@ fn show(v: &Value) -> String {
     }
 }
 
-/// Describe how a query would run, without running it. The output is the actual
-/// plan the executor uses plus a worst-case read bound.
+/// Describe how a query would run, without running it: the plan the executor uses, the
+/// candidates the planner weighed with their estimates, and a worst-case read bound.
 pub fn explain<T: Read + ?Sized>(tx: &T, query: &Query, params: &Params, opts: &ExecOptions) -> Result<String> {
-    explain_with(tx, query, params, opts, None)
+    explain_ctx(tx, query, params, opts, &QueryContext::default())
 }
 
 /// Like [`explain`], with the search index the query would run with.
@@ -1010,16 +1104,46 @@ pub fn explain_with<T: Read + ?Sized>(
     opts: &ExecOptions,
     search: Option<&dyn SearchSource>,
 ) -> Result<String> {
-    let mut plan = plan(query, params, opts)?;
-    choose_index(tx, &mut plan)?;
+    explain_ctx(tx, query, params, opts, &QueryContext { search, ..Default::default() })
+}
+
+/// Like [`explain`], with a [`QueryContext`] (search index, snapshots for `as_of`).
+pub fn explain_ctx<T: Read + ?Sized>(
+    tx: &T,
+    query: &Query,
+    params: &Params,
+    opts: &ExecOptions,
+    ctx: &QueryContext<'_>,
+) -> Result<String> {
+    let plan = plan(query, params, opts)?;
+    match plan.as_of {
+        None => explain_plan(tx, plan, opts, ctx, None),
+        Some(position) => match asof::resolve(tx, &position, &plan.collection, ctx.snapshots, opts)? {
+            (None, answer) => explain_plan(tx, plan, opts, ctx, Some(answer)),
+            (Some(snapshot), answer) => explain_plan(snapshot, plan, opts, ctx, Some(answer)),
+        },
+    }
+}
+
+fn explain_plan<T: Read + ?Sized>(
+    tx: &T,
+    mut plan: Plan,
+    opts: &ExecOptions,
+    ctx: &QueryContext<'_>,
+    as_of: Option<AsOfAnswer>,
+) -> Result<String> {
+    planner::choose(tx, &mut plan, opts, None)?;
     let exists = tx.collection_exists(&plan.collection)?;
     let mut out = String::new();
     let _ =
         writeln!(out, "source: {}{}", plan.collection, if exists { "" } else { " (no such collection: empty result)" });
+    if let Some(answer) = &as_of {
+        let _ = writeln!(out, "as_of: {}", answer.describe());
+    }
     let _ = writeln!(out, "catalog version: {}", tx.catalog_version()?);
     let worst = match &plan.access {
         Access::Search { text, top } => {
-            let source = search.ok_or_else(no_search_index)?;
+            let source = ctx.search.ok_or_else(no_search_index)?;
             let _ = writeln!(out, "access: search {} for {text:?}", source.describe());
             let _ = writeln!(out, "  the best {top} matches, best first (ties by id), each with its score in _score");
             let _ = writeln!(
@@ -1040,11 +1164,12 @@ pub fn explain_with<T: Read + ?Sized>(
             opts.max_scan_rows as u64
         }
         Access::Index(ip) => {
-            let _ = writeln!(
-                out,
-                "access: index {} on field {}, bounded at {} index entries",
-                ip.name, ip.field, opts.max_scan_rows
-            );
+            let on = if ip.fields.len() == 1 {
+                format!("field {}", ip.fields[0])
+            } else {
+                format!("fields {}", ip.fields.join(", "))
+            };
+            let _ = writeln!(out, "access: index {} on {on}, bounded at {} index entries", ip.name, opts.max_scan_rows);
             for &i in &ip.covered {
                 let p = &plan.pushed[i];
                 let _ = writeln!(out, "  index range from: filter {} {} {}", p.field, p.op.symbol(), show(&p.rhs));
@@ -1054,11 +1179,12 @@ pub fn explain_with<T: Read + ?Sized>(
             }
             let _ = if ip.counts_entries(&plan) {
                 writeln!(out, "  count index entries; no record is read")
-            } else if let Some((descending, n)) = ip.ordered {
+            } else if let Some(o) = ip.ordered {
                 writeln!(
                     out,
-                    "  read records in index order ({}), stop after {n} matching records",
-                    if descending { "desc" } else { "asc" }
+                    "  read records in index order ({}), stop after {} matching records",
+                    if o.descending { "desc" } else { "asc" },
+                    o.n
                 )
             } else if ip.range.is_single_value() {
                 writeln!(out, "  read the matching records, which the index lists in id order")
@@ -1095,6 +1221,9 @@ pub fn explain_with<T: Read + ?Sized>(
             Op::Limit(n) => writeln!(out, "then: limit {n}"),
             Op::Count => writeln!(out, "then: count"),
         };
+    }
+    for line in &plan.choice {
+        let _ = writeln!(out, "plan choice: {line}");
     }
     let bounded = if !exists { 0 } else { worst };
     let _ = writeln!(out, "estimated cost: at most {bounded} record reads");

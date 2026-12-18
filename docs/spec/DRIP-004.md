@@ -1,5 +1,7 @@
 # DRIP-004 — DriplyQL language
 
+Status: implemented in `driply-ql` (ADR 0006 single-field indexes; ADR 0015 compound indexes, statistics, cost-based plans, plan cache and an exact-only `as_of`). SQL adapter not started.
+
 MVP: typed, deterministic pipeline queries. Proposed grammar (EBNF):
 ```ebnf
 query = "from" ident { "|" stage } ;
