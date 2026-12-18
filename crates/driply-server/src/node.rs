@@ -155,6 +155,9 @@ impl Node {
         let log = RedbLogStore::open_on(vfs.as_ref(), &config.data_dir.join("raft.redb"), &at_rest)?;
         let sm = GroupStateMachine::open_on(vfs.clone(), &config.data_dir.join("state"), at_rest)?;
         let audit = NodeAudit::open(vfs.as_ref(), config.id, &config.data_dir.join("audit").join("node.drip"))?;
+        if let Some(dir) = &config.backup_dir {
+            vfs.create_dir_all(dir)?;
+        }
 
         let peer_client = tls::client_config(&config.cluster_tls, true)?;
         let network = GrpcNetwork::new(config.id, config.members.clone(), peer_client);

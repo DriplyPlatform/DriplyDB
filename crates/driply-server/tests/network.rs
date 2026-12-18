@@ -83,6 +83,9 @@ impl Ca {
 struct Cluster {
     dir: PathBuf,
     ca: Ca,
+    key_file: PathBuf,
+    /// Cluster addresses of every node started so far.
+    members: BTreeMap<u64, SocketAddr>,
     nodes: BTreeMap<u64, Node>,
     operator: String,
 }
@@ -116,25 +119,12 @@ impl Cluster {
             members.insert(id, l.cluster.local_addr().unwrap());
             listeners.insert(id, l);
         }
-        let mut nodes = BTreeMap::new();
+        let mut cluster = Cluster { dir, ca, key_file, members, nodes: BTreeMap::new(), operator: String::new() };
         for (id, l) in listeners {
-            let config = NodeConfig {
-                id,
-                data_dir: dir.join(format!("node-{id}")),
-                key_file: key_file.clone(),
-                members: members.clone(),
-                cluster_tls: ca.issue(&tls::node_name(id)),
-                api_tls: ca.issue(API_NAME),
-                raft: raft_config(),
-                limits: Limits::default(),
-                anchor_every: Duration::from_millis(300),
-                backup_dir: None,
-                accept_pilot_data_loss: true,
-            };
-            nodes.insert(id, Node::start(config, l).await.unwrap());
+            let node = Node::start(cluster.config(id), l).await.unwrap();
+            cluster.nodes.insert(id, node);
         }
-        nodes[&1].initialize(BTreeSet::from([1, 2, 3])).await.unwrap();
-        let mut cluster = Cluster { dir, ca, nodes, operator: String::new() };
+        cluster.nodes[&1].initialize(BTreeSet::from([1, 2, 3])).await.unwrap();
         // Right after the first election leadership may still move; retry at the new leader.
         let deadline = tokio::time::Instant::now() + WAIT;
         cluster.operator = loop {
@@ -146,6 +136,32 @@ impl Cluster {
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
         cluster
+    }
+
+    fn config(&self, id: u64) -> NodeConfig {
+        NodeConfig {
+            id,
+            data_dir: self.dir.join(format!("node-{id}")),
+            key_file: self.key_file.clone(),
+            members: self.members.clone(),
+            cluster_tls: self.ca.issue(&tls::node_name(id)),
+            api_tls: self.ca.issue(API_NAME),
+            raft: raft_config(),
+            limits: Limits::default(),
+            anchor_every: Duration::from_millis(300),
+            backup_dir: Some(self.dir.join(format!("backups-{id}"))),
+            accept_pilot_data_loss: true,
+        }
+    }
+
+    /// Start one more node, not yet a member of the group.
+    async fn start_spare(&mut self, id: u64) -> SocketAddr {
+        let l = Listeners { public: bind().await, cluster: bind().await, private: bind().await };
+        let addr = l.cluster.local_addr().unwrap();
+        self.members.insert(id, addr);
+        let node = Node::start(self.config(id), l).await.unwrap();
+        self.nodes.insert(id, node);
+        addr
     }
 
     async fn leader(&self) -> u64 {
@@ -539,6 +555,75 @@ async fn both_audit_chains_record_and_verify() {
     let mut edited = replicated.clone();
     edited[0].principal = "someone-else".into();
     assert!(verify_chain(&edited).is_err());
+    c.stop().await;
+}
+
+/// The operator calls for membership and backups, over TLS on the private listener:
+/// a fourth node joins (learner, then voter) and catches up, a backup is written while
+/// the group runs, the node is removed again, and each action is in the audit chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_operator_adds_and_removes_a_node_and_takes_a_backup() {
+    let mut c = Cluster::start("members").await;
+    let writer = c.issue(5, pb::Role::Writer, &[], day_from_now()).await;
+    let leader = c.leader().await;
+    c.client(leader).execute(authed(&writer, execute("before-join", vec![put("k", "a", 1)]))).await.unwrap();
+
+    // Only operator tokens may change the membership or take a backup.
+    let refused = c.admin(leader).backup(authed(&writer, pb::BackupRequest { name: "b".into() })).await.unwrap_err();
+    assert_ne!(refused.code(), Code::Ok);
+    // ... and not on the public listener at all.
+    let mut admin_on_public = AdminClient::new(c.api_channel(c.nodes[&leader].public_addr));
+    let e = admin_on_public.remove_node(authed(&c.operator, pb::RemoveNodeRequest { node: 2 })).await.unwrap_err();
+    assert_eq!(e.code(), Code::Unimplemented);
+
+    // Node 4 joins.
+    let addr = c.start_spare(4).await;
+    let add = pb::AddNodeRequest { node: 4, cluster_addr: addr.to_string() };
+    let status = c.admin(leader).add_node(authed(&c.operator, add)).await.unwrap().into_inner();
+    assert_eq!(status.voters, vec![1, 2, 3, 4], "{status:?}");
+    c.client(leader).execute(authed(&writer, execute("after-join", vec![put("k", "b", 2)]))).await.unwrap();
+    let written = c.nodes[&leader].core.raft.metrics().borrow_watched().last_applied.unwrap().index;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let m = c.nodes[&4].core.raft.metrics().borrow_watched().clone();
+        if m.last_applied.is_some_and(|l| l.index >= written) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "node 4 did not catch up: {m:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // A backup of the running group, on the leader, into its backup directory.
+    let b = c.admin(leader).backup(authed(&c.operator, pb::BackupRequest { name: "first.bak".into() })).await;
+    let b = b.unwrap().into_inner();
+    assert!(b.log_index >= written && b.bytes > 0, "{b:?}");
+    let file = c.dir.join(format!("backups-{leader}")).join("first.bak");
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), b.bytes);
+    let again = c.admin(leader).backup(authed(&c.operator, pb::BackupRequest { name: "first.bak".into() })).await;
+    assert_eq!(code_of(&again.unwrap_err()), "conflict");
+    for bad in ["", "../escape", ".hidden", "x.partial", "a/b"] {
+        let e = c.admin(leader).backup(authed(&c.operator, pb::BackupRequest { name: bad.into() })).await;
+        assert_eq!(code_of(&e.unwrap_err()), "invalid_input", "{bad:?}");
+    }
+    let key = ServerKey::load(&c.key_file).unwrap();
+    let meta = driply_server::state_machine::read_backup(&driply_server::vfs::OsFs, &key.at_rest(), &file).unwrap();
+    assert_eq!(meta.last_log_id.unwrap().index, b.log_index);
+
+    // Node 4 leaves again.
+    let leader = c.leader().await;
+    let status =
+        c.admin(leader).remove_node(authed(&c.operator, pb::RemoveNodeRequest { node: 4 })).await.unwrap().into_inner();
+    assert_eq!(status.voters, vec![1, 2, 3], "{status:?}");
+    c.client(c.leader().await).execute(authed(&writer, execute("after-leave", vec![put("k", "c", 3)]))).await.unwrap();
+
+    let export = pb::ExportAuditRequest { node: 0, after_seq: 0, limit: 1000 };
+    let leader = c.leader().await;
+    let chain =
+        to_entries(c.admin(leader).export_audit(authed(&c.operator, export)).await.unwrap().into_inner().entries);
+    for action in ["membership.add", "membership.remove", "backup"] {
+        assert!(chain.iter().any(|e| e.action == action), "no {action} in {chain:?}");
+    }
+    verify_chain(&chain).unwrap();
     c.stop().await;
 }
 

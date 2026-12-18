@@ -542,9 +542,11 @@ Everything is in `crates/driply-server`; no other crate was changed. Every build
 **What this part does not cover** (honestly):
 
 - Everything that needs core changes (section 17): consistent reads within a transaction, a transaction
-  seeing its own writes, non-blocking snapshots, the encrypted Raft log, a reserved keyspace.
+  seeing its own writes, non-blocking snapshots, the encrypted Raft log, a reserved keyspace. (The second
+  part, below, adds non-blocking snapshots and the encrypted log.)
 - Membership changes, routing between several groups, the system group as a separate group (workspace 0
   of the one group plays that role here), moves, backups, rolling upgrades. Membership is fixed at start.
+  (The second part adds membership changes and backups.)
 - The simulation runs one group of three with OpenRaft's own simulated runtime; it does not simulate
   gRPC, TLS or real sockets (those are covered only by the localhost tests), clock skew between nodes, or
   a disk that lies about sync. The crash tests model a journaling filesystem (directory changes kept in
@@ -568,6 +570,66 @@ Everything is in `crates/driply-server`; no other crate was changed. Every build
 5. **The audit chains use plain SHA-256**, not a keyed hash: anyone can verify an export, and anyone with
    write access to the files could rebuild a whole chain (section 8 already says so).
 
+### S1, second part: what is added (branch `claude/server-s1-part2-d0d35a`)
+
+This part uses the core pieces that have now landed (owned snapshots, backup from a snapshot, the change
+feed: C1, C2, C7) and adds encryption at rest, membership changes and backups. Again only
+`crates/driply-server` changed; the on-disk format of `.drip` files is untouched.
+
+**What exists now**
+
+| Piece | Where | In one sentence |
+|---|---|---|
+| Group snapshots from `db.snapshot` | `state_machine.rs` (`GroupCut`, `SnapshotJob`) | A Raft snapshot takes an owned `Db::snapshot` of the group database and of every workspace under the lock (a moment), then copies them with `Snapshot::backup_with` while apply carries on; the files are packed to `<name>.tmp`, synced, renamed. The lock is no longer held while copying (C2 met). |
+| Encrypted Raft log | `log_store.rs`, `at_rest.rs` | Every entry, the vote and the purge mark in `raft.redb` are sealed with an ADR 0003 data key (XChaCha20-Poly1305, the storage key as associated data, so a value moved to another key does not open). The data key is wrapped by a key derived from the server key file. |
+| Encrypted workspaces and snapshots | `at_rest.rs`, `state_machine.rs` | Workspace and group databases are ADR 0003 encrypted databases (key derived from the server key file). Snapshot and backup files are additionally sealed as a stream: 1 MiB frames, each sealed with its frame number and a last-frame flag, so cutting, extending, reordering or mixing frames is refused. Three purpose keys (databases, Raft log, snapshots) are derived from the one server key; no new primitive. |
+| Local change-feed followers | `GroupStateMachine::follow` | A reader on a node (an index, a subscription) follows one workspace's change feed (`FeedRead::feed_read`) and reads values from the same snapshot; after a snapshot install replaced the workspace it is told to rebuild from a snapshot (`Follow::Rebuild`), never handed a gap. |
+| Membership changes | `service.rs` `add_node`/`remove_node`, `Admin.AddNode`/`RemoveNode` | Add: the new node becomes a learner and catches up (log or snapshot), then a voter; remove: the voter leaves. OpenRaft moves through a joint configuration both times. Node addresses travel in the membership (`openraft::BasicNode`), so a node learns a new peer's address from the log; the cluster listener checks a sender against the current membership. Each change is written to the replicated audit chain. |
+| Backups of a running group | `GroupStateMachine::backup_to`, `Admin.Backup` | On the leader, after confirming leadership and applying everything committed: one consistent cut of the group and every workspace, written as a sealed snapshot file to `<name>.partial`, synced, renamed to `<name>` and the folder synced. An existing name is never overwritten. Only a plain file name is accepted, inside the node's configured backup directory. |
+| Restore into a new cluster | `state_machine::restore_backup`, `read_backup` | Each node of the new cluster is prepared from the same backup file with the new membership; the log starts empty, in the backed-up term, so the new cluster's terms start above everything in the backup. Command IDs in the backup are still remembered (a retry is not applied twice). |
+
+**Tests and what they showed** (Windows 11, debug build)
+
+| Test | Result |
+|---|---|
+| `tests/simulation.rs` with membership changes: five possible nodes, the group starts with 1-3; spares are started on an empty disk and added (learner, then voter), voters are removed and their disk wiped, while clients write and the network and disks fail as before. The checker also checks that the final voter set is one the acknowledged changes allow, and compares the final voters. | Default run, seeds 0-11: 540 acknowledged writes, 36 crashes, 144 partitions, 11 nodes added, 3 removed, 0 failures (about 80 s). SIM_RESULTS_PLACEHOLDER |
+| `tests/crash.rs` `membership_entries_are_applied_exactly_once_and_survive_*` | A power cut before every file operation while data and membership entries are applied: 152 cuts, 456 disks (`_full`; the default run takes every third cut with three disks, 51 cuts / 153 disks); after every one, state and membership are exactly entries 1..L for the reopened node's applied position L (never below what was acknowledged), and replaying the rest reaches the final state and membership. |
+| `tests/crash.rs` `an_interrupted_backup_leaves_no_file_or_a_whole_one_and_never_touches_the_state*` | A power cut before every file operation of a backup: 119 cuts, 714 disks (`_full`; default 40 cuts / 120 disks); afterwards the backup name is absent (never after the backup was acknowledged) or holds a whole, checkable backup at the right position, the node's state is unchanged, and a second attempt succeeds whatever was left behind. With the `.partial` step removed the test fails (checked once by hand). |
+| `tests/cluster.rs` (in-process cluster, real files) | `no_file_of_a_node_holds_a_written_value_in_the_clear`: a marker value is found in the clear in `raft.redb`, a snapshot and a backup of a cluster without keys (control), and in none of the files of an encrypted cluster; wrong key or no key is refused. Also: a local follower follows the feed and is told to rebuild after a snapshot install; a backup taken during concurrent writes restores into a new cluster (nodes 4-6) with every acknowledged write and old command IDs remembered; nodes added and removed while the data stays. |
+| `tests/network.rs` `the_operator_adds_and_removes_a_node_and_takes_a_backup` | Over TLS on the private listener: writer token refused, the calls do not exist on the public listener, node 4 added and catches up, backup written and readable, same name refused (`conflict`), path-like names refused, node 4 removed, each action in the audit chain. |
+| `at_rest.rs` unit tests | Sealed streams round-trip around frame boundaries; a flipped bit, a cut, an extension, a wrong key, a wrong purpose or frames from another stream are refused; plaintext files are refused by a node with keys and the other way round. |
+
+**What this part does not cover**
+
+- Raft replicas do not catch up from the change feed. Each replica's databases have their own random
+  database ID and per-commit tokens, and the feed carries keys, not values, so a feed position from one
+  replica means nothing on another; a lagging replica still gets log entries or a whole snapshot. The feed is
+  used for followers on the same node (`follow`) and is the base for `Subscribe` later. (Open decision 6.)
+- Snapshot transfer is still a whole file; a snapshot of a large group is copied whole per lagging node.
+- No command-line tool for restore yet: `restore_backup` is a library call, used by the tests.
+- Backups go to the leader's local backup directory only; copying them off the machine is the operator's job.
+- Membership: one change at a time; no automatic removal of a dead node; a removed node's files are not
+  deleted (the operator does that); the simulation removes only when four voters are present.
+- Key rotation of the server key file is not possible yet (ADR 0003 rotation of the wrapped data keys would
+  apply, but there is no operator call).
+
+**Open owner decisions from this part** (each has a recommended default, which the code follows)
+
+6. **Followers catch up by log and snapshot, not by the change feed.** Recommended: keep it so. Making the
+   feed portable across replicas would need replicated database IDs and values in the feed, a format change.
+7. **A backup can only be restored with the same server key file.** Recommended: keep it so for the pilot (a
+   backup is as protected as the cluster). The alternative is a separate backup key, so backups can be
+   handed to someone who cannot read the live cluster.
+8. **Data written by the first pilot (plaintext Raft log) is refused**, not migrated. Recommended: keep (pilot
+   data may be dropped, decision N5).
+9. **Snapshot and backup files are encrypted twice**: the databases inside are ADR 0003 encrypted, and the
+   stream around them is sealed again. Recommended: keep; it costs one more pass and hides file names, sizes
+   of each workspace and the membership in the header.
+10. **The backup directory is per node configuration**, and the operator names only a file inside it.
+    Recommended: keep; an operator token must not be able to write anywhere on the server.
+11. **The server uses `DataKey` from `driply-storage`, which is `#[doc(hidden)]`.** Recommended: make it a
+    supported (but still internal-to-Driply) API, or move the sealing helpers into `driply-storage`.
+
 ## 16. Threat model: the network service (S1 pilot)
 
 **Status: not to be exposed to the internet.** Decision: internet-facing only after an independent
@@ -585,34 +647,36 @@ code does about it today, and which test shows it. Numbers N1–N5 refer to the 
 | S6 | Holder of an agent-scoped token | Touch other agents or ordinary data | Only checkpoints and task leases of the named agents, reading those agents' checkpoints, and `Info`. No records, no transactions. | `network.rs` auth test |
 | S7 | Holder of a revoked or expired token | Keep using it | Revocation is a replicated command; once applied, the next call fails on every node. Expiry is checked against the node's clock on every call. | `network.rs` auth test |
 | S8 | Anyone on the path | Read or alter traffic | TLS 1.3 only (rustls on ring, no OpenSSL), ALPN h2. The rustls build has no TLS 1.2 code compiled in. | `network.rs` (all calls run over TLS); TLS 1.2 refusal is not tested (no TLS 1.2 client can be built here) |
-| S9 | Anyone who can reach the cluster port | Pretend to be a node: vote, append entries, install a snapshot | Mutual TLS under the cluster CA. A request saying "from node 2" must arrive on a connection whose client certificate names `node-2.driply-cluster`, node 2 must be a member and not the receiving node, and the vote or append must be by that node. A dialing node checks the server certificate names the node it meant to reach. | `network.rs` `the_cluster_listener_talks_only_to_the_nodes_its_certificates_name` |
+| S9 | Anyone who can reach the cluster port | Pretend to be a node: vote, append entries, install a snapshot | Mutual TLS under the cluster CA. A request saying "from node 2" must arrive on a connection whose client certificate names `node-2.driply-cluster`, node 2 must be in the current membership (voter or learner, as the receiving node last applied it) and not the receiving node, and the vote or append must be by that node. A dialing node checks the server certificate names the node it meant to reach. | `network.rs` `the_cluster_listener_talks_only_to_the_nodes_its_certificates_name` |
 | S10 | A member node gone bad (its key stolen) | Send a huge or malformed snapshot | Snapshots are capped at 16 GiB, checked end to end with SHA-256 before anything is unpacked, unpacked only to a fresh directory, and switched in atomically. A bad node can still send a well-formed snapshot of false data: mutual TLS proves who, not honesty. | `crash.rs` (install), code reading |
 | S11 | Anyone on the public network | Reach operator calls or metrics | Operator calls and metrics are served on the private listener only; on the public listener they do not exist (`unimplemented`). The private listener refuses a wildcard address and the public address. Whether the private address is really private is the operator's network. | `network.rs` `each_listener_serves_only_its_own_service`; `node.rs` unit test |
 | S12 | Local user on the server machine | Read the server key file | The server refuses to start if the key file is readable by anyone but its owner (Windows: DACL; Unix: mode bits). | `network.rs` `a_node_refuses_to_start_...` |
-| S13 | Local user on the server machine | Read data or the Raft log | Workspace files are owner-only. **The Raft log (`raft.redb`) and snapshots are not encrypted yet** — they hold command values in the clear. Needs core change C6 below. | not met |
+| S13 | Local user on the server machine, or holder of a copied disk or backup | Read data or the Raft log | Every file is owner-only, and none holds a value in the clear: workspace and group databases are ADR 0003 encrypted; every Raft log entry, the vote and the purge mark are sealed with a data key; snapshot and backup files are sealed streams (frame number and last-frame flag bound in, so cut, extended or mixed files are refused). All keys derive from the server key file (purpose keys for databases, log, snapshots). Metadata stays visible (file sizes, the number of log entries, redb's key layout in `raft.redb`). Someone who can read the server key file reads everything (S12). | `cluster.rs` `no_file_of_a_node_holds_a_written_value_in_the_clear` (with a plaintext control); `at_rest.rs` unit tests |
 | S14 | Client with a valid token | Exhaust memory with transactions or huge requests | Limits: 8 MiB per message, 1,000 ops per command, 16 open transactions per token and 4,096 per node, 30 s lifetime and 10 s idle, 10,000 read-set entries, 1,000 rows per scan. Pilot values, not measured. | code reading; not load-tested |
 | S15 | Anyone | Slow TLS handshakes to hold connections | A handshake that takes more than 10 s is dropped. There is no per-source connection limit yet. | code reading |
 | S16 | Someone with the server's account | Rewrite an audit chain | Both chains are hash chains (SHA-256 over a canonical, length-prefixed encoding). Editing, removing or reordering an entry is detectable by anyone holding a later head. Each node writes its chain's head into the replicated chain every few seconds. Rewriting a whole chain is not detectable unless a head was exported elsewhere. | `system.rs` unit tests; `network.rs` `both_audit_chains_record_and_verify` |
 | S17 | Client | Replay a write | Command IDs are kept 24 hours; a retry returns the first result. A retry whose first attempt is older than 24 hours is refused, not applied again; a first-attempt time more than 5 minutes in the future is refused. | `state_machine.rs` unit tests; `network.rs` data test |
+| S18 | Holder of an operator token | Take over the group by adding a node of their own, or shrink it below a majority | Membership calls are operator-only and exist only on the private listener. A node added still needs a certificate from the cluster CA naming it (S9), so an operator token alone cannot add a machine the CA did not certify. Every change goes through joint consensus and is written to the replicated audit chain. Removing nodes until the group is too small is not prevented (an operator can do it). | `network.rs` `the_operator_adds_and_removes_a_node_and_takes_a_backup`; `simulation.rs` (membership changes under faults) |
+| S19 | Holder of an operator token | Use `Backup` to write files elsewhere, overwrite files or fill the disk | The call takes a file name only (letters, digits, `-`, `_`, `.`; no leading dot, no `.partial`), inside the node's configured backup directory; an existing name is refused, never overwritten. A backup is written to `<name>.partial`, synced and renamed, so a crash leaves no half file under the real name. Disk space is not limited. | `network.rs` (bad names, `conflict`); `crash.rs` `an_interrupted_backup_...` |
 
 **Not covered at all yet:** per-source connection and request rate limits on the public listener; denial of
 service in general; certificate revocation (a stolen node certificate stays valid until the CA is
 replaced); certificate rotation without restart; client certificates for clients; a fuzzed wire format
-(Raft messages are JSON inside protobuf for the pilot); the independent review.
+(Raft messages are JSON inside protobuf for the pilot); rotation of the server key file (one stolen key file reads every file and every backup of the node); limits on backup size or count; the independent review.
 
 ## 17. What `driply-core` must add
 
 The server is written against today's core API. These are the exact pieces it waits for. The
-`core-change-feed` branch (not merged when this was written) provides C1 and C2 as `Db::snapshot` and
-`Snapshot::backup`, and the change feed.
+`core-change-feed` work (ADR 0011, now merged) provides C1 and C2 as `Db::snapshot` and
+`Snapshot::backup`, and the change feed (C7). The last column says where each stands after S1 part 2.
 
 | # | What | Why the server needs it | Where the server uses a stand-in today |
 |---|---|---|---|
-| C1 | Owned read snapshots: a read view that does not borrow the `Db`, is `Send`, and lives across `await`s with a deadline. | `Begin` should pin one snapshot so every read in a transaction sees one point in time, and a read-only transaction can commit without re-checking. | `service.rs`: reads come from the current state and are re-validated at commit; a transaction may see an inconsistent mix, which commit then refuses. |
-| C2 | Backup from an existing snapshot, while writers continue. | A group snapshot must not stop apply while it copies. | `state_machine.rs` `build_snapshot`: the group is locked while `Db::backup` copies each workspace. |
+| C1 | Owned read snapshots: a read view that does not borrow the `Db`, is `Send`, and lives across `await`s with a deadline. | `Begin` should pin one snapshot so every read in a transaction sees one point in time, and a read-only transaction can commit without re-checking. | Available and used for group snapshots and backups (S1 part 2). Not yet used by `Begin`: `service.rs`: reads come from the current state and are re-validated at commit; a transaction may see an inconsistent mix, which commit then refuses. |
+| C2 | Backup from an existing snapshot, while writers continue. | A group snapshot must not stop apply while it copies. | **Met (S1 part 2):** a Raft snapshot and an operator backup take `Db::snapshot` of every database under the lock, then copy with `Snapshot::backup_with` while apply continues. |
 | C3 | A reserved keyspace the public API cannot reach. | The applied position, command-ID table (`_cmd`, `_cmdexp`), clock, epoch, tokens and audit chain live in ordinary collections named with a leading underscore. | The server refuses client writes to those names, but core does not. |
 | C4 | A read overlay: snapshot plus a transaction's buffered writes, implementing `Read`. | A transaction should see its own writes, and DriplyQL/recall inside a transaction need one `Read`. | Not available: writes are buffered on the client side and sent at `Commit`. |
 | C5 | Stream and task reads that report versions. | So they can enter a read set and be validated at commit. | Only record point reads and record scans are validated. |
-| C6 | Encryption of the Raft log and of snapshot files: either an encrypting layer the server can put under its own redb file (the `driply-storage` encrypted backend opened on an arbitrary path through a public `Backend`), or core helpers to seal and open a byte stream with the workspace key. | The log and snapshots hold every value written (S13). | `log_store.rs` opens `raft.redb` unencrypted; snapshot files are packed in the clear (owner-only, with a SHA-256 check). |
-| C7 | The change feed, one commit sequence per applied entry. | Subscribe/ReadStream for clients, and a cheap way for a lagging follower or an outside index to catch up. | Not used yet. The feed's per-`WriteTxn` commits match one Raft entry per transaction, which is how apply already works. |
-| C8 | A backup that writes through a caller-supplied file layer (or returns the bytes), and a public way to open a database on a custom `StorageBackend` for every engine. | The crash tests and the simulation run the server on a simulated disk; today that works for redb only (`RedbBackend::from_database` + `Db::with_backend`), and backup goes to a real path. | `tests/common/simfs.rs` copies the view bytes itself. |
+| C6 | Encryption of the Raft log and of snapshot files: either an encrypting layer the server can put under its own redb file (the `driply-storage` encrypted backend opened on an arbitrary path through a public `Backend`), or core helpers to seal and open a byte stream with the workspace key. | The log and snapshots hold every value written (S13). | **Met in the server (S1 part 2) without a core change:** the server seals log values and snapshot streams with `driply_storage::DataKey` (ADR 0003), which is `#[doc(hidden)]`; making that a supported API, or moving the sealing helpers into `driply-storage`, is open decision 11. |
+| C7 | The change feed, one commit sequence per applied entry. | Subscribe/ReadStream for clients, and a cheap way for a lagging follower or an outside index to catch up. | Used for local followers (`GroupStateMachine::follow`) on each workspace; not for Raft replica catch-up, because feed positions are per replica (random database ID and commit tokens) and the feed carries no values (open decision 6). |
+| C8 | A backup that writes through a caller-supplied file layer (or returns the bytes), and a public way to open a database on a custom `StorageBackend` for every engine. | The crash tests and the simulation run the server on a simulated disk; today that works for redb only (`RedbBackend::from_database` + `Db::with_backend`), and backup goes to a real path. | Still open: `Snapshot::backup_with` writes to a real path, so on the simulated disk `tests/common/simfs.rs` copies the snapshot's raw key-values into a new encrypted database itself. |
