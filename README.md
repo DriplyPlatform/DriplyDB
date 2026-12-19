@@ -6,7 +6,8 @@ with no network or model dependency.
 
 This is the **alpha scope** of the Engineering baseline v1.2 (`docs/spec/`): local
 KV, memory, state, events, basic queries and a benchmark harness. It is not
-production ready. See [What is not built](#what-is-not-built).
+production ready. See [What is not built](#what-is-not-built). To try it in a real
+project, start with [docs/using-driply.md](docs/using-driply.md).
 
 ## Build and test
 
@@ -146,7 +147,7 @@ and T50 to T59 in `docs/threat-model.md`):
 
 ### What the tests cover
 
-542 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption; 10 more check the change feed and snapshots on every backend, with and without encryption). The same storage and core tests run once per backend.
+600 tests on Windows (84 of them run the same acceptance suite per backend, with and without encryption; 10 more check the change feed and snapshots on every backend, with and without encryption). The same storage and core tests run once per backend.
 
 - **Contract and acceptance:** storage contract, transactions, compare-and-set,
   agent state, streams, quota, backup, corrupt files.
@@ -355,9 +356,10 @@ let out = driply_ql::run(&r, "from people | filter age > $min | count",
 
 ## Using it from other languages (C ABI and Python)
 
-`crates/driply-ffi` is a C interface to the engine (ADR 0007), version 1.1: 43
-functions (records, queries and `explain`, transactions, streams, memory, agent
-state, secondary indexes, file import with progress), a generated header (`crates/driply-ffi/include/driply.h`), a shared and a static
+`crates/driply-ffi` is a C interface to the engine (ADR 0007), version 1.2: 56
+functions (records, queries and `explain`, transactions, streams, memory and hybrid
+memory recall, agent state, secondary indexes, file import with progress, and search
+with the built-in keyword and exact vector engines), a generated header (`crates/driply-ffi/include/driply.h`), a shared and a static
 library. A closed or wrong handle, a null pointer or bad text returns an error
 code; it does not crash. Values and results are JSON. Build it with
 
@@ -515,20 +517,20 @@ The settings can also live in a JSON file passed as `--config mcp.json`:
 |---|---|
 | `driply-types` | Error categories, document `Value` and its binary codec, key encoding, versioned value envelope. No dependencies. |
 | `driply-storage` | Transactional ordered-KV contract (snapshot readers, one writer, bounded admission), the redb adapter, and optional SQLite and LMDB adapters. File-header detection of which engine wrote a file. |
-| `driply-core` | Catalog and format checks, records with compare-and-set, secondary indexes, event streams, checkpoints, leased tasks with fencing tokens, logical quota, snapshot backup, change feed, long-lived read snapshots. |
-| `driply-memory` | Memory records, scoped BM25 recall, token-budgeted context with provenance. |
-| `driply-ql` | DriplyQL parser, planner with index selection, bounded executor, `explain`, parsed-query cache. |
+| `driply-core` | Catalog and format checks, records with compare-and-set, secondary indexes (single and compound, with statistics), event streams, checkpoints, leased tasks with fencing tokens, logical quota, snapshot backup, change feed, long-lived read snapshots, optional value compression and compaction (`compression` feature, off by default). |
+| `driply-memory` | Memory records, scoped BM25 recall, hybrid recall with caller-supplied embeddings (also inside the context pipeline), recent-candidate retrieval, consolidation with evidence links, token-budgeted context with provenance. |
+| `driply-ql` | DriplyQL parser, cost-based planner over single and compound indexes, bounded executor, `explain` with estimates, plan cache, `as_of`, workload statistics and index/cache recommendations with apply and rollback (ADR 0015). |
 | `driply-import` | Import from JSON Lines, JSON arrays, CSV and SQLite files: batches with a checkpoint, resume, verification, rejected-row reports. SQLite source behind the optional `sqlite` feature. |
-| `driply-ql` | DriplyQL parser, planner, bounded executor, `explain`. |
-| `driply-search` | Optional. Keyword, vector and hybrid search over documents kept as ordinary records. The index is derived data that can always be rebuilt. Nothing else depends on it. |
+| `driply-search` | Optional. Keyword, vector and hybrid search over documents kept as ordinary records, kept up to date from the core change feed. Exact, USearch, int8 and binary vector engines. The index is derived data that can always be rebuilt. Nothing else depends on it. |
+| `driply-sync` | First slice of sync between devices (DRIP-013, ADR 0013): signed, optionally sealed change bundles built from the change feed, idempotent apply, tombstones, last-writer-wins by hybrid logical clock, restore detection. |
 | `driply-cli` | The `driply` binary. |
-| `driply-ffi` | The C ABI: handles, error codes, JSON values, generated `driply.h`. The way in for C, Python and future mobile SDKs. |
+| `driply-ffi` | The C ABI (version 1.2, with search and hybrid memory recall): handles, error codes, JSON values, generated `driply.h`. The way in for C, Python and future mobile SDKs. |
 | `driply-node` | Node.js addon (napi-rs) behind the TypeScript SDK in `sdk/node`: async calls on its own threads, exact 64-bit integers and bytes (ADR 0012). |
 | `driply-studio` | The `driply-studio` binary: read-only web page for one database file, on 127.0.0.1 (DRIP-017). |
 | `driply-mcp` | Read-only MCP server over stdio for AI agents (`driply-mcp` binary, ADR 0010). |
 | `driply-vault` | Where a database key comes from (OS keystore, key file, passphrase) behind one trait, and the `driply-vault` binary. Optional; core does not depend on it. |
 | `driply-bench` | DriplyBench workloads. Not linked into the runtime. |
-| `driply-server` | **Unsupported pilot (S1, first part); not for the internet.** An OpenRaft 0.10.2 group of three nodes whose state machine applies replicated commands to `driply-core` databases on redb, over gRPC with TLS 1.3 (mutual TLS between nodes), server-issued tokens, roles and hash-chained audit logs. Tested by a deterministic simulation with network faults and crashes, power-loss tests and a localhost cluster. Raft log not yet encrypted. See `docs/server-design.md` sections 15-17. |
+| `driply-server` | **Unsupported pilot (S1); not for the internet.** An OpenRaft 0.10.2 group of three nodes whose state machine applies replicated commands to `driply-core` databases on redb, over gRPC with TLS 1.3 (mutual TLS between nodes), server-issued tokens, roles and hash-chained audit logs. Raft log and snapshots encrypted at rest, snapshots built from core snapshots, followers fed from the change feed, adding and removing nodes, backup and restore of a running group. Tested by a deterministic simulation with network faults, crashes and membership changes (500 seeds), power-loss tests and a localhost cluster. See `docs/server-design.md` sections 15-17. |
 
 Dependencies point toward core; core imports nothing from memory, query, CLI or FFI.
 `sdk/python` is the Python package over `driply-ffi`; `sdk/node` is the TypeScript package over `driply-node`.
@@ -568,10 +570,10 @@ hybrid of both (reciprocal rank fusion). Design and decisions: `docs/adr/0008-se
 Measurements: `docs/bench/search-100k.md`.
 
 - A document is an ordinary record, with its chunks and their embeddings inside it.
-  Write it with `driply_search::put_document`, which also appends one event to the
-  stream `_search_outbox` in the same transaction. A record written any other way is
-  not searchable until the index is rebuilt.
-- The index follows that stream and remembers how far it got. `status()` reports the
+  `driply_search::put_document` writes one, but any write reaches the index: a plain
+  `put`, a DriplyQL write, an import.
+- The index follows the core change feed (ADR 0011) and remembers how far it got. If
+  the database was restored or went back in time, the index notices and rebuilds. `status()` reports the
   lag; `rebuild()` refills it from the records. Deleting the index directory loses
   nothing: it is refilled at the next open (tested, including a process killed while
   indexing).
@@ -705,12 +707,11 @@ item. Token counts are a characters/4 estimate and are labelled as such. Words a
 as the search index cuts them (Thai included).
 
 Vector recall is opt-in: `remember_embedded` stores a memory with its embedding (its
-`embedding_model_id` names the model) and records the write in the search outbox; a
-`driply_search::SearchIndex` opened with `memory_index_config(model, dims)` follows it;
+`embedding_model_id` names the model); a `driply_search::SearchIndex` opened with
+`memory_index_config(model, dims)` follows it through the change feed;
 `recall_hybrid` combines the keyword ranking with the nearest memories by reciprocal
-rank fusion. Vector candidates are re-read and dropped if forgotten, replaced, of
-another scope or expired, however far behind the index is. Plain `remember` writes no
-outbox event (it does when it replaces an embedded memory, so the index drops it).
+rank fusion, also inside the context pipeline. Vector candidates are re-read and dropped
+if forgotten, replaced, of another scope or expired, however far behind the index is.
 
 ## Benchmarks
 
@@ -731,11 +732,13 @@ cache for redb and SQLite (default 32): read speed and thread scaling depend on 
 more than on the engine, see ADR 0001. `--nosync` removes the
 durability guarantee and is for comparison only.
 
-Results from this machine are in `docs/bench/` (1M records with 128 B values, redb again with a 512 MiB cache, and
-200k records with 4 KiB values) and are summarised in the backend ADR. They come
-from one uncontrolled Windows workstation: use them to compare backends with each
-other, not as absolute numbers. The spec's 10M-record and cold-cache runs have not
-been done.
+Results from this machine are in `docs/bench/` (1M records with 128 B values, redb again with a 512 MiB cache,
+200k records with 4 KiB values, and 10M records with 128 B values) and are summarised in the backend ADR.
+They come from one Windows workstation: use them to compare backends with each other, not as
+absolute numbers. At 10M records with the default 32 MiB cache, redb and SQLite reads are 10 to
+15 times slower than at 1M because the data no longer fits the cache. A 1 GiB redb cache (a
+quarter of the file) brought reads back up by about 6 times, at 1.35 GB of memory; set
+`--cache-mib` (or `Options::cache_bytes`) near the size of the hot data. Cold-cache runs have not been done.
 
 ### Index against scan
 
@@ -769,14 +772,16 @@ reserved the space. Same caveat as above: one uncontrolled Windows workstation.
 
 - Follow-ups to the backend decision. All three engines work and pass the same tests;
   redb is the accepted default (ADR 0001); SQLite is untuned.
-- Search (`driply-search`, ADR 0008): keyword (Thai segmented), exact vector and hybrid
-  search, the DriplyQL `search` stage and hybrid memory recall are built. Not built: the
-  Grephi adapter, a switch from the outbox to the core change feed, an embedding model
-  inside Driply (the caller supplies vectors), and runs at 1 million documents (DRIP-005,
-  DRIP-006). Search is not yet in the C ABI, the Python or the Node SDK.
-- A production server: `driply-server` is an unsupported pilot (S1, first part: Raft log
-  not encrypted, fixed membership, one group, no backups, no security review yet). Sync
-  and the offline mesh (DRIP-007, DRIP-013).
+- Search (`driply-search`, ADR 0008): built and fed from the core change feed, and
+  exposed in the C ABI, Python and Node. Not built: the Grephi adapter, an embedding model
+  inside Driply (the caller supplies vectors), runs at 1 million documents, relevance on
+  real users' queries, and USearch builds on Linux and macOS (DRIP-005, DRIP-006).
+- A production server: `driply-server` is an unsupported pilot (one group, no security
+  review, no multi-group routing; a removed node that keeps running can still report itself
+  as leader, see `docs/server-design.md` section 15). The offline mesh (DRIP-007).
+- Sync beyond the first slice (ADR 0013, "Proposed"; the design review DRIP-013 asks for
+  has not happened): streams, checkpoints and tasks are not synced, no limit on clock skew,
+  no single-authority records, no transport (bundles are files you move yourself).
 - Flutter, Kotlin and Swift SDKs; linked Android/iOS libraries and any test on a device
   (DRIP-011). The C ABI and a Python SDK exist (ADR 0007), and a TypeScript SDK for
   Node.js (ADR 0012); all verified on Windows only, and nothing is published to PyPI or npm.
@@ -790,14 +795,19 @@ reserved the space. Same caveat as above: one uncontrolled Windows workstation.
   names are not hidden, there is no key recovery, and the design has had no
   independent review. Keys can be kept in the OS keystore (`driply-vault`); data-key
   rotation, agent identities and audited key access are designed (ADR 0009), not built.
-- Compression and adaptive tuning (DRIP-014, 015). Studio (DRIP-017) is read-only,
+- Compression (ADR 0014, "Proposed") is built behind the `compression` cargo feature,
+  off by default, and not turned on in the CLI, SDKs or server; its 1M benchmark numbers
+  are unfinished. Adaptive tuning (ADR 0015) only recommends; nothing changes until the
+  caller applies it. Studio (DRIP-017) is read-only,
   local and redb-only: no editing, no remote databases, no query cancel button.
-- Indexes over several fields, nested fields or list elements; unique indexes; index
-  statistics (the planner picks by rule, not by cost). A filter on a field without an
-  index is still a bounded scan.
+- Indexes on nested fields or list elements; unique indexes. `as_of` answers only
+  exactly (an open snapshot, an unchanged collection or the current state), not real time
+  travel. A filter on a field without an index is still a bounded scan.
 - Dead-letter and retry policy for consumers; subscriptions.
 - A real format migration (the framework of ADR 0004 exists but has no step yet).
 - Power-loss tests on real hardware.
+- Linux and macOS: the CI jobs for the Python wheels, the Node SDK and the Linux keystore
+  have not passed a run yet.
 
 The license is still a proposal in the spec (Apache-2.0), so no license file is
 included.

@@ -81,10 +81,54 @@ The cache size is a deployment choice (a phone and a server want different value
 
 **Decision (12 December 2026): cache size stays a manual setting.** No per-profile defaults (phone, desktop, server) will be built. The default stays 32 MiB and applications set `Options::cache_bytes` themselves. The benchmark harness exposes it as `--cache-mib`; the `driply` CLI exposes it as `--cache-mib` (redb and SQLite; LMDB maps its file and ignores it). A reasonable rule from these runs is a cache of about the size of the hot data, up to the memory budget.
 
+## Run C: 10 million records (16 December 2026)
+
+10,000,000 records with 128 B values, durable commits, the default 32 MiB cache, median of 3 runs, nothing else running on the machine (`docs/bench/10m-128b.txt`; about 3.4 hours). Same harness and settings as the 1M run, so the two compare directly.
+
+| 1M → 10M | redb | SQLite | LMDB |
+|---|---|---|---|
+| Point read, 1 thread (reads/s) | 109,405 → 7,153 | 59,674 → 6,197 | 299,707 → 116,565 |
+| Point read p50 (µs) | 7.7 → 119 | 14.3 → 134 | 3.3 → 8.0 |
+| Point read, 32 threads (reads/s total) | 82,247 → 14,809 | 132,191 → 47,639 | 155,358 → 117,214 |
+| Bulk load, batch 1000 (records/s) | 10,114 → 6,580 | 8,095 → 5,609 | 24,526 → 12,090 |
+| One-record commit p50 (ms) | 3.1 → 4.1 | 2.7 → 3.2 | 3.1 → 3.6 |
+| Agent step p50 (ms) | 1.14 | 2.76 | 0.83 |
+| Disk per record (bytes) | 285 → 430 | 218 → 211 | 294 → 283 |
+| Peak working set (MiB) | 82 → 83 | 752 → 1,116 | 289 → 2,604 |
+
+What this shows:
+
+- **With a 32 MiB cache, redb and SQLite reads fall by 15 and 10 times at 10M.** The database (4.3 GB for redb) is far larger than the cache, so almost every read misses it. LMDB maps the file and lets the operating system cache it, so it lost only 2.6 times. This is caveat 6 at a larger scale: these are cache-miss figures, not engine limits. A redb run at 10M with a larger cache has not been done yet.
+- **redb's file grew to 2.5 times the logical data** (430 bytes per record, against 285 at 1M). SQLite stayed at 1.2 and LMDB at 1.6. Not investigated; compaction may recover it.
+- **Writes held up.** A one-record commit is 3 to 4 ms on all three, and the agent step (checkpoint, event and record in one commit) stays near 1 ms on redb. Bulk load slowed by about half on every engine.
+- **Memory stayed flat for redb** (83 MiB peak). SQLite's peak rose to 1.1 GB through its per-connection caches; LMDB's 2.6 GB working set is mapped file pages the OS can reclaim (private bytes at the end: 143 MiB).
+- The decision below is unchanged: redb stays the default. Applications with large data sets should set `Options::cache_bytes` near the size of their hot data.
+
+### Run C2: redb at 10 million records with a 1 GiB cache
+
+Same settings, redb only, `--cache-mib 1024` (`docs/bench/10m-128b-redb-cache1024.txt`; about 65 minutes). The cache holds about a quarter of the 4.3 GB file. One of the 3 runs read at the 32 MiB speed (the low end of each range below); the medians come from the other two, so treat them as likely rather than settled.
+
+| redb, 10M records | 32 MiB cache | 1 GiB cache |
+|---|---|---|
+| Point read, 1 thread (reads/s) | 7,153 | 47,234 [6,507 – 52,821] |
+| Point read p50 (µs) | 119 | 14.5 |
+| Point read inside an open snapshot p50 (µs) | 81 | 13.6 |
+| Point read, 8 threads (reads/s total) | 9,633 | 66,289 |
+| Point read, 32 threads (reads/s total) | 14,809 | 89,451 |
+| Range scan, per record p50 (µs) | 4.0 | 1.2 |
+| One-record commit p50 (ms) | 4.1 | 1.2 |
+| Bulk load, batch 1000 (records/s) | 6,580 | 8,073 |
+| Private memory at end (MiB) | 56 | 1,350 |
+
+- **A cache a quarter the size of the data recovers most of the read speed:** 6.6 times more reads on one thread, 6 times more with 32 threads, at 1 GiB of memory. redb is still 2.5 times behind LMDB on one thread (117k) but ahead of SQLite with 32 threads (48k).
+- **Commits got faster too** (4.1 → 1.2 ms for one record), probably because a commit re-reads tree pages that now stay in the cache. Not investigated.
+- **Memory is the price**: the cache fills up to its limit, so private memory went from 56 MiB to 1.35 GB.
+- **One run did not benefit**, and I don't know why. Something outside the benchmark may have competed for memory or disk during it. Repeating the run would settle it.
+
 ## Caveats that affect how far to trust the table
 
 1. **One machine, uncontrolled.** Other work ran on the machine and some ranges are wide (LMDB bulk load ranged from 10k to 29k records/s). Nothing was run on Linux, ARM or a phone.
-2. **Spec protocol gaps.** Not run: 10M records (the disk has about 9 GB free), cold-cache runs (needs administrator rights to drop the OS cache), and reader counts above 32.
+2. **Spec protocol gaps.** Not run: 10M records with a larger cache (the default-cache 10M run is Run C), cold-cache runs (needs administrator rights to drop the OS cache), and reader counts above 32.
 3. **The SQLite adapter is untuned.** It uses the default 4 KiB page size, so 4 KiB values spill into overflow pages, which probably explains the 139 µs reads. Each pooled reader connection also gets its own 32 MiB cache, which inflates its memory figure. Both are adapter choices, not SQLite limits. Treat SQLite's read and memory numbers as a floor of what tuning can recover, not a verdict.
 4. **LMDB needed a fix for a fair comparison.** On Windows its durable commits never call `FlushFileBuffers`. Before I added the flush, its single-record commit looked 8 times faster (0.3 ms) than it should have. The table includes the flush. LMDB also needs its maximum database size fixed up front (64 GiB here), and on Windows the memory it commits grows with that size: 11 MiB at 1 GiB, 137 MiB at 64 GiB.
 5. **Memory figures differ in meaning.** "Private memory" is the closest comparable number. A memory-mapped engine such as LMDB also shows touched file pages in its working set (1.5 GB peak in Run B), which the OS can reclaim.
