@@ -12,7 +12,7 @@
 
 mod proc_stats;
 
-use driply_core::{BackendKind, Db, Durability, Encryption, Options, Read, Result, Value};
+use driply_core::{BackendKind, Compression, Db, Durability, Encryption, Options, Read, Result, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -32,6 +32,12 @@ struct Config {
     max_size_gib: u64,
     cache_mib: Option<usize>,
     encrypt: bool,
+    /// Compress record values of the benchmark collection with this zstd level (ADR 0014).
+    compress: Option<i32>,
+    /// With `compress`: train a dictionary on the first 10,000 records, then use it.
+    compress_dict: bool,
+    /// Values are agent-memory documents with text (a map) instead of random bytes.
+    text: bool,
     /// Run the secondary-index workload instead of the storage one.
     index: bool,
     out: Option<PathBuf>,
@@ -52,6 +58,11 @@ usage: driply-bench [options]
   --max-size-gib N   LMDB map size in GiB (default 64)
   --cache-mib N      page cache size for redb and SQLite (default 32)
   --encrypt          encrypt values at rest with a fixed raw test key (measures the cost of ADR 0003)
+  --compress         compress record values with zstd (ADR 0014), level 3
+  --compress-level N the same with zstd level N (1 to 19)
+  --compress-dict    with --compress: train a dictionary on the first 10,000 records and use it
+  --text             values are text documents (a map with a text field of about --value-bytes),
+                     which compress like prose, instead of random bytes, which do not compress
   --index            run the secondary-index workload instead: the same DriplyQL queries by scan and
                      through an index, the time to build the index, and what it adds to writes
   --nosync           acknowledge commits without fsync (NOT durable; comparison only)
@@ -71,6 +82,9 @@ fn parse_args(args: &[String]) -> std::result::Result<Config, String> {
         max_size_gib: 64,
         cache_mib: None,
         encrypt: false,
+        compress: None,
+        compress_dict: false,
+        text: false,
         index: false,
         out: None,
         dir: std::env::temp_dir(),
@@ -100,6 +114,10 @@ fn parse_args(args: &[String]) -> std::result::Result<Config, String> {
             "--seed" => c.seed = int(value()?)?,
             "--max-size-gib" => c.max_size_gib = int(value()?)?.max(1),
             "--encrypt" => c.encrypt = true,
+            "--compress" => c.compress = Some(c.compress.unwrap_or(3)),
+            "--compress-level" => c.compress = Some(int(value()?)? as i32),
+            "--compress-dict" => c.compress_dict = true,
+            "--text" => c.text = true,
             "--index" => c.index = true,
             "--cache-mib" => c.cache_mib = Some(int(value()?)? as usize),
             "--nosync" => c.durability = Durability::NoSync,
@@ -133,6 +151,80 @@ impl Rng {
     }
     fn bytes(&mut self, n: usize) -> Vec<u8> {
         (0..n).map(|_| self.next() as u8).collect()
+    }
+}
+
+/// A vocabulary of made-up words, drawn with Zipf frequencies (rank r has weight 1/r), so text
+/// built from it compresses roughly like prose: frequent short words, a long tail of rare ones.
+struct Words {
+    words: Vec<String>,
+    cumulative: Vec<f64>,
+}
+
+impl Words {
+    fn new() -> Words {
+        let mut rng = Rng(0x005E_ED0F_7E47);
+        const SYL: &[&str] = &[
+            "ka", "ri", "to", "ne", "sa", "mo", "lu", "pe", "an", "or", "is", "et", "ul", "ba", "di", "fo", "ge", "hi",
+            "jo", "vu", "we", "xa", "yo", "ze", "th", "st", "re", "in", "on", "er",
+        ];
+        let words: Vec<String> = (0..4000)
+            .map(|i| {
+                let n = 1 + (i % 4) + usize::from(i > 200) + usize::from(i > 1500);
+                (0..n).map(|_| SYL[rng.below(SYL.len() as u64) as usize]).collect()
+            })
+            .collect();
+        let mut total = 0.0;
+        let cumulative = (0..words.len())
+            .map(|r| {
+                total += 1.0 / (r + 1) as f64;
+                total
+            })
+            .collect();
+        Words { words, cumulative }
+    }
+
+    fn word(&self, rng: &mut Rng) -> &str {
+        let x = rng.unit() * self.cumulative[self.cumulative.len() - 1];
+        let i = self.cumulative.partition_point(|c| *c < x).min(self.words.len() - 1);
+        &self.words[i]
+    }
+
+    /// An agent-memory document whose text field is about `bytes` long.
+    fn document(&self, rng: &mut Rng, bytes: usize) -> Value {
+        let mut text = String::with_capacity(bytes + 16);
+        while text.len() < bytes {
+            let sentence = 4 + rng.below(14);
+            for w in 0..sentence {
+                if w > 0 {
+                    text.push(' ');
+                }
+                text.push_str(self.word(rng));
+                if rng.below(25) == 0 {
+                    text.push_str(&format!(" {}", rng.below(100_000)));
+                }
+            }
+            text.push_str(". ");
+        }
+        text.truncate(bytes);
+        const KINDS: &[&str] = &["observation", "plan", "tool_result", "reflection", "summary"];
+        Value::map([
+            ("kind", Value::Str(KINDS[rng.below(KINDS.len() as u64) as usize].to_string())),
+            ("agent", Value::Str(format!("agent-{}", rng.below(16)))),
+            ("created_at", Value::Int(1_765_000_000_000 + rng.below(30 * 86_400_000) as i64)),
+            ("importance", Value::Float(rng.unit())),
+            ("tags", Value::List((0..rng.below(4)).map(|_| Value::Str(self.word(rng).to_string())).collect())),
+            ("text", Value::Str(text)),
+        ])
+    }
+}
+
+/// The value of one benchmark record.
+fn make_value(cfg: &Config, words: &Words, rng: &mut Rng) -> Value {
+    if cfg.text {
+        words.document(rng, cfg.value_bytes)
+    } else {
+        Value::Bytes(rng.bytes(cfg.value_bytes))
     }
 }
 
@@ -203,6 +295,12 @@ fn run_once(cfg: &Config, kind: BackendKind, path: &Path, seed: u64, m: &mut Met
     let t = Instant::now();
     let db = Db::open(path, opts.clone())?;
     m.add("open new database (ms)", t.elapsed().as_secs_f64() * 1e3);
+    let words = Words::new();
+    let compression = cfg.compress.map(|level| Compression { level, ..Compression::default() });
+    if compression.is_some() {
+        db.set_compression("bench", compression.clone())?;
+    }
+    let mut dict_time = 0.0;
     if let (Some(b), Some(a)) = (base, proc_stats::sample()) {
         m.add("memory: working set added by open (MiB)", a.working_set.saturating_sub(b.working_set) as f64 / MIB);
     }
@@ -214,15 +312,26 @@ fn run_once(cfg: &Config, kind: BackendKind, path: &Path, seed: u64, m: &mut Met
     let mut i = 0;
     while i < n {
         let end = (i + 1000).min(n);
+        if cfg.compress_dict && i == 10_000 {
+            if let Some(c) = &compression {
+                // Train on what is there, switch to the dictionary, rewrite those records.
+                let t = Instant::now();
+                let dict = db.train_dictionary("bench", 10_000, 110 * 1024)?;
+                db.set_compression("bench", Some(Compression { dictionary: Some(dict), ..c.clone() }))?;
+                db.recompress("bench", 1000)?;
+                dict_time = t.elapsed().as_secs_f64();
+            }
+        }
         db.update(|tx| {
             for j in i..end {
-                tx.put("bench", &key(j), &Value::Bytes(rng.bytes(cfg.value_bytes)))?;
+                tx.put("bench", &key(j), &make_value(cfg, &words, &mut rng))?;
             }
             Ok(())
         })?;
         i = end;
     }
-    m.add("load, batch 1000 (records/s)", n as f64 / t.elapsed().as_secs_f64());
+    // Dictionary training and the rewrite it triggers are reported on their own.
+    m.add("load, batch 1000 (records/s)", n as f64 / (t.elapsed().as_secs_f64() - dict_time).max(1e-9));
     let info = db.info()?;
     if let (Some(a), Some(b)) = (io0, proc_stats::sample()) {
         let logical = info.logical_bytes.saturating_sub(logical0).max(1) as f64;
@@ -230,6 +339,15 @@ fn run_once(cfg: &Config, kind: BackendKind, path: &Path, seed: u64, m: &mut Met
     }
     m.add("disk footprint (bytes/record)", info.disk_bytes as f64 / n as f64);
     m.add("disk footprint / logical bytes", info.disk_bytes as f64 / info.logical_bytes.max(1) as f64);
+    m.add("logical bytes (stored, after compression) per record", info.logical_bytes as f64 / n as f64);
+    if cfg.compress.is_some() {
+        let s = db.read()?.compression_stats("bench")?;
+        m.add("value bytes before compression per record", s.value_bytes as f64 / s.records.max(1) as f64);
+        m.add("records stored compressed (%)", 100.0 * s.compressed as f64 / s.records.max(1) as f64);
+        if cfg.compress_dict {
+            m.add("dictionary: train + rewrite 10,000 records (s)", dict_time);
+        }
+    }
 
     drop(db);
 
@@ -348,7 +466,7 @@ fn run_once(cfg: &Config, kind: BackendKind, path: &Path, seed: u64, m: &mut Met
             let s = Instant::now();
             db.update(|tx| {
                 for _ in 0..batch {
-                    tx.put("bench", &key(next), &Value::Bytes(rng.bytes(cfg.value_bytes)))?;
+                    tx.put("bench", &key(next), &make_value(cfg, &words, &mut rng))?;
                     next += 1;
                 }
                 Ok(())
@@ -429,11 +547,17 @@ fn main() {
     let cpus = std::thread::available_parallelism().map_or(0, |n| n.get());
     let names: Vec<&str> = cfg.backends.iter().map(|b| b.as_str()).collect();
     println!(
-        "DriplyBench {}  |  backends {}  |  durability {}  |  encryption at rest {}",
+        "DriplyBench {}  |  backends {}  |  durability {}  |  encryption at rest {}  |  compression {}  |  values {}",
         env!("CARGO_PKG_VERSION"),
         names.join(", "),
         cfg.durability.as_str(),
-        if cfg.encrypt { "ON" } else { "off" }
+        if cfg.encrypt { "ON" } else { "off" },
+        match (cfg.compress, cfg.compress_dict) {
+            (None, _) => "off".to_string(),
+            (Some(l), false) => format!("zstd level {l}"),
+            (Some(l), true) => format!("zstd level {l} + dictionary"),
+        },
+        if cfg.text { "text documents" } else { "random bytes" }
     );
     println!(
         "{} {}  |  {cpus} logical CPUs  |  {profile} build  |  {} records x {} B values, 16 B keys  |  {} reps, one process per run",
@@ -558,6 +682,8 @@ fn main() {
                 "repetitions": cfg.reps, "commits_per_batch_size": cfg.commits,
                 "reader_threads": cfg.readers, "seed": cfg.seed, "process_per_run": true,
                 "encrypted_at_rest": cfg.encrypt,
+                "compression_level": cfg.compress, "compression_dictionary": cfg.compress_dict,
+                "text_values": cfg.text,
             },
             "results": per_backend,
         });

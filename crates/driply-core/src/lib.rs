@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod compress;
 mod events;
 mod feed;
 mod index;
@@ -16,6 +17,12 @@ mod migrate;
 mod snapshot;
 mod state;
 
+#[doc(hidden)]
+pub use compress::fuzzing as compress_fuzzing;
+pub use compress::{
+    Compression, CompressionStats, RewriteReport, COMPRESSION_SUPPORTED, FEATURE_COMPRESSION, MAX_UNPACKED_BYTES,
+    MIN_SHARE_BYTES,
+};
 pub use driply_storage::{owner_only, BackendKind, Durability, Encryption, KdfParams, KeySource, Secret};
 pub use driply_types::{Error, Result, Value};
 pub use events::{Appended, Event, StreamRead};
@@ -34,7 +41,7 @@ pub use snapshot::{ReaderInfo, Snapshot};
 pub use state::{Checkpoint, StateRead, Task, TaskStatus};
 
 use driply_storage::{detect, open_backend, Backend, BackendOptions, Detected, KvRead, KvWrite};
-use driply_types::{decode_envelope, encode_envelope, prefix_end, tag, validate_id, validate_name, KeyBuf};
+use driply_types::{prefix_end, tag, validate_id, validate_name, KeyBuf};
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
@@ -44,10 +51,14 @@ use std::time::Duration;
 /// On-disk logical format written by this build. Other versions are rejected.
 pub const FORMAT_VERSION: u64 = 1;
 /// Feature-flag bits this build understands. Bit 0: the file declares secondary indexes
-/// (ADR 0006). Bit 1: the file keeps a change feed (ADR 0011). Bit 4: an index has several
-/// fields or keeps statistics (ADR 0015). A build that does not know a
-/// set bit refuses the file.
-pub const KNOWN_FEATURE_FLAGS: u64 = FEATURE_SECONDARY_INDEXES | FEATURE_CHANGE_FEED | FEATURE_INDEX_STATISTICS;
+/// (ADR 0006). Bit 1: the file keeps a change feed (ADR 0011). Bit 3: the file has
+/// compressed or shared record values (ADR 0014), known only to builds with the
+/// `compression` cargo feature. Bit 4: an index has several fields or keeps statistics
+/// (ADR 0015). A build that does not know a set bit refuses the file.
+pub const KNOWN_FEATURE_FLAGS: u64 = FEATURE_SECONDARY_INDEXES
+    | FEATURE_CHANGE_FEED
+    | FEATURE_INDEX_STATISTICS
+    | if COMPRESSION_SUPPORTED { FEATURE_COMPRESSION } else { 0 };
 /// Hard cap on rows returned by a single scan call.
 pub const MAX_SCAN_LIMIT: usize = 10_000;
 
@@ -166,6 +177,7 @@ impl NameCache {
 
 pub struct Db {
     names: Arc<NameCache>,
+    codecs: Arc<compress::CodecCache>,
     /// Declared before `backend`, so it is dropped first: it closes every snapshot, which
     /// the engine needs before it can close.
     readers: snapshot::Readers,
@@ -331,6 +343,12 @@ impl Db {
                         )));
                     }
                     let flags = read_u64(&*kv, &meta_key("feature_flags"))?.unwrap_or(0);
+                    if flags & FEATURE_COMPRESSION != 0 && !COMPRESSION_SUPPORTED {
+                        return Err(Error::invalid(
+                            "database uses compression (feature flag bit 3, ADR 0014), and this build was compiled \
+                             without it (cargo feature `compression` of driply-core)",
+                        ));
+                    }
                     if flags & !KNOWN_FEATURE_FLAGS != 0 {
                         return Err(Error::invalid(format!(
                             "database uses unknown feature flags {:#x}",
@@ -364,6 +382,7 @@ impl Db {
         }
         Ok(Db {
             names: Arc::default(),
+            codecs: Arc::default(),
             readers: snapshot::Readers::default(),
             backend,
             workspace,
@@ -380,7 +399,13 @@ impl Db {
     /// data. For a view that must outlive the call, use [`Db::snapshot`].
     pub fn read(&self) -> Result<ReadTxn<'_>> {
         let guard = self.readers.txn();
-        Ok(ReadTxn { kv: self.backend.read()?, ws: self.workspace, names: Some(&self.names), _guard: Some(guard) })
+        Ok(ReadTxn {
+            kv: self.backend.read()?,
+            ws: self.workspace,
+            names: Some(&self.names),
+            codecs: Some(&self.codecs),
+            _guard: Some(guard),
+        })
     }
 
     /// The single write transaction. Blocks while another writer is active.
@@ -398,6 +423,9 @@ impl Db {
             index_counters: HashMap::new(),
             feed_changes: Vec::new(),
             feed_slots: HashMap::new(),
+            compression: HashMap::new(),
+            codecs: &self.codecs,
+            dicts: Default::default(),
         })
     }
 
@@ -543,6 +571,7 @@ pub struct ReadTxn<'a> {
     kv: Box<dyn KvRead + 'a>,
     ws: u64,
     names: Option<&'a NameCache>,
+    codecs: Option<&'a compress::CodecCache>,
     /// Lists this transaction in `Db::readers` while it is open.
     _guard: Option<snapshot::TxnGuard<'a>>,
 }
@@ -564,6 +593,12 @@ pub struct WriteTxn<'a> {
     feed_changes: Vec<feed::Change>,
     /// Position in `feed_changes` of the change to each thing, so a later change replaces it.
     feed_slots: HashMap<(i64, String, String), usize>,
+    /// Compression settings per collection id, read once per transaction (ADR 0014).
+    compression: HashMap<u32, Option<Rc<Compression>>>,
+    /// Dictionaries read by committed snapshots (looked up, never added to: see `CodecCache`).
+    codecs: &'a compress::CodecCache,
+    /// Dictionaries this transaction has read.
+    dicts: std::cell::RefCell<HashMap<(u32, u32), Arc<compress::Dict>>>,
 }
 
 fn name_key(tag: u8, ws: u64, name: &str) -> Vec<u8> {
@@ -574,9 +609,9 @@ fn record_key(ws: u64, collection: u32, id: &str) -> Vec<u8> {
     KeyBuf::new(tag::RECORD, ws).u32(collection).tail(id.as_bytes()).build()
 }
 
-fn decode_record(id: String, stored: &[u8]) -> Result<Record> {
-    let (version, payload) = decode_envelope(stored)?;
-    Ok(Record { id, version, value: Value::decode(payload)? })
+fn decode_record<R: Read + ?Sized>(r: &R, cid: u32, id: String, stored: &[u8]) -> Result<Record> {
+    let (version, payload) = compress::unpack(r, cid, stored)?;
+    Ok(Record { id, version, value: Value::decode(&payload)? })
 }
 
 fn tail_string(key: &[u8], prefix_len: usize) -> Result<String> {
@@ -595,6 +630,39 @@ pub trait Read {
     #[doc(hidden)]
     fn name_cache(&self) -> Option<&NameCache> {
         None
+    }
+
+    /// A compression dictionary already read (ADR 0014). Read views look in the
+    /// database's shared cache; a write transaction also in its own.
+    #[doc(hidden)]
+    fn dict_lookup(&self, _cid: u32, _id: u32) -> Option<Arc<compress::Dict>> {
+        None
+    }
+
+    /// Remember a dictionary just read from storage by this view.
+    #[doc(hidden)]
+    fn dict_remember(&self, _cid: u32, _id: u32, _dict: Arc<compress::Dict>) {}
+
+    /// How new values of `collection` are stored, if compression is on for it (ADR 0014).
+    fn compression(&self, collection: &str) -> Result<Option<Compression>> {
+        validate_name("collection", collection)?;
+        if !compress::flag_set(self.kv())? {
+            return Ok(None);
+        }
+        match self.lookup_name(tag::COLLECTION_NAME, collection)? {
+            None => Ok(None),
+            Some(cid) => compress::load_settings(self.kv(), self.workspace(), cid),
+        }
+    }
+
+    /// How the records of `collection` are stored now: how many are compressed or shared,
+    /// and their bytes before and after. Reads every record of the collection.
+    fn compression_stats(&self, collection: &str) -> Result<CompressionStats> {
+        validate_name("collection", collection)?;
+        match self.lookup_name(tag::COLLECTION_NAME, collection)? {
+            None => Ok(CompressionStats::default()),
+            Some(cid) => compress::stats(self, cid),
+        }
     }
 
     #[doc(hidden)]
@@ -652,7 +720,7 @@ pub trait Read {
         };
         match self.kv().get(&record_key(self.workspace(), cid, id))? {
             None => Ok(None),
-            Some(stored) => Ok(Some(decode_record(id.to_string(), &stored)?)),
+            Some(stored) => Ok(Some(decode_record(self, cid, id.to_string(), &stored)?)),
         }
     }
 
@@ -675,7 +743,7 @@ pub trait Read {
         self.kv()
             .scan(&start, &prefix_end(&prefix), limit.min(MAX_SCAN_LIMIT), false)?
             .into_iter()
-            .map(|(k, v)| decode_record(tail_string(&k, prefix.len())?, &v))
+            .map(|(k, v)| decode_record(self, cid, tail_string(&k, prefix.len())?, &v))
             .collect()
     }
 }
@@ -690,6 +758,14 @@ impl Read for ReadTxn<'_> {
     fn workspace(&self) -> u64 {
         self.ws
     }
+    fn dict_lookup(&self, cid: u32, id: u32) -> Option<Arc<compress::Dict>> {
+        self.codecs?.get((cid, id))
+    }
+    fn dict_remember(&self, cid: u32, id: u32, dict: Arc<compress::Dict>) {
+        if let Some(c) = self.codecs {
+            c.remember((cid, id), dict)
+        }
+    }
 }
 
 impl Read for WriteTxn<'_> {
@@ -698,6 +774,15 @@ impl Read for WriteTxn<'_> {
     }
     fn workspace(&self) -> u64 {
         self.ws
+    }
+    fn dict_lookup(&self, cid: u32, id: u32) -> Option<Arc<compress::Dict>> {
+        if let Some(d) = self.dicts.borrow().get(&(cid, id)) {
+            return Some(d.clone());
+        }
+        self.codecs.get((cid, id))
+    }
+    fn dict_remember(&self, cid: u32, id: u32, dict: Arc<compress::Dict>) {
+        self.dicts.borrow_mut().insert((cid, id), dict);
     }
 }
 
@@ -779,7 +864,7 @@ impl WriteTxn<'_> {
         let key = record_key(self.ws, cid, id);
         let old = self.kv.get(&key)?;
         let current = match &old {
-            Some(stored) => decode_envelope(stored)?.0,
+            Some(stored) => compress::stored_version(stored)?,
             None => 0,
         };
         if let Some(expected) = expected {
@@ -789,25 +874,32 @@ impl WriteTxn<'_> {
         }
         let version =
             current.checked_add(1).ok_or_else(|| Error::corrupt(format!("{collection}/{id} has no version left")))?;
-        let stored = encode_envelope(version, &value.encode()?);
+        let settings = self.compression_settings(cid)?;
+        let packed = self.pack_record(cid, version, &value.encode()?, old.as_deref(), settings.as_deref())?;
+        let (shared_added, shared_removed) = packed.shared_delta();
         let defs = self.index_defs(cid)?;
         let change = feed::Change::RecordPut { collection: collection.to_string(), id: id.to_string(), version };
-        if defs.is_empty() {
-            self.put_tracked(&key, &stored, old.map(|o| o.len()))?;
-            self.note(change)?;
-            return Ok(version);
-        }
-        // Record and index entries change together. Everything is charged against the
-        // quota first, so a refused write changes neither.
-        let old_value = match &old {
-            Some(stored) => Some(Value::decode(decode_envelope(stored)?.1)?),
-            None => None,
+        // Record, shared values and index entries change together. Everything is charged
+        // against the quota first, so a refused write changes none of them.
+        let changes = if defs.is_empty() {
+            index::IndexChanges::default()
+        } else {
+            let old_value = match &old {
+                Some(stored) => Some(compress::stored_value(self, cid, stored)?),
+                None => None,
+            };
+            self.index_changes(&defs, id, old_value.as_ref(), Some(value))?
         };
-        let changes = self.index_changes(&defs, id, old_value.as_ref(), Some(value))?;
         let removed = old.as_ref().map_or(0, |o| o.len() + key.len());
-        self.account(key.len() + stored.len() + changes.added(), removed + changes.removed())?;
-        self.kv.put(&key, &stored)?;
-        self.apply_index_changes(changes)?;
+        self.account(
+            key.len() + packed.stored.len() + changes.added() + shared_added,
+            removed + changes.removed() + shared_removed,
+        )?;
+        self.kv.put(&key, &packed.stored)?;
+        self.apply_packed_shared(&packed)?;
+        if !defs.is_empty() {
+            self.apply_index_changes(changes)?;
+        }
         self.note(change)?;
         Ok(version)
     }
@@ -834,20 +926,24 @@ impl WriteTxn<'_> {
         match self.kv.get(&key)? {
             None => Ok(false),
             Some(old) => {
-                let (version, payload) = decode_envelope(&old)?;
+                let version = compress::stored_version(&old)?;
                 let change =
                     feed::Change::RecordDeleted { collection: collection.to_string(), id: id.to_string(), version };
+                let released = self.release_record(cid, &old)?;
+                let (shared_added, shared_removed) = released.shared_delta();
                 let defs = self.index_defs(cid)?;
-                if defs.is_empty() {
-                    self.delete_tracked(&key, old.len())?;
-                    self.note(change)?;
-                    return Ok(true);
-                }
-                let old_value = Value::decode(payload)?;
-                let changes = self.index_changes(&defs, id, Some(&old_value), None)?;
-                self.account(0, key.len() + old.len() + changes.removed())?;
+                let changes = if defs.is_empty() {
+                    index::IndexChanges::default()
+                } else {
+                    let old_value = compress::stored_value(self, cid, &old)?;
+                    self.index_changes(&defs, id, Some(&old_value), None)?
+                };
+                self.account(shared_added, key.len() + old.len() + changes.removed() + shared_removed)?;
                 self.kv.delete(&key)?;
-                self.apply_index_changes(changes)?;
+                self.apply_packed_shared(&released)?;
+                if !defs.is_empty() {
+                    self.apply_index_changes(changes)?;
+                }
                 self.note(change)?;
                 Ok(true)
             }
@@ -893,7 +989,8 @@ mod name_cache_tests {
         let cache = NameCache::default();
         let mut data = HashMap::new();
         data.insert(name_key(tag::COLLECTION_NAME, 7, "people"), 5u32.to_be_bytes().to_vec());
-        let txn = ReadTxn { kv: Box::new(Counting(&reads, data)), ws: 7, names: Some(&cache), _guard: None };
+        let txn =
+            ReadTxn { kv: Box::new(Counting(&reads, data)), ws: 7, names: Some(&cache), codecs: None, _guard: None };
 
         for _ in 0..3 {
             assert_eq!(txn.lookup_name(tag::COLLECTION_NAME, "people").unwrap(), Some(5));
@@ -914,7 +1011,7 @@ mod name_cache_tests {
         let reads = Cell::new(0);
         let mut data = HashMap::new();
         data.insert(name_key(tag::COLLECTION_NAME, 7, "people"), 5u32.to_be_bytes().to_vec());
-        let txn = ReadTxn { kv: Box::new(Counting(&reads, data)), ws: 7, names: None, _guard: None };
+        let txn = ReadTxn { kv: Box::new(Counting(&reads, data)), ws: 7, names: None, codecs: None, _guard: None };
         for _ in 0..3 {
             txn.lookup_name(tag::COLLECTION_NAME, "people").unwrap();
         }

@@ -180,6 +180,10 @@ impl Backend for EncryptedBackend {
         w.put(HEADER_KEY, &header)?;
         w.commit()
     }
+
+    fn compact(&mut self) -> Result<bool> {
+        self.inner.compact()
+    }
 }
 
 #[cfg(test)]

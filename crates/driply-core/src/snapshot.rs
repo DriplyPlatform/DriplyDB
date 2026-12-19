@@ -34,6 +34,7 @@ pub(crate) struct Inner {
     deadline: Instant,
     ws: u64,
     names: Arc<NameCache>,
+    codecs: Arc<crate::compress::CodecCache>,
     kind: BackendKind,
     encrypted: bool,
     options: Options,
@@ -92,6 +93,12 @@ impl Read for Snapshot {
     }
     fn name_cache(&self) -> Option<&NameCache> {
         Some(&self.0.names)
+    }
+    fn dict_lookup(&self, cid: u32, id: u32) -> Option<Arc<crate::compress::Dict>> {
+        self.0.codecs.get((cid, id))
+    }
+    fn dict_remember(&self, cid: u32, id: u32, dict: Arc<crate::compress::Dict>) {
+        self.0.codecs.remember((cid, id), dict)
     }
 }
 
@@ -229,6 +236,7 @@ impl Db {
             deadline: opened + ttl,
             ws: self.workspace,
             names: self.names.clone(),
+            codecs: self.codecs.clone(),
             kind: self.backend.kind(),
             encrypted: self.backend.is_encrypted(),
             options: self.options.clone(),

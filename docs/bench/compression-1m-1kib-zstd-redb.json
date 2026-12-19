@@ -1,0 +1,470 @@
+{
+  "config": {
+    "backends": [
+      "redb"
+    ],
+    "commits_per_batch_size": 200,
+    "compression_dictionary": false,
+    "compression_level": 3,
+    "encrypted_at_rest": false,
+    "key_bytes": 16,
+    "process_per_run": true,
+    "reader_threads": [
+      1,
+      8,
+      32
+    ],
+    "records": 1000000,
+    "repetitions": 1,
+    "seed": 15111065706836454659,
+    "text_values": true,
+    "value_bytes": 1024
+  },
+  "environment": {
+    "arch": "x86_64",
+    "build_profile": "release",
+    "durability": "durable",
+    "logical_cpus": 12,
+    "memory_and_io_counters": "windows: GetProcessMemoryInfo, GetProcessIoCounters (WriteTransferCount)",
+    "os": "windows",
+    "scratch_dir": "C:\\Users\\AKARAP~1\\AppData\\Local\\Temp\\"
+  },
+  "results": {
+    "redb": {
+      "agent step (checkpoint+event+record) p50 (ms)": {
+        "max": 5.7831,
+        "median": 5.7831,
+        "min": 5.7831,
+        "runs": [
+          5.7831
+        ]
+      },
+      "agent step (checkpoint+event+record) p95 (ms)": {
+        "max": 7.8977,
+        "median": 7.8977,
+        "min": 7.8977,
+        "runs": [
+          7.8977
+        ]
+      },
+      "agent step (checkpoint+event+record) p99 (ms)": {
+        "max": 9.9892,
+        "median": 9.9892,
+        "min": 9.9892,
+        "runs": [
+          9.9892
+        ]
+      },
+      "batch 1000: bytes written per logical byte": {
+        "max": 18.26285485318072,
+        "median": 18.26285485318072,
+        "min": 18.26285485318072,
+        "runs": [
+          18.26285485318072
+        ]
+      },
+      "batch 100: bytes written per logical byte": {
+        "max": 21.333827019459857,
+        "median": 21.333827019459857,
+        "min": 21.333827019459857,
+        "runs": [
+          21.333827019459857
+        ]
+      },
+      "batch 1: bytes written per logical byte": {
+        "max": 62.92230120007067,
+        "median": 62.92230120007067,
+        "min": 62.92230120007067,
+        "runs": [
+          62.92230120007067
+        ]
+      },
+      "cold open (ms)": {
+        "max": 126.9494,
+        "median": 126.9494,
+        "min": 126.9494,
+        "runs": [
+          126.9494
+        ]
+      },
+      "cold point read, uniform, first 1000 (ops/s)": {
+        "max": 871.7672255973174,
+        "median": 871.7672255973174,
+        "min": 871.7672255973174,
+        "runs": [
+          871.7672255973174
+        ]
+      },
+      "cold point read, uniform, first 1000 p50 (µs)": {
+        "max": 474.2,
+        "median": 474.2,
+        "min": 474.2,
+        "runs": [
+          474.2
+        ]
+      },
+      "cold point read, uniform, first 1000 p95 (µs)": {
+        "max": 785.9,
+        "median": 785.9,
+        "min": 785.9,
+        "runs": [
+          785.9
+        ]
+      },
+      "cold point read, uniform, first 1000 p99 (µs)": {
+        "max": 24262.3,
+        "median": 24262.3,
+        "min": 24262.3,
+        "runs": [
+          24262.3
+        ]
+      },
+      "commit, batch 1 p50 (ms)": {
+        "max": 5.186299999999999,
+        "median": 5.186299999999999,
+        "min": 5.186299999999999,
+        "runs": [
+          5.186299999999999
+        ]
+      },
+      "commit, batch 1 p95 (ms)": {
+        "max": 8.429499999999999,
+        "median": 8.429499999999999,
+        "min": 8.429499999999999,
+        "runs": [
+          8.429499999999999
+        ]
+      },
+      "commit, batch 1 p99 (ms)": {
+        "max": 46.0391,
+        "median": 46.0391,
+        "min": 46.0391,
+        "runs": [
+          46.0391
+        ]
+      },
+      "commit, batch 100 p50 (ms)": {
+        "max": 106.5281,
+        "median": 106.5281,
+        "min": 106.5281,
+        "runs": [
+          106.5281
+        ]
+      },
+      "commit, batch 100 p95 (ms)": {
+        "max": 220.2771,
+        "median": 220.2771,
+        "min": 220.2771,
+        "runs": [
+          220.2771
+        ]
+      },
+      "commit, batch 100 p99 (ms)": {
+        "max": 468.0315,
+        "median": 468.0315,
+        "min": 468.0315,
+        "runs": [
+          468.0315
+        ]
+      },
+      "commit, batch 1000 p50 (ms)": {
+        "max": 844.7898,
+        "median": 844.7898,
+        "min": 844.7898,
+        "runs": [
+          844.7898
+        ]
+      },
+      "commit, batch 1000 p95 (ms)": {
+        "max": 1025.2597,
+        "median": 1025.2597,
+        "min": 1025.2597,
+        "runs": [
+          1025.2597
+        ]
+      },
+      "commit, batch 1000 p99 (ms)": {
+        "max": 1327.7779,
+        "median": 1327.7779,
+        "min": 1327.7779,
+        "runs": [
+          1327.7779
+        ]
+      },
+      "disk footprint (bytes/record)": {
+        "max": 2281.705472,
+        "median": 2281.705472,
+        "min": 2281.705472,
+        "runs": [
+          2281.705472
+        ]
+      },
+      "disk footprint / logical bytes": {
+        "max": 3.105773975509989,
+        "median": 3.105773975509989,
+        "min": 3.105773975509989,
+        "runs": [
+          3.105773975509989
+        ]
+      },
+      "load, batch 1000 (records/s)": {
+        "max": 13.396663499083331,
+        "median": 13.396663499083331,
+        "min": 13.396663499083331,
+        "runs": [
+          13.396663499083331
+        ]
+      },
+      "load: bytes written per logical byte": {
+        "max": 15.539357761320693,
+        "median": 15.539357761320693,
+        "min": 15.539357761320693,
+        "runs": [
+          15.539357761320693
+        ]
+      },
+      "logical bytes (stored, after compression) per record": {
+        "max": 734.665655,
+        "median": 734.665655,
+        "min": 734.665655,
+        "runs": [
+          734.665655
+        ]
+      },
+      "memory: peak working set (MiB)": {
+        "max": 95.6875,
+        "median": 95.6875,
+        "min": 95.6875,
+        "runs": [
+          95.6875
+        ]
+      },
+      "memory: private bytes at end (MiB)": {
+        "max": 58.53125,
+        "median": 58.53125,
+        "min": 58.53125,
+        "runs": [
+          58.53125
+        ]
+      },
+      "memory: working set added by open (MiB)": {
+        "max": 1.4453125,
+        "median": 1.4453125,
+        "min": 1.4453125,
+        "runs": [
+          1.4453125
+        ]
+      },
+      "memory: working set after reopen, idle (MiB)": {
+        "max": 9.98046875,
+        "median": 9.98046875,
+        "min": 9.98046875,
+        "runs": [
+          9.98046875
+        ]
+      },
+      "open new database (ms)": {
+        "max": 58.2265,
+        "median": 58.2265,
+        "min": 58.2265,
+        "runs": [
+          58.2265
+        ]
+      },
+      "point read inside open snapshot p50 (µs)": {
+        "max": 174.38700000000003,
+        "median": 174.38700000000003,
+        "min": 174.38700000000003,
+        "runs": [
+          174.38700000000003
+        ]
+      },
+      "point read inside open snapshot p95 (µs)": {
+        "max": 989.536,
+        "median": 989.536,
+        "min": 989.536,
+        "runs": [
+          989.536
+        ]
+      },
+      "point read inside open snapshot p99 (µs)": {
+        "max": 1547.299,
+        "median": 1547.299,
+        "min": 1547.299,
+        "runs": [
+          1547.299
+        ]
+      },
+      "point read, skewed p50 (µs)": {
+        "max": 175.60000000000002,
+        "median": 175.60000000000002,
+        "min": 175.60000000000002,
+        "runs": [
+          175.60000000000002
+        ]
+      },
+      "point read, skewed p95 (µs)": {
+        "max": 428.4,
+        "median": 428.4,
+        "min": 428.4,
+        "runs": [
+          428.4
+        ]
+      },
+      "point read, skewed p99 (µs)": {
+        "max": 2484.1,
+        "median": 2484.1,
+        "min": 2484.1,
+        "runs": [
+          2484.1
+        ]
+      },
+      "point read, skewed, 1 thread (ops/s)": {
+        "max": 3050.168528369055,
+        "median": 3050.168528369055,
+        "min": 3050.168528369055,
+        "runs": [
+          3050.168528369055
+        ]
+      },
+      "point read, uniform p50 (µs)": {
+        "max": 257.0,
+        "median": 257.0,
+        "min": 257.0,
+        "runs": [
+          257.0
+        ]
+      },
+      "point read, uniform p95 (µs)": {
+        "max": 1191.9,
+        "median": 1191.9,
+        "min": 1191.9,
+        "runs": [
+          1191.9
+        ]
+      },
+      "point read, uniform p99 (µs)": {
+        "max": 6614.9,
+        "median": 6614.9,
+        "min": 6614.9,
+        "runs": [
+          6614.9
+        ]
+      },
+      "point read, uniform, 1 thread (ops/s)": {
+        "max": 1615.6476143559785,
+        "median": 1615.6476143559785,
+        "min": 1615.6476143559785,
+        "runs": [
+          1615.6476143559785
+        ]
+      },
+      "point read, uniform, 32 threads (ops/s total)": {
+        "max": 7889.799073642911,
+        "median": 7889.799073642911,
+        "min": 7889.799073642911,
+        "runs": [
+          7889.799073642911
+        ]
+      },
+      "point read, uniform, 8 threads (ops/s total)": {
+        "max": 5761.839791399274,
+        "median": 5761.839791399274,
+        "min": 5761.839791399274,
+        "runs": [
+          5761.839791399274
+        ]
+      },
+      "range scan, per record p50 (µs)": {
+        "max": 81.41969999999999,
+        "median": 81.41969999999999,
+        "min": 81.41969999999999,
+        "runs": [
+          81.41969999999999
+        ]
+      },
+      "range scan, per record p95 (µs)": {
+        "max": 133.8366,
+        "median": 133.8366,
+        "min": 133.8366,
+        "runs": [
+          133.8366
+        ]
+      },
+      "range scan, per record p99 (µs)": {
+        "max": 310.5095,
+        "median": 310.5095,
+        "min": 310.5095,
+        "runs": [
+          310.5095
+        ]
+      },
+      "records stored compressed (%)": {
+        "max": 100.0,
+        "median": 100.0,
+        "min": 100.0,
+        "runs": [
+          100.0
+        ]
+      },
+      "value bytes before compression per record": {
+        "max": 1159.822437,
+        "median": 1159.822437,
+        "min": 1159.822437,
+        "runs": [
+          1159.822437
+        ]
+      },
+      "warm reopen p50 (ms)": {
+        "max": 24.906,
+        "median": 24.906,
+        "min": 24.906,
+        "runs": [
+          24.906
+        ]
+      },
+      "warm reopen p95 (ms)": {
+        "max": 160.85920000000002,
+        "median": 160.85920000000002,
+        "min": 160.85920000000002,
+        "runs": [
+          160.85920000000002
+        ]
+      },
+      "warm reopen p99 (ms)": {
+        "max": 160.85920000000002,
+        "median": 160.85920000000002,
+        "min": 160.85920000000002,
+        "runs": [
+          160.85920000000002
+        ]
+      },
+      "write, batch 1 (records/s)": {
+        "max": 124.24737926556008,
+        "median": 124.24737926556008,
+        "min": 124.24737926556008,
+        "runs": [
+          124.24737926556008
+        ]
+      },
+      "write, batch 100 (records/s)": {
+        "max": 521.1145981523397,
+        "median": 521.1145981523397,
+        "min": 521.1145981523397,
+        "runs": [
+          521.1145981523397
+        ]
+      },
+      "write, batch 1000 (records/s)": {
+        "max": 1199.2412808158313,
+        "median": 1199.2412808158313,
+        "min": 1199.2412808158313,
+        "runs": [
+          1199.2412808158313
+        ]
+      }
+    }
+  },
+  "tool": "driply-bench",
+  "version": "0.2.0-alpha"
+}

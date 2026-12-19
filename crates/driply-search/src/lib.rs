@@ -33,6 +33,7 @@ mod keyword;
 mod part;
 #[cfg(feature = "ql")]
 mod ql;
+mod quantized;
 mod snapshot;
 #[cfg(feature = "tantivy")]
 mod tantivy_index;
@@ -57,6 +58,7 @@ pub use keyword::BasicKeywordIndex;
 pub use part::{Candidate, DocInput, Filter, IndexPart, KeywordIndex, PartStats, VectorIndex, Watermark};
 #[cfg(feature = "ql")]
 pub use ql::QlSearch;
+pub use quantized::{binary_code, binary_score, int8_code, int8_score, BinaryEngine, Int8Engine};
 pub use snapshot::{IndexKey, Storage};
 #[cfg(feature = "tantivy")]
 pub use tantivy_index::TantivyKeywordIndex;
@@ -65,7 +67,7 @@ pub use text::{analyze, tokenize, Token, MAX_WORD_CHARS, TOKENIZER};
 pub use text::{analyze_with, Segmentation, BIGRAM_MARK};
 #[cfg(feature = "usearch")]
 pub use vector::UsearchVectorIndex;
-pub use vector::{ExactEngine, ExactVectorIndex, VectorEngineImpl, VectorStore};
+pub use vector::{BinaryVectorIndex, ExactEngine, ExactVectorIndex, Int8VectorIndex, VectorEngineImpl, VectorStore};
 pub use worker::Worker;
 
 pub use driply_types::{Error, Result};

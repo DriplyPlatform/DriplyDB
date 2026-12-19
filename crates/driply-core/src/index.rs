@@ -813,10 +813,6 @@ fn record_prefix(ws: u64, collection: u32) -> Vec<u8> {
     KeyBuf::new(tag::RECORD, ws).u32(collection).build()
 }
 
-fn stored_value(stored: &[u8]) -> Result<Value> {
-    Value::decode(decode_envelope(stored)?.1)
-}
-
 fn validate_fields(fields: &[&str]) -> Result<()> {
     if fields.is_empty() || fields.len() > MAX_INDEX_FIELDS {
         return Err(Error::invalid(format!("an index covers 1 to {MAX_INDEX_FIELDS} fields, not {}", fields.len())));
@@ -1067,7 +1063,7 @@ pub trait IndexRead: Read {
             for (k, stored) in &page {
                 check.records += 1;
                 let id = tail_string(k, rprefix.len())?;
-                let value = stored_value(stored)?;
+                let value = crate::compress::stored_value(self, cid, stored)?;
                 if self.kv().get(&def.entry_key(&iprefix, &value, &id))?.is_none() {
                     check.missing += 1;
                     note(&mut check, format!("record {id:?} has no index entry for its current value"));
@@ -1101,7 +1097,7 @@ pub trait IndexRead: Read {
                 let current = match self.kv().get(&record_key(ws, cid, &id))? {
                     None => None,
                     Some(stored) => {
-                        let value = stored_value(&stored)?;
+                        let value = crate::compress::stored_value(self, cid, &stored)?;
                         Some(def.entry_key(&iprefix, &value, &id))
                     }
                 };
@@ -1393,7 +1389,7 @@ impl WriteTxn<'_> {
         let mut counters = if def.stats { Some(self.counters(def.id, def.fields.len())?) } else { None };
         for (k, stored) in &page {
             let id = tail_string(k, rprefix.len())?;
-            let value = stored_value(stored)?;
+            let value = crate::compress::stored_value(self, cid, stored)?;
             let entry = def.entry_key(&iprefix, &value, &id);
             // A write since the index was declared may have added it already.
             if self.kv.get(&entry)?.is_none() {
