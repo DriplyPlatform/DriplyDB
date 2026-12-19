@@ -542,26 +542,36 @@ enum Plan {
     Remove(u64),
 }
 
-/// A leader as seen from its own metrics: its ID, its handle, the voter sets of its
-/// membership (two while joint) and every node in it (learners included).
+/// A leader as seen from its own metrics: its ID, its handle and the voter sets of its
+/// membership (two while joint); then every node that any running node's membership
+/// still lists (learners included).
 type LeaderView = (u64, SimRaft, Vec<BTreeSet<u64>>, BTreeSet<u64>);
 
-/// A node that its own metrics say leads, if any, with its view of the membership.
+/// The node that leads, if any, with its view of the membership.
+///
+/// A node's metrics can claim leadership long after it lost it: a node removed from the
+/// group hears from nobody again, so it keeps the term and leader it last knew, even
+/// across a restart (seed 128: a removed node 1 restarted still saying "leader 1, term 2"
+/// while node 5 led in term 8). So a claim counts only from a node that is a voter in
+/// its own membership, and the highest term wins.
 fn current_leader(net: &Net) -> Option<LeaderView> {
     let w = net.lock();
+    let mut best: Option<(u64, LeaderView)> = None;
+    let mut listed = BTreeSet::new();
     for (id, r) in &w.running {
         let m = r.raft.metrics().borrow_watched().clone();
-        if m.current_leader == Some(*id) {
-            let membership = m.membership_config.membership();
-            let configs = membership.get_joint_config().to_vec();
-            let all = membership.nodes().map(|(n, _)| *n).collect();
-            return Some((*id, r.raft.clone(), configs, all));
+        let membership = m.membership_config.membership();
+        listed.extend(membership.nodes().map(|(n, _)| *n));
+        let configs = membership.get_joint_config().to_vec();
+        let voter = configs.iter().any(|c| c.contains(id));
+        if m.current_leader == Some(*id) && voter && best.as_ref().is_none_or(|(term, _)| m.current_term > *term) {
+            best = Some((m.current_term, (*id, r.raft.clone(), configs, BTreeSet::new())));
         }
     }
-    None
+    best.map(|(_, (id, raft, configs, _))| (id, raft, configs, listed))
 }
 
-/// Choose a change: with three voters add a node that is not in the membership, with
+/// Choose a change: with three voters add a node that no membership lists, with
 /// four remove one. Nothing while a joint configuration is in place or no leader is known.
 fn plan_change(net: &Net, down: &BTreeSet<u64>) -> Option<Plan> {
     let (_, _, configs, all) = current_leader(net)?;
@@ -690,7 +700,26 @@ async fn settle(net: &Net) -> Result<(), String> {
             sleep(100).await;
         }
     }
-    Err("the group did not settle after healing".into())
+    let w = net.lock();
+    let nodes: Vec<String> = w
+        .running
+        .iter()
+        .map(|(id, r)| {
+            let m = r.raft.metrics().borrow_watched().clone();
+            format!(
+                "node {id}: term {} leader {:?} applied {:?} membership {:?}",
+                m.current_term,
+                m.current_leader,
+                m.last_applied.map(|l| l.index),
+                m.membership_config.membership()
+            )
+        })
+        .collect();
+    let recent: Vec<&String> = w.trace.iter().rev().take(15).rev().collect();
+    Err(format!(
+        "the group did not settle after healing: {nodes:#?}; possible voters {:?}; recent {recent:#?}",
+        w.possible_voters
+    ))
 }
 
 fn check(net: &Net, acked: &[Acked]) -> Result<(), String> {
@@ -801,6 +830,22 @@ fn the_same_seed_gives_the_same_run() {
     assert_eq!(a.state, b.state, "same seed, different final state");
     let c = run(8, SHORT).unwrap();
     assert_ne!(a.trace, c.trace, "a different seed gives a different run");
+}
+
+/// Regression, seed 128: node 1 is removed (the change times out, but commits), then
+/// crashes and restarts. Nobody talks to a removed node, so its metrics still say it
+/// leads in term 2 while node 5 leads in term 8. Settling once went to node 1 forever
+/// and the run failed with "the group did not settle". A stale claim must not count.
+#[test]
+fn a_removed_node_that_still_claims_to_lead_is_not_taken_for_the_leader() {
+    let o = run(128, SHORT).unwrap();
+    let removed_1 = o.trace.iter().position(|t| t.contains("membership Remove(1)"));
+    let restarted_1 = o.trace.iter().rposition(|t| t.ends_with("restart 1"));
+    assert!(
+        matches!((removed_1, restarted_1), (Some(r), Some(s)) if r < s),
+        "seed 128 no longer removes node 1 and restarts it: {:#?}",
+        o.trace
+    );
 }
 
 /// The checker must catch a lost write. A run whose state machine silently drops a
