@@ -314,7 +314,7 @@ fn scenario(seed: u64, queries: usize) -> usize {
     for (kind, mode) in BackendKind::available().into_iter().flat_map(|k| [(k, 0), (k, 1), (k, 2)]) {
         let indexed = mode > 0;
         // Encryption is slow in debug builds; three of the eight seeds run it.
-        let encrypted = mode == 2 && seed % 3 == 0;
+        let encrypted = mode == 2 && seed.is_multiple_of(3);
         let declare = |db: &Db| {
             let reveal = IndexOptions { reveal_values_in_encrypted_file: encrypted };
             for field in ["n", "s", "b"] {

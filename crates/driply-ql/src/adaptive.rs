@@ -219,7 +219,9 @@ impl Workload {
         let mut out = Vec::new();
 
         // Indexes: shapes that mostly scan, and read many records per row they return.
-        let mut wanted: BTreeMap<(String, Vec<String>), (u64, u64, Vec<String>)> = BTreeMap::new();
+        // (collection, fields) -> (scanning runs, records read, shapes)
+        type Wanted = BTreeMap<(String, Vec<String>), (u64, u64, Vec<String>)>;
+        let mut wanted: Wanted = BTreeMap::new();
         for s in self.shapes() {
             let ok = s.ok_runs();
             if ok < opts.min_runs || s.scans * 2 < ok {
@@ -285,7 +287,7 @@ impl Workload {
                 },
             ));
         }
-        index_recs.sort_by(|a, b| b.0.cmp(&a.0));
+        index_recs.sort_by_key(|r| std::cmp::Reverse(r.0));
         out.extend(index_recs.into_iter().map(|(_, r)| r));
 
         // Cache: about the size of the file, within the memory budget.

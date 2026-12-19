@@ -584,12 +584,7 @@ impl WriteTxn<'_> {
     }
 
     /// Drop one reference to shared value `hash`; it goes when none is left.
-    fn release(
-        &mut self,
-        cid: u32,
-        hash: &[u8],
-        pending: &mut Vec<SharedChange>,
-    ) -> Result<()> {
+    fn release(&mut self, cid: u32, hash: &[u8], pending: &mut Vec<SharedChange>) -> Result<()> {
         let key = shared_key(self.ws, cid, hash);
         let i = self.shared_state(&key, pending)?;
         let held = pending[i].2.take().ok_or_else(|| Error::corrupt("record points at a missing shared value"))?;

@@ -712,7 +712,7 @@ fn analyse(kv: &dyn KvRead, prefix: &[u8], fields: usize) -> Result<(IndexCounte
                 *d += 1;
             }
             // Thin the samples as the index turns out larger, so memory stays bounded.
-            if counters.entries % keep_every == 0 {
+            if counters.entries.is_multiple_of(keep_every) {
                 values.push(suffix[..ends[fields - 1]].to_vec());
                 if values.len() >= 2 * ANALYSIS_BOUNDS * 8 {
                     values = values.into_iter().step_by(2).collect();
@@ -1155,13 +1155,16 @@ impl<T: Read + ?Sized> IndexRead for T {}
 // Writing
 // ---------------------------------------------------------------------------
 
+/// Index id, field count, kinds of the entry removed, kinds of the entry added.
+type CountedChange = (u32, usize, Option<Vec<IndexKind>>, Option<Vec<IndexKind>>);
+
 /// Index entries to remove and to add for one record change, and the counters to move.
 #[derive(Default)]
 pub(crate) struct IndexChanges {
     deletes: Vec<Vec<u8>>,
     puts: Vec<Vec<u8>>,
     /// Index id, field count, kinds of the entry removed, kinds of the entry added.
-    counted: Vec<(u32, usize, Option<Vec<IndexKind>>, Option<Vec<IndexKind>>)>,
+    counted: Vec<CountedChange>,
 }
 
 impl IndexChanges {
