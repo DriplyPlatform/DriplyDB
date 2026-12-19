@@ -173,12 +173,18 @@ pub enum Op {
         seq: u64,
         hash: String,
     },
+    /// An operator action that is not itself a command (a membership change, a backup),
+    /// recorded in the replicated chain after it happened.
+    AuditNote {
+        action: String,
+        target: String,
+    },
 }
 
 impl Op {
     /// Whether this operation belongs to the system workspace.
     pub fn is_system(&self) -> bool {
-        matches!(self, Op::TokenIssue { .. } | Op::TokenRevoke { .. } | Op::AuditAnchor { .. })
+        matches!(self, Op::TokenIssue { .. } | Op::TokenRevoke { .. } | Op::AuditAnchor { .. } | Op::AuditNote { .. })
     }
 }
 

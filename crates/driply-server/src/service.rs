@@ -100,6 +100,8 @@ pub struct NodeCore {
     pub limits: Limits,
     pub metrics: Metrics,
     pub network: GrpcNetwork,
+    /// Where `Admin.Backup` writes. `None`: backups are refused.
+    pub backup_dir: Option<std::path::PathBuf>,
     sessions: Mutex<BTreeMap<String, Session>>,
 }
 
@@ -179,6 +181,21 @@ fn to_pb_result(r: OpResult) -> pb::OpResult {
     }
 }
 
+/// A refused or failed membership change, as one of the API's codes.
+fn membership_err(
+    e: openraft::errors::RaftError<crate::TypeConfig, openraft::errors::ClientWriteError<crate::TypeConfig>>,
+) -> Status {
+    if let Some(f) = e.forward_to_leader() {
+        return not_leader(f.leader_id);
+    }
+    match e {
+        openraft::errors::RaftError::APIError(openraft::errors::ClientWriteError::ChangeMembershipError(c)) => {
+            status("conflict", format!("membership change refused: {c}"))
+        }
+        _ => status("unavailable", "the membership change could not be confirmed; check ClusterStatus"),
+    }
+}
+
 fn results(r: CommandResult) -> Result<Vec<pb::OpResult>, Status> {
     match r {
         CommandResult::Applied { results } => Ok(results.into_iter().map(to_pb_result).collect()),
@@ -219,6 +236,7 @@ impl NodeCore {
             limits,
             metrics: Metrics::default(),
             network,
+            backup_dir: None,
             sessions: Mutex::new(BTreeMap::new()),
         }
     }
@@ -312,6 +330,72 @@ impl NodeCore {
             reads,
             ops,
         })
+    }
+
+    /// Record an operator action in the replicated audit chain. A failure here does not
+    /// undo the action; it is reported to the caller.
+    async fn audit_note(&self, principal: &str, action: &str, target: String) -> Result<(), Status> {
+        results(self.propose_system(principal, vec![Op::AuditNote { action: action.into(), target }]).await?)
+            .map(|_| ())
+    }
+
+    /// Add node `id`, listening for cluster traffic at `addr`: first as a learner, waiting
+    /// until it has caught up (log or snapshot), then as a voter. OpenRaft moves the
+    /// membership through a joint configuration, so at no point can two majorities decide
+    /// independently. Leader only.
+    pub async fn add_node(&self, principal: &str, id: u64, addr: std::net::SocketAddr) -> Result<(), Status> {
+        if id == 0 {
+            return Err(status("invalid_input", "node IDs start at 1"));
+        }
+        self.network.learn(id, addr);
+        let node = openraft::BasicNode { addr: addr.to_string() };
+        self.raft.add_learner(id, node, true).await.map_err(membership_err)?;
+        let change = openraft::impls::ChangeMembers::AddVoterIds(std::collections::BTreeSet::from([id]));
+        self.raft.change_membership(change, false).await.map_err(membership_err)?;
+        self.audit_note(principal, "membership.add", format!("node {id} at {addr}")).await
+    }
+
+    /// Remove voter `id` from the group (and forget its address). Joint consensus as for
+    /// [`NodeCore::add_node`]. A leader that removes itself steps down once the change is
+    /// committed. Leader only.
+    pub async fn remove_node(&self, principal: &str, id: u64) -> Result<(), Status> {
+        let change = openraft::impls::ChangeMembers::RemoveVoters(std::collections::BTreeSet::from([id]));
+        self.raft.change_membership(change, false).await.map_err(membership_err)?;
+        // Best effort: if this node just removed itself it may no longer lead.
+        let _ = self.audit_note(principal, "membership.remove", format!("node {id}")).await;
+        Ok(())
+    }
+
+    /// Write a consistent backup of the whole group to `name` in the backup directory.
+    /// Leader only: leadership is confirmed and everything committed is applied first,
+    /// so the backup holds every write acknowledged before this call.
+    pub async fn backup(&self, principal: &str, name: &str) -> Result<pb::BackupResponse, Status> {
+        let Some(dir) = self.backup_dir.clone() else {
+            return Err(status("invalid_input", "this node has no backup directory configured"));
+        };
+        let valid = !name.is_empty()
+            && name.len() <= 100
+            && !name.starts_with('.')
+            && !name.ends_with(".partial")
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        if !valid {
+            return Err(status("invalid_input", "a backup name is 1 to 100 letters, digits, '-', '_' or '.'"));
+        }
+        self.linearize().await?;
+        let path = dir.join(name);
+        let sm = self.sm.clone();
+        let p = path.clone();
+        let meta =
+            tokio::task::spawn_blocking(move || sm.backup_to(&p)).await.map_err(|e| status("io", e))?.map_err(|e| {
+                match e.kind() {
+                    std::io::ErrorKind::AlreadyExists => status("conflict", "a backup with this name exists"),
+                    _ => status("io", "the backup could not be written"),
+                }
+            })?;
+        let (log_index, log_term) = meta.last_log_id.map_or((0, 0), |l| (l.index, l.leader_id.term));
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        self.audit_note(principal, "backup", format!("{name} at index {log_index}")).await?;
+        Ok(pb::BackupResponse { name: name.into(), log_index, log_term, bytes })
     }
 
     /// Propose a system command (workspace 0) on behalf of `principal`.
@@ -699,6 +783,19 @@ fn audit_pb(e: AuditEntry) -> pb::AuditEntry {
     }
 }
 
+fn status_of(core: &NodeCore) -> pb::ClusterStatusResponse {
+    let m = core.raft.metrics().borrow_watched().clone();
+    pb::ClusterStatusResponse {
+        node: core.id,
+        term: m.current_term,
+        leader: m.current_leader.unwrap_or(0),
+        last_log_index: m.last_log_index.unwrap_or(0),
+        applied_index: m.last_applied.map_or(0, |l| l.index),
+        voters: m.membership_config.membership().voter_ids().collect(),
+        learners: m.membership_config.membership().non_write_voter_ids().collect(),
+    }
+}
+
 #[tonic::async_trait]
 impl Admin for AdminService {
     async fn issue_token(
@@ -749,16 +846,35 @@ impl Admin for AdminService {
     async fn cluster_status(&self, request: Request<pb::Empty>) -> Result<Response<pb::ClusterStatusResponse>, Status> {
         let core = &self.0;
         core.check(&request, "ClusterStatus", Need::Operator)?;
-        let m = core.raft.metrics().borrow_watched().clone();
-        let voters = m.membership_config.membership().voter_ids().collect();
-        Ok(Response::new(pb::ClusterStatusResponse {
-            node: core.id,
-            term: m.current_term,
-            leader: m.current_leader.unwrap_or(0),
-            last_log_index: m.last_log_index.unwrap_or(0),
-            applied_index: m.last_applied.map_or(0, |l| l.index),
-            voters,
-        }))
+        Ok(Response::new(status_of(core)))
+    }
+
+    async fn add_node(
+        &self,
+        request: Request<pb::AddNodeRequest>,
+    ) -> Result<Response<pb::ClusterStatusResponse>, Status> {
+        let core = &self.0;
+        let p = core.check(&request, "AddNode", Need::Operator)?;
+        let req = request.into_inner();
+        let addr = req.cluster_addr.parse().map_err(|_| status("invalid_input", "cluster_addr must be host:port"))?;
+        core.add_node(&p.token_id, req.node, addr).await?;
+        Ok(Response::new(status_of(core)))
+    }
+
+    async fn remove_node(
+        &self,
+        request: Request<pb::RemoveNodeRequest>,
+    ) -> Result<Response<pb::ClusterStatusResponse>, Status> {
+        let core = &self.0;
+        let p = core.check(&request, "RemoveNode", Need::Operator)?;
+        core.remove_node(&p.token_id, request.into_inner().node).await?;
+        Ok(Response::new(status_of(core)))
+    }
+
+    async fn backup(&self, request: Request<pb::BackupRequest>) -> Result<Response<pb::BackupResponse>, Status> {
+        let core = &self.0;
+        let p = core.check(&request, "Backup", Need::Operator)?;
+        Ok(Response::new(core.backup(&p.token_id, &request.into_inner().name).await?))
     }
 
     async fn export_audit(

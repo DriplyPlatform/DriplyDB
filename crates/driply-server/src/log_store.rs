@@ -8,15 +8,25 @@
 //!
 //! This file is opened with redb directly, not through `driply-storage`: the log is not
 //! a workspace database and needs none of its catalog. It is created owner-only (through
-//! [`Vfs::open_log`]). NOT YET ENCRYPTED: the entries hold client values in plaintext.
-//! The server needs an encrypting layer under this file (docs/server-design.md, section
-//! 15, item C6).
+//! [`Vfs::open_log`]).
+//!
+//! **Encryption at rest** (ADR 0003's machinery, see `crate::at_rest`). When the node has
+//! keys, the log is created with a random data key, stored wrapped under the log's
+//! key-encryption key in the `meta` table (the same header a database uses), in the very
+//! transaction that creates the tables. Every entry, the vote and the purge marker are
+//! then stored sealed (XChaCha20-Poly1305), with their storage key as authenticated data
+//! (`log/<index>`, `meta/vote`, `meta/last_purged`): a value moved to another index or
+//! copied from another log is refused. Someone holding the file still sees how many
+//! entries there are, their indexes and their sizes. A log without a header opened with
+//! keys, or one with a header opened without keys, is refused.
 //!
 //! The store works with any async runtime: the same code runs on tokio in the server
 //! and on OpenRaft's simulated runtime in the deterministic simulation.
 
+use crate::at_rest::{storage_err, AtRest};
 use crate::vfs::{OsFs, Vfs};
 use crate::{io_err, LogId, Types};
+use driply_storage::DataKey;
 use openraft::alias::{EntryOf, VoteOf};
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
@@ -32,6 +42,8 @@ const LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("log");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const VOTE: &str = "vote";
 const PURGED: &str = "last_purged";
+/// The wrapped data key, in `meta`. Stored as it is: it is itself encrypted.
+const ENCRYPTION: &str = "encryption";
 
 type Entry = EntryOf<crate::TypeConfig>;
 type Vote = VoteOf<crate::TypeConfig>;
@@ -39,19 +51,32 @@ type Vote = VoteOf<crate::TypeConfig>;
 #[derive(Clone)]
 pub struct RedbLogStore {
     db: Arc<redb::Database>,
+    /// `None`: plaintext, for a store opened without keys (tests only).
+    key: Option<Arc<DataKey>>,
+}
+
+fn entry_key(index: u64) -> Vec<u8> {
+    let mut k = b"log/".to_vec();
+    k.extend_from_slice(&index.to_be_bytes());
+    k
+}
+
+fn meta_key(name: &str) -> Vec<u8> {
+    format!("meta/{name}").into_bytes()
 }
 
 impl RedbLogStore {
     /// Open (or create) the log on the real filesystem.
-    pub fn open(path: impl AsRef<Path>) -> io::Result<RedbLogStore> {
-        RedbLogStore::open_on(&OsFs, path.as_ref())
+    pub fn open(path: impl AsRef<Path>, at_rest: &AtRest) -> io::Result<RedbLogStore> {
+        RedbLogStore::open_on(&OsFs, path.as_ref(), at_rest)
     }
 
     /// Open (or create) the log through `vfs`. A new log is made under a temporary name,
     /// initialized, closed and renamed into place, and the rename is synced before this
     /// returns: a power cut can neither leave a half-made file under the real name nor
-    /// make an acknowledged log disappear.
-    pub fn open_on(vfs: &dyn Vfs, path: &Path) -> io::Result<RedbLogStore> {
+    /// make an acknowledged log disappear. With keys, the wrapped data key is written by
+    /// that same first transaction, so no log ever exists half encrypted.
+    pub fn open_on(vfs: &dyn Vfs, path: &Path, at_rest: &AtRest) -> io::Result<RedbLogStore> {
         if !vfs.exists(path) {
             let mut tmp_name = path.as_os_str().to_owned();
             tmp_name.push(".new");
@@ -63,7 +88,13 @@ impl RedbLogStore {
                 let db = vfs.open_log(&tmp)?;
                 let txn = db.begin_write().map_err(io_err)?;
                 txn.open_table(LOG).map_err(io_err)?;
-                txn.open_table(META).map_err(io_err)?;
+                {
+                    let mut meta = txn.open_table(META).map_err(io_err)?;
+                    if let Some(kek) = at_rest.log() {
+                        let (_, header) = DataKey::create(kek).map_err(storage_err)?;
+                        meta.insert(ENCRYPTION, header.as_slice()).map_err(io_err)?;
+                    }
+                }
                 txn.commit().map_err(io_err)?;
             }
             vfs.rename(&tmp, path)?;
@@ -72,7 +103,57 @@ impl RedbLogStore {
             }
         }
         let db = vfs.open_log(path)?;
-        Ok(RedbLogStore { db: Arc::new(db) })
+        let header: Option<Vec<u8>> = {
+            let txn = db.begin_read().map_err(io_err)?;
+            let meta = txn.open_table(META).map_err(io_err)?;
+            let header = meta.get(ENCRYPTION).map_err(io_err)?.map(|v| v.value().to_vec());
+            header
+        };
+        let key = match (header, at_rest.log()) {
+            (Some(header), Some(kek)) => Some(Arc::new(DataKey::unwrap(&header, &kek.key).map_err(storage_err)?)),
+            (None, None) => None,
+            (Some(_), None) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "this Raft log is encrypted and this node has no key for it",
+                ))
+            }
+            (None, Some(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "this Raft log is not encrypted (written by an earlier pilot build, or without keys), and a \
+                     node with keys refuses it; start the node on an empty data directory",
+                ))
+            }
+        };
+        Ok(RedbLogStore { db: Arc::new(db), key })
+    }
+
+    /// Whether stored values are sealed.
+    pub fn is_encrypted(&self) -> bool {
+        self.key.is_some()
+    }
+
+    fn seal(&self, storage_key: &[u8], plain: Vec<u8>) -> io::Result<Vec<u8>> {
+        match &self.key {
+            Some(k) => k.seal(storage_key, &plain).map_err(storage_err),
+            None => Ok(plain),
+        }
+    }
+
+    fn open_value(&self, storage_key: &[u8], stored: &[u8]) -> io::Result<Vec<u8>> {
+        match &self.key {
+            Some(k) => k.open(storage_key, stored).map_err(storage_err),
+            None => Ok(stored.to_vec()),
+        }
+    }
+
+    fn decode_entry(&self, index: u64, stored: &[u8]) -> io::Result<Entry> {
+        let entry: Entry = serde_json::from_slice(&self.open_value(&entry_key(index), stored)?).map_err(io_err)?;
+        if entry.index() != index {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "a log entry is stored under the wrong index"));
+        }
+        Ok(entry)
     }
 
     fn read_meta<T: serde::de::DeserializeOwned>(&self, key: &str) -> io::Result<Option<T>> {
@@ -81,7 +162,8 @@ impl RedbLogStore {
         let Some(bytes) = table.get(key).map_err(io_err)? else {
             return Ok(None);
         };
-        serde_json::from_slice(bytes.value()).map(Some).map_err(io_err)
+        let plain = self.open_value(&meta_key(key), bytes.value())?;
+        serde_json::from_slice(&plain).map(Some).map_err(io_err)
     }
 
     /// Number of entries currently stored. For tests and metrics.
@@ -111,8 +193,8 @@ impl RedbLogStore {
         let table = txn.open_table(LOG).map_err(io_err)?;
         let mut out = Vec::new();
         for row in table.range((range.start_bound().cloned(), range.end_bound().cloned())).map_err(io_err)? {
-            let (_, bytes) = row.map_err(io_err)?;
-            out.push(serde_json::from_slice(bytes.value()).map_err(io_err)?);
+            let (index, bytes) = row.map_err(io_err)?;
+            out.push(self.decode_entry(index.value(), bytes.value())?);
         }
         Ok(out)
     }
@@ -128,10 +210,7 @@ impl RedbLogStore {
         let txn = self.db.begin_read().map_err(io_err)?;
         let table = txn.open_table(LOG).map_err(io_err)?;
         let last = match table.last().map_err(io_err)? {
-            Some((_, bytes)) => {
-                let entry: Entry = serde_json::from_slice(bytes.value()).map_err(io_err)?;
-                Some(entry.log_id())
-            }
+            Some((index, bytes)) => Some(self.decode_entry(index.value(), bytes.value())?.log_id()),
             None => last_purged,
         };
         Ok((last_purged, last))
@@ -139,7 +218,7 @@ impl RedbLogStore {
 
     /// Store a vote durably.
     pub fn store_vote(&self, vote: &Vote) -> io::Result<()> {
-        let bytes = serde_json::to_vec(vote).map_err(io_err)?;
+        let bytes = self.seal(&meta_key(VOTE), serde_json::to_vec(vote).map_err(io_err)?)?;
         let txn = self.db.begin_write().map_err(io_err)?;
         txn.open_table(META).map_err(io_err)?.insert(VOTE, bytes.as_slice()).map_err(io_err)?;
         txn.commit().map_err(io_err)
@@ -151,7 +230,7 @@ impl RedbLogStore {
         {
             let mut table = txn.open_table(LOG).map_err(io_err)?;
             for entry in entries {
-                let bytes = serde_json::to_vec(&entry).map_err(io_err)?;
+                let bytes = self.seal(&entry_key(entry.index()), serde_json::to_vec(&entry).map_err(io_err)?)?;
                 table.insert(entry.index(), bytes.as_slice()).map_err(io_err)?;
             }
         }
@@ -172,7 +251,7 @@ impl RedbLogStore {
 
     /// Remove every entry up to and including `log_id`, and remember that it was removed.
     pub fn purge_upto(&self, log_id: LogId) -> io::Result<()> {
-        let marker = serde_json::to_vec(&log_id).map_err(io_err)?;
+        let marker = self.seal(&meta_key(PURGED), serde_json::to_vec(&log_id).map_err(io_err)?)?;
         let txn = self.db.begin_write().map_err(io_err)?;
         {
             // Marker and removal in one transaction: a crash cannot leave a hole whose

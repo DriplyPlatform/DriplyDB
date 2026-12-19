@@ -7,7 +7,7 @@
 //! <dir>/state/CURRENT              which generation is live (a number)
 //! <dir>/state/gen-<n>/group.drip   membership and its log position
 //! <dir>/state/gen-<n>/ws-<id>.drip one file per workspace (ws-0 is the system state)
-//! <dir>/snapshot/snap-*.snap       the newest snapshot built or installed here
+//! <dir>/snapshot/snap-*.snap       the newest snapshot built or installed here (sealed)
 //! ```
 //!
 //! How apply stays correct across restarts: each command runs in one write transaction
@@ -26,13 +26,17 @@
 //! Every file operation goes through [`Vfs`], so `tests/crash.rs` can cut the power at
 //! each one, and the simulation can run a whole cluster on simulated disks.
 
+use crate::at_rest::{self, storage_err, AtRest, SealingWriter};
 use crate::command::{range_digest, COMMAND_RETENTION_MS, MAX_CLIENT_CLOCK_AHEAD_MS};
 use crate::system::{self, AuditEntry, TokenRecord, AUDIT, TOKENS};
-use crate::vfs::{OsFs, Vfs};
+use crate::vfs::{OsFs, Vfs, VfsWriter};
 use crate::{
     io_err, Command, CommandResult, LogId, Op, OpResult, ReadCheck, Role, Types, COMMAND_VERSION, SYSTEM_WORKSPACE,
 };
-use driply_core::{Db, Error, Options, Read as _, StateRead as _, StreamRead as _, Value, WriteTxn};
+use driply_core::{
+    Db, Error, FeedBatch, FeedCommit, FeedPosition, FeedRead as _, FeedRetention, Options, Read as _, Snapshot,
+    StateRead as _, StreamRead as _, Value, WriteTxn,
+};
 use futures_util::{Stream, TryStreamExt};
 use openraft::alias::{SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
@@ -43,6 +47,7 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 /// Reserved collection holding replication bookkeeping in every database of a group.
 /// PILOT NOTE: a real collection that a client cannot name (names starting with `_` are
@@ -68,6 +73,7 @@ const SNAPSHOT_MAGIC: &[u8; 10] = b"DRIPSNAP1\n";
 
 type Membership = StoredMembershipOf<crate::TypeConfig>;
 type SnapshotMeta = SnapshotMetaOf<crate::TypeConfig>;
+type MembershipT = openraft::impls::Membership<u64, openraft::BasicNode>;
 
 // ---------------------------------------------------------------------------
 // One command, one write transaction
@@ -324,6 +330,12 @@ fn run(tx: &mut WriteTxn<'_>, cmd: &Command, now: u64) -> Result<Vec<OpResult>, 
             Op::AuditAnchor { node, seq, hash } => {
                 audit(tx, now, &cmd.principal, "audit.anchor", &format!("node {node} seq {seq} hash {hash}"))?
             }
+            Op::AuditNote { action, target } => {
+                if !matches!(action.as_str(), "membership.add" | "membership.remove" | "backup") {
+                    return Err(reject("invalid_input", "unknown audit note"));
+                }
+                audit(tx, now, &cmd.principal, action, target)?
+            }
         });
     }
     Ok(results)
@@ -418,14 +430,31 @@ pub struct Counters {
     pub replays_skipped: AtomicU64,
     pub snapshots_built: AtomicU64,
     pub snapshots_installed: AtomicU64,
+    pub backups_written: AtomicU64,
 }
+
+/// Longest a snapshot build or a backup may hold its read snapshots open. Holding one
+/// keeps old pages alive in redb (ADR 0011); a build that takes longer fails and is
+/// retried by OpenRaft.
+pub const SNAPSHOT_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// Change feed retention of every workspace database: the newest commits a local
+/// follower can catch up from without rebuilding ([`GroupStateMachine::follow`]).
+pub const FEED_RETENTION: FeedRetention = FeedRetention { keep_commits: 1_000, max_commits: Some(100_000) };
+
+/// Purpose bound into every frame of a sealed snapshot or backup file.
+const SNAPSHOT_PURPOSE: &str = "group-snapshot";
 
 struct Inner {
     vfs: Arc<dyn Vfs>,
     dir: PathBuf,
+    at_rest: AtRest,
     generation: u64,
-    group: Db,
-    workspaces: BTreeMap<u64, Db>,
+    /// Shared with snapshot builds still copying from them, so an install that replaces
+    /// the generation does not close a database under a build (the build finishes from
+    /// its own read snapshot; the old files are removed afterwards).
+    group: Arc<Db>,
+    workspaces: BTreeMap<u64, Arc<Db>>,
     last_applied: Option<LogId>,
     last_membership: Membership,
     snapshot_seq: u64,
@@ -453,6 +482,12 @@ fn parse_ws_file(name: &str) -> Option<u64> {
     name.strip_prefix("ws-")?.strip_suffix(".drip")?.parse().ok()
 }
 
+/// How every database of a group is opened: encrypted with the node's database key,
+/// and allowed read snapshots long enough for a snapshot build.
+fn db_options(at_rest: &AtRest, workspace: Option<u64>) -> Options {
+    Options { workspace, encryption: at_rest.databases(), max_snapshot_ttl: SNAPSHOT_TTL, ..Options::default() }
+}
+
 fn write_synced(vfs: &dyn Vfs, path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut f = vfs.create(path)?;
     f.write_all(bytes)?;
@@ -470,6 +505,19 @@ fn ensure_dir(vfs: &dyn Vfs, dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Keep only the newest snapshot file in `dir` (highest log index, then the latest
+/// made). Best effort: a file still being sent to a follower stays until the next call.
+fn keep_newest_snapshot(vfs: &dyn Vfs, dir: &Path) {
+    let Ok(entries) = vfs.list(dir) else { return };
+    let mut snaps: Vec<((u64, u64), String)> =
+        entries.into_iter().filter_map(|(name, _)| snapshot_name_parse(&name).map(|k| (k, name))).collect();
+    snaps.sort();
+    snaps.pop();
+    for (_, name) in snaps {
+        let _ = vfs.remove_file(&dir.join(name));
+    }
+}
+
 impl Inner {
     fn state_dir(&self) -> PathBuf {
         self.dir.join("state")
@@ -481,7 +529,7 @@ impl Inner {
         self.dir.join("snapshot")
     }
 
-    fn open(vfs: Arc<dyn Vfs>, dir: &Path) -> io::Result<Inner> {
+    fn open(vfs: Arc<dyn Vfs>, dir: &Path, at_rest: AtRest) -> io::Result<Inner> {
         let state = dir.join("state");
         let snapshots = dir.join("snapshot");
         ensure_dir(&*vfs, dir)?;
@@ -503,8 +551,8 @@ impl Inner {
         let mut snapshot_seq = 0;
         for (name, is_dir) in vfs.list(&snapshots)? {
             let path = snapshots.join(&name);
-            match snapshot_name_seq(&name) {
-                Some(seq) => snapshot_seq = snapshot_seq.max(seq),
+            match snapshot_name_parse(&name) {
+                Some((_, seq)) => snapshot_seq = snapshot_seq.max(seq),
                 None if is_dir => {
                     let _ = vfs.remove_dir_all(&path);
                 }
@@ -521,12 +569,13 @@ impl Inner {
             }
         }
         if !vfs.exists(&gen_dir.join("group.drip")) {
-            drop(create_db(&*vfs, &gen_dir.join("group.drip"), Options::default())?);
+            drop(create_db(&*vfs, &gen_dir.join("group.drip"), db_options(&at_rest, None), false)?);
         }
-        let (group, workspaces) = open_generation(&*vfs, &gen_dir)?;
+        let (group, workspaces) = open_generation(&*vfs, &gen_dir, &at_rest)?;
         let mut inner = Inner {
             vfs,
             dir: dir.to_path_buf(),
+            at_rest,
             generation,
             group,
             workspaces,
@@ -559,11 +608,11 @@ impl Inner {
             let dir = self.gen_dir(self.generation);
             let path = dir.join(ws_file(id));
             // Created under a temporary name and renamed into place once redb has
-            // initialized it, so a power cut can never leave a half-made file under the
-            // real name (found by tests/crash.rs). The rename is synced before any of the
-            // workspace's commits is reported.
-            let db = create_db(&*self.vfs, &path, Options { workspace: Some(id), ..Options::default() })?;
-            self.workspaces.insert(id, db);
+            // initialized it (and its change feed is on), so a power cut can never leave a
+            // half-made file under the real name (found by tests/crash.rs). The rename is
+            // synced before any of the workspace's commits is reported.
+            let db = create_db(&*self.vfs, &path, db_options(&self.at_rest, Some(id)), true)?;
+            self.workspaces.insert(id, Arc::new(db));
         }
         Ok(&self.workspaces[&id])
     }
@@ -577,59 +626,36 @@ impl Inner {
             .map_err(io_err)
     }
 
-    /// Copy every database of the group into one snapshot file. Runs between two
-    /// applies with the group locked, so all copies are of the same log position.
-    fn build_snapshot(&mut self) -> io::Result<(SnapshotMeta, PathBuf)> {
-        let vfs = self.vfs.clone();
-        self.snapshot_seq += 1;
-        let seq = self.snapshot_seq;
-        let work = self.snapshot_dir().join(format!("build-{seq}"));
-        let _ = vfs.remove_dir_all(&work);
-        vfs.create_dir_all(&work)?;
-        let gen_dir = self.gen_dir(self.generation);
-        let mut files = vec!["group.drip".to_string()];
-        vfs.backup_db(&self.group, &gen_dir.join("group.drip"), &work.join("group.drip"))?;
+    /// Pin a read snapshot of every database of the group, all at the last applied
+    /// position. Cheap: no data is copied here, and the caller releases the group lock
+    /// right after, so apply goes on while the copy is made.
+    fn cut(&self, label: &str) -> io::Result<GroupCut> {
+        let snap = |db: &Db| db.snapshot(label, SNAPSHOT_TTL).map_err(storage_err);
+        let mut pieces = vec![("group.drip".to_string(), snap(&self.group)?, db_options(&self.at_rest, None))];
         for (id, db) in &self.workspaces {
-            vfs.backup_db(db, &gen_dir.join(ws_file(*id)), &work.join(ws_file(*id)))?;
-            files.push(ws_file(*id));
+            pieces.push((ws_file(*id), snap(db)?, db_options(&self.at_rest, Some(*id))));
         }
-        let meta = SnapshotMeta { last_log_id: self.last_applied, last_membership: self.last_membership.clone() };
-        let name = snapshot_name(self.last_applied.map_or(0, |id| id.index()), seq);
-        let tmp = self.snapshot_dir().join(format!("{name}.tmp"));
-        let dest = self.snapshot_dir().join(&name);
-        pack_snapshot(&*vfs, &work, &files, &meta, &tmp)?;
-        vfs.rename(&tmp, &dest)?;
-        vfs.sync_dir(&self.snapshot_dir())?;
-        let _ = vfs.remove_dir_all(&work);
-        self.keep_only_snapshot(&name);
-        Ok((meta, dest))
+        Ok(GroupCut {
+            vfs: self.vfs.clone(),
+            at_rest: self.at_rest.clone(),
+            meta: SnapshotMeta { last_log_id: self.last_applied, last_membership: self.last_membership.clone() },
+            pieces,
+        })
     }
 
-    fn keep_only_snapshot(&self, keep: &str) {
-        if let Ok(entries) = self.vfs.list(&self.snapshot_dir()) {
-            for (name, _) in entries {
-                if snapshot_name_seq(&name).is_some() && name != keep {
-                    // Best effort: a file still being sent to a follower stays until the next build.
-                    let _ = self.vfs.remove_file(&self.snapshot_dir().join(&name));
-                }
-            }
-        }
-    }
-
-    /// The newest snapshot file whose header reads back. A file a power cut damaged is
-    /// removed rather than offered to OpenRaft.
+    /// The newest snapshot file whose contents read back whole. A file a power cut
+    /// damaged is removed rather than offered to OpenRaft.
     fn current_snapshot(&self) -> io::Result<Option<(SnapshotMeta, PathBuf)>> {
-        let mut names: Vec<String> = self
+        let mut names: Vec<((u64, u64), String)> = self
             .vfs
             .list(&self.snapshot_dir())?
             .into_iter()
-            .map(|(n, _)| n)
-            .filter(|n| snapshot_name_seq(n).is_some())
+            .filter_map(|(n, _)| snapshot_name_parse(&n).map(|k| (k, n)))
             .collect();
         names.sort();
-        while let Some(name) = names.pop() {
+        while let Some((_, name)) = names.pop() {
             let path = self.snapshot_dir().join(&name);
-            match self.vfs.open_read(&path).and_then(|mut r| verify_snapshot(&mut r)) {
+            match walk_snapshot(&*self.vfs, &self.at_rest, &path, None) {
                 Ok(meta) => return Ok(Some((meta, path))),
                 Err(_) => {
                     let _ = self.vfs.remove_file(&path);
@@ -641,17 +667,21 @@ impl Inner {
 
     /// Replace the whole group state with a snapshot. The switch is the rename of
     /// `CURRENT`: before it the old state is intact, after it the new one is complete.
-    fn install(&mut self, meta: &SnapshotMeta, file: &Path) -> io::Result<()> {
+    /// With `keep_file`, the file becomes this node's current snapshot; otherwise it is
+    /// left where it is (a restore keeps its backup file).
+    fn install(&mut self, meta: &SnapshotMeta, file: &Path, keep_file: bool) -> io::Result<()> {
         let vfs = self.vfs.clone();
         let next = self.generation + 1;
         let target = self.gen_dir(next);
         let _ = vfs.remove_dir_all(&target);
         vfs.create_dir_all(&target)?;
-        unpack_snapshot(&*vfs, file, &target)?;
+        // Check the whole file before writing anything: a damaged transfer must not reach disk.
+        walk_snapshot(&*vfs, &self.at_rest, file, None)?;
+        walk_snapshot(&*vfs, &self.at_rest, file, Some(&target))?;
         {
             // Record the snapshot's own position and membership in the new group
             // database, so a restart right after the switch reports them.
-            let group = vfs.open_db(&target.join("group.drip"), Options::default()).map_err(io_err)?;
+            let group = vfs.open_db(&target.join("group.drip"), db_options(&self.at_rest, None)).map_err(io_err)?;
             group
                 .update(|tx| {
                     write_json(tx, MEMBERSHIP, &meta.last_membership)?;
@@ -671,37 +701,53 @@ impl Inner {
         vfs.rename(&current_tmp, &self.state_dir().join("CURRENT"))?;
         vfs.sync_dir(&self.state_dir())?;
 
-        // From here the new generation is the state. Close the old files, open the new.
-        let old = self.generation;
+        // From here the new generation is the state. Let go of the old files (a snapshot
+        // build may still hold them; they close when it is done), open the new.
         self.workspaces.clear();
-        let (group, workspaces) = open_generation(&*vfs, &target)?;
-        self.group = group; // drops (closes) the old group database
+        let (group, workspaces) = open_generation(&*vfs, &target, &self.at_rest)?;
+        self.group = group;
         self.workspaces = workspaces;
         self.generation = next;
         self.load_positions()?;
-        let _ = vfs.remove_dir_all(&self.gen_dir(old));
+        // Best effort: on Windows a directory whose files a build still holds stays
+        // until the next install or restart removes it.
+        if let Ok(entries) = vfs.list(&self.state_dir()) {
+            for (name, _) in entries {
+                if name.starts_with("gen-") && name != format!("gen-{next}") {
+                    let _ = vfs.remove_dir_all(&self.state_dir().join(name));
+                }
+            }
+        }
 
-        // Keep the received file as this node's current snapshot. Its bytes were synced
-        // by whoever received it (the transport), so only the name needs syncing.
-        self.snapshot_seq += 1;
-        let name = snapshot_name(meta.last_log_id.map_or(0, |id| id.index()), self.snapshot_seq);
-        vfs.rename(file, &self.snapshot_dir().join(&name))?;
-        vfs.sync_dir(&self.snapshot_dir())?;
-        self.keep_only_snapshot(&name);
+        if keep_file {
+            // Keep the received file as this node's current snapshot. Its bytes were
+            // synced by whoever received it (the transport), so only the name needs syncing.
+            self.snapshot_seq += 1;
+            let name = snapshot_name(meta.last_log_id.map_or(0, |id| id.index()), self.snapshot_seq);
+            vfs.rename(file, &self.snapshot_dir().join(&name))?;
+            vfs.sync_dir(&self.snapshot_dir())?;
+            keep_newest_snapshot(&*vfs, &self.snapshot_dir());
+        }
         Ok(())
     }
 }
 
 /// Create a new database at `path` without ever exposing a half-made file there: it is
-/// made as `<path>.new`, closed, renamed, and the rename synced.
-fn create_db(vfs: &dyn Vfs, path: &Path, options: Options) -> io::Result<Db> {
+/// made as `<path>.new` (with its change feed turned on when `feed`), closed, renamed,
+/// and the rename synced.
+fn create_db(vfs: &dyn Vfs, path: &Path, options: Options, feed: bool) -> io::Result<Db> {
     let mut tmp_name = path.as_os_str().to_owned();
     tmp_name.push(".new");
     let tmp = PathBuf::from(tmp_name);
     if vfs.exists(&tmp) {
         vfs.remove_file(&tmp)?;
     }
-    drop(vfs.open_db(&tmp, options.clone()).map_err(io_err)?);
+    {
+        let db = vfs.open_db(&tmp, options.clone()).map_err(io_err)?;
+        if feed {
+            db.enable_change_feed(FEED_RETENTION).map_err(io_err)?;
+        }
+    }
     vfs.rename(&tmp, path)?;
     if let Some(dir) = path.parent() {
         vfs.sync_dir(dir)?;
@@ -709,30 +755,101 @@ fn create_db(vfs: &dyn Vfs, path: &Path, options: Options) -> io::Result<Db> {
     vfs.open_db(path, Options { create: false, ..options }).map_err(io_err)
 }
 
-fn open_generation(vfs: &dyn Vfs, gen_dir: &Path) -> io::Result<(Db, BTreeMap<u64, Db>)> {
-    let group = vfs.open_db(&gen_dir.join("group.drip"), Options::default()).map_err(io_err)?;
+type Generation = (Arc<Db>, BTreeMap<u64, Arc<Db>>);
+
+fn open_generation(vfs: &dyn Vfs, gen_dir: &Path, at_rest: &AtRest) -> io::Result<Generation> {
+    let group = vfs.open_db(&gen_dir.join("group.drip"), db_options(at_rest, None)).map_err(io_err)?;
     let mut workspaces = BTreeMap::new();
     for (name, _) in vfs.list(gen_dir)? {
         if let Some(id) = parse_ws_file(&name) {
-            let options = Options { workspace: Some(id), create: false, ..Options::default() };
-            workspaces.insert(id, vfs.open_db(&gen_dir.join(&name), options).map_err(io_err)?);
+            let options = Options { create: false, ..db_options(at_rest, Some(id)) };
+            workspaces.insert(id, Arc::new(vfs.open_db(&gen_dir.join(&name), options).map_err(io_err)?));
         }
     }
-    Ok((group, workspaces))
+    Ok((Arc::new(group), workspaces))
+}
+
+// ---------------------------------------------------------------------------
+// A consistent cut of the group, and what is made from one
+// ---------------------------------------------------------------------------
+
+/// Read snapshots of every database of a group, all at one applied position, with the
+/// Raft metadata of that position. Taken between two applies by [`Inner::cut`]; copying
+/// from it needs no lock. Dropping it releases the read snapshots.
+pub struct GroupCut {
+    vfs: Arc<dyn Vfs>,
+    at_rest: AtRest,
+    meta: SnapshotMeta,
+    pieces: Vec<(String, Snapshot, Options)>,
+}
+
+impl GroupCut {
+    /// The log position and membership the cut reflects.
+    pub fn meta(&self) -> &SnapshotMeta {
+        &self.meta
+    }
+
+    /// Copy every database into the fresh directory `work`, pack the copies into `tmp`
+    /// (sealed when the node has keys) and sync it. `work` is removed afterwards.
+    fn write_packed(&self, work: &Path, tmp: &Path) -> io::Result<()> {
+        let vfs = &*self.vfs;
+        let _ = vfs.remove_dir_all(work);
+        vfs.create_dir_all(work)?;
+        let mut files = Vec::with_capacity(self.pieces.len());
+        for (name, snap, options) in &self.pieces {
+            vfs.backup_snapshot(snap, &work.join(name), options)?;
+            files.push(name.clone());
+        }
+        pack_snapshot(vfs, &self.at_rest, work, &files, &self.meta, tmp)?;
+        let _ = vfs.remove_dir_all(work);
+        Ok(())
+    }
+}
+
+impl Drop for GroupCut {
+    fn drop(&mut self) {
+        for (_, snap, _) in &self.pieces {
+            snap.close();
+        }
+    }
+}
+
+/// A snapshot build: the cut taken between two applies, and where its file goes.
+struct SnapshotJob {
+    cut: GroupCut,
+    dir: PathBuf,
+    seq: u64,
+}
+
+impl SnapshotJob {
+    fn run(self) -> io::Result<(SnapshotMeta, PathBuf)> {
+        let vfs = self.cut.vfs.clone();
+        let name = snapshot_name(self.cut.meta.last_log_id.map_or(0, |id| id.index()), self.seq);
+        let tmp = self.dir.join(format!("{name}.tmp"));
+        let dest = self.dir.join(&name);
+        self.cut.write_packed(&self.dir.join(format!("build-{}", self.seq)), &tmp)?;
+        vfs.rename(&tmp, &dest)?;
+        vfs.sync_dir(&self.dir)?;
+        keep_newest_snapshot(&*vfs, &self.dir);
+        Ok((self.cut.meta.clone(), dest))
+    }
 }
 
 // --- snapshot file: magic, meta (JSON), the database files one after another, then a
-// --- SHA-256 of everything before it, so a torn or altered file is refused whole.
+// --- SHA-256 of everything before it, so a torn or altered file is refused whole. With
+// --- keys, that whole byte stream is sealed in frames (`crate::at_rest`).
+
+const SNAPSHOT_NAME_PREFIX: &str = "snap-";
 
 fn snapshot_name(index: u64, seq: u64) -> String {
-    format!("snap-{index:020}-{seq:010}.snap")
+    format!("{SNAPSHOT_NAME_PREFIX}{index:020}-{seq:010}.snap")
 }
 
-fn snapshot_name_seq(name: &str) -> Option<u64> {
-    let rest = name.strip_prefix("snap-")?.strip_suffix(".snap")?;
+/// (log index, sequence) of a snapshot file name this code writes.
+fn snapshot_name_parse(name: &str) -> Option<(u64, u64)> {
+    let rest = name.strip_prefix(SNAPSHOT_NAME_PREFIX)?.strip_suffix(".snap")?;
     let (index, seq) = rest.split_once('-')?;
-    index.parse::<u64>().ok()?;
-    seq.parse().ok()
+    Some((index.parse().ok()?, seq.parse().ok()?))
 }
 
 /// Writes through to `inner` while hashing everything written.
@@ -766,8 +883,51 @@ impl<R: io::Read> io::Read for HashingReader<R> {
     }
 }
 
-fn pack_snapshot(vfs: &dyn Vfs, work: &Path, files: &[String], meta: &SnapshotMeta, dest: &Path) -> io::Result<()> {
-    let mut out = HashingWriter { inner: vfs.create(dest)?, hash: <sha2::Sha256 as sha2::Digest>::new() };
+/// Where a snapshot's bytes go: straight to the file, or through the sealing layer.
+enum Sink {
+    Plain(Box<dyn VfsWriter>),
+    Sealed(SealingWriter<Box<dyn VfsWriter>>),
+}
+
+impl io::Write for Sink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Sink::Plain(w) => w.write(buf),
+            Sink::Sealed(w) => w.write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Sink::Plain(w) => w.flush(),
+            Sink::Sealed(w) => w.flush(),
+        }
+    }
+}
+
+impl Sink {
+    fn finish_and_sync(self) -> io::Result<()> {
+        let mut file = match self {
+            Sink::Plain(w) => w,
+            Sink::Sealed(w) => w.finish()?,
+        };
+        file.sync_all()
+    }
+}
+
+fn pack_snapshot(
+    vfs: &dyn Vfs,
+    at_rest: &AtRest,
+    work: &Path,
+    files: &[String],
+    meta: &SnapshotMeta,
+    dest: &Path,
+) -> io::Result<()> {
+    let file = vfs.create(dest)?;
+    let sink = match at_rest.snapshots() {
+        Some(kek) => Sink::Sealed(SealingWriter::new(file, kek, SNAPSHOT_PURPOSE)?),
+        None => Sink::Plain(file),
+    };
+    let mut out = HashingWriter { inner: sink, hash: <sha2::Sha256 as sha2::Digest>::new() };
     let meta_bytes = serde_json::to_vec(meta).map_err(io_err)?;
     out.write_all(SNAPSHOT_MAGIC)?;
     out.write_all(&(meta_bytes.len() as u32).to_be_bytes())?;
@@ -785,9 +945,9 @@ fn pack_snapshot(vfs: &dyn Vfs, work: &Path, files: &[String], meta: &SnapshotMe
         }
     }
     let digest = sha2::Digest::finalize(out.hash);
-    let mut inner = out.inner;
-    inner.write_all(&digest)?;
-    inner.sync_all()
+    let mut sink = out.inner;
+    sink.write_all(&digest)?;
+    sink.finish_and_sync()
 }
 
 fn read_exact_vec(input: &mut impl io::Read, len: usize, limit: usize) -> io::Result<Vec<u8>> {
@@ -815,9 +975,12 @@ fn read_snapshot_meta(input: &mut impl io::Read) -> io::Result<SnapshotMeta> {
     serde_json::from_slice(&read_exact_vec(input, len, 1 << 20)?).map_err(io_err)
 }
 
-/// Walk a whole snapshot file, checking its structure and its closing hash. With
-/// `target`, also write the database files into that directory (each synced).
-fn walk_snapshot(vfs: &dyn Vfs, input: impl io::Read, target: Option<&Path>) -> io::Result<SnapshotMeta> {
+/// Walk a whole snapshot file, decrypting it if sealed and checking its structure and its
+/// closing hash. With `target`, also write the database files into that directory (each
+/// synced). Nothing in it is trusted before the hash at its end has been checked, which
+/// is why an install walks the file twice.
+fn walk_snapshot(vfs: &dyn Vfs, at_rest: &AtRest, file: &Path, target: Option<&Path>) -> io::Result<SnapshotMeta> {
+    let input = at_rest::open_stream(vfs.open_read(file)?, at_rest.snapshots(), SNAPSHOT_PURPOSE, SNAPSHOT_MAGIC)?;
     let mut input = HashingReader { inner: input, hash: <sha2::Sha256 as sha2::Digest>::new() };
     let meta = read_snapshot_meta(&mut input)?;
     let count = read_u32(&mut input)?;
@@ -861,28 +1024,41 @@ fn walk_snapshot(vfs: &dyn Vfs, input: impl io::Read, target: Option<&Path>) -> 
     if computed.as_slice() != stored {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "snapshot does not match its hash"));
     }
+    // Nothing may follow the hash.
+    if input.inner.read(&mut [0u8; 1])? != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bytes follow the snapshot's hash"));
+    }
     Ok(meta)
 }
 
-fn verify_snapshot(input: &mut dyn io::Read) -> io::Result<SnapshotMeta> {
-    walk_snapshot(&OsFs, input, None)
-}
+// ---------------------------------------------------------------------------
+// Following one workspace's change feed on this replica
+// ---------------------------------------------------------------------------
 
-fn unpack_snapshot(vfs: &dyn Vfs, file: &Path, target: &Path) -> io::Result<()> {
-    // Check the whole file before writing anything: a damaged transfer must not reach disk.
-    walk_snapshot(vfs, vfs.open_read(file)?, None)?;
-    walk_snapshot(vfs, vfs.open_read(file)?, Some(target)).map(|_| ())
+/// What a local follower of one workspace (a search index, a subscription, a cache)
+/// reads next from [`GroupStateMachine::follow`]. Values are read from `snapshot`, the
+/// same cut the commits were read from.
+pub enum Follow {
+    /// The commits after the follower's position (possibly none). Process them, reading
+    /// values from `snapshot`, then store `last` as the new position.
+    Changes { commits: Vec<FeedCommit>, last: FeedPosition, snapshot: Snapshot },
+    /// The follower's position is not usable here: none was given, it is from another
+    /// history (this replica installed a snapshot from another node, or was restored
+    /// from a backup), or the commits after it were trimmed. Rebuild from `snapshot` and
+    /// continue from `at`.
+    Rebuild { at: FeedPosition, why: String, snapshot: Snapshot },
 }
 
 impl GroupStateMachine {
-    /// Open (or create) this node's replica of a group under `dir`, on the real filesystem.
-    pub fn open(dir: impl AsRef<Path>) -> io::Result<GroupStateMachine> {
-        GroupStateMachine::open_on(Arc::new(OsFs), dir.as_ref())
+    /// Open (or create) this node's replica of a group under `dir`, on the real
+    /// filesystem, encrypted with `at_rest`.
+    pub fn open(dir: impl AsRef<Path>, at_rest: AtRest) -> io::Result<GroupStateMachine> {
+        GroupStateMachine::open_on(Arc::new(OsFs), dir.as_ref(), at_rest)
     }
 
     /// Open (or create) this node's replica of a group under `dir`, through `vfs`.
-    pub fn open_on(vfs: Arc<dyn Vfs>, dir: &Path) -> io::Result<GroupStateMachine> {
-        let inner = Inner::open(vfs, dir)?;
+    pub fn open_on(vfs: Arc<dyn Vfs>, dir: &Path, at_rest: AtRest) -> io::Result<GroupStateMachine> {
+        let inner = Inner::open(vfs, dir, at_rest)?;
         Ok(GroupStateMachine { inner: Arc::new(Mutex::new(inner)), counters: Arc::new(Counters::default()) })
     }
 
@@ -900,8 +1076,18 @@ impl GroupStateMachine {
         self.lock().last_applied
     }
 
+    /// The membership as of the last applied membership entry or installed snapshot.
+    pub fn membership(&self) -> Membership {
+        self.lock().last_membership.clone()
+    }
+
     pub fn workspace_ids(&self) -> Vec<u64> {
         self.lock().workspaces.keys().copied().collect()
+    }
+
+    /// Whether this replica's files are encrypted.
+    pub fn is_encrypted(&self) -> bool {
+        self.lock().at_rest.is_encrypted()
     }
 
     /// Read from one workspace of this replica. This is a local read: it is not
@@ -915,6 +1101,48 @@ impl GroupStateMachine {
         match inner.workspaces.get(&workspace) {
             None => Ok(None),
             Some(db) => db.view(f).map(Some),
+        }
+    }
+
+    /// A long-lived read snapshot of one workspace (`None` if it does not exist here).
+    /// Like [`GroupStateMachine::view`], a local read.
+    pub fn snapshot_of(&self, workspace: u64, label: &str, ttl: Duration) -> Result<Option<Snapshot>, Error> {
+        let inner = self.lock();
+        inner.workspaces.get(&workspace).map(|db| db.snapshot(label, ttl)).transpose()
+    }
+
+    /// Catch a local follower of `workspace` up from the workspace's change feed (core
+    /// change C7). `after` is the position the follower stored last time, `None` the first
+    /// time. Reads from one read snapshot, returned with the answer, so the values the
+    /// follower reads match the commits it is given. `None` if the workspace does not
+    /// exist on this replica.
+    ///
+    /// Raft replicas do not use this to catch each other up: each replica's feed has its
+    /// own database ID and commit tokens (they are random), and a feed names changes
+    /// without carrying values, so it cannot rebuild a replica byte for byte. Replicas
+    /// catch up from the Raft log, or from a snapshot (docs/server-design.md, section 15).
+    pub fn follow(
+        &self,
+        workspace: u64,
+        after: Option<&FeedPosition>,
+        max_changes: usize,
+    ) -> Result<Option<Follow>, Error> {
+        let Some(snapshot) = self.snapshot_of(workspace, "feed follower", Duration::from_secs(60))? else {
+            return Ok(None);
+        };
+        let rebuild = |snapshot: Snapshot, why: String| -> Result<Option<Follow>, Error> {
+            let at = snapshot.feed_head()?;
+            Ok(Some(Follow::Rebuild { at, why, snapshot }))
+        };
+        let Some(after) = after else {
+            return rebuild(snapshot, "no position yet".into());
+        };
+        match snapshot.feed_read(after, max_changes)? {
+            FeedBatch::Changes { commits, last, .. } => Ok(Some(Follow::Changes { commits, last, snapshot })),
+            FeedBatch::FellBehind { oldest_available } => {
+                rebuild(snapshot, format!("the changes after it were trimmed (oldest kept: {oldest_available})"))
+            }
+            FeedBatch::Diverged { reason } => rebuild(snapshot, reason),
         }
     }
 
@@ -1010,17 +1238,20 @@ impl GroupStateMachine {
 }
 
 /// OpenRaft asks for a builder between two applies and runs it on another task. The
-/// copy is taken when the builder is created, so it reflects one log position; the
-/// builder only hands the finished file over.
+/// builder is handed a cut taken right then (read snapshots of every database, which
+/// costs no copying), and makes the file from it while apply goes on.
 pub struct SnapshotBuilder {
-    built: Option<io::Result<(SnapshotMeta, PathBuf)>>,
+    job: Option<io::Result<SnapshotJob>>,
+    counters: Arc<Counters>,
 }
 
 impl<RT: AsyncRuntime> RaftSnapshotBuilder<Types<RT>> for SnapshotBuilder {
     type SnapshotData = SnapshotFile;
 
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<Types<RT>, SnapshotFile>, io::Error> {
-        let (meta, path) = self.built.take().ok_or_else(|| io_err("snapshot builder used twice"))??;
+        let job = self.job.take().ok_or_else(|| io_err("snapshot builder used twice"))??;
+        let (meta, path) = job.run()?;
+        self.counters.snapshots_built.fetch_add(1, Ordering::Relaxed);
         Ok(SnapshotOf::<Types<RT>, SnapshotFile> { meta, snapshot: SnapshotFile { path } })
     }
 }
@@ -1030,7 +1261,7 @@ impl GroupStateMachine {
     pub fn apply_entry(
         &self,
         log_id: LogId,
-        payload: &EntryPayload<Command, openraft::impls::Membership<u64, ()>>,
+        payload: &EntryPayload<Command, MembershipT>,
     ) -> io::Result<CommandResult> {
         let mut inner = self.lock();
         let response = match payload {
@@ -1058,18 +1289,75 @@ impl GroupStateMachine {
         Ok(response)
     }
 
-    /// Build a snapshot now. Shared by OpenRaft's builder and the crash tests.
+    /// Take the cut for a snapshot build (under the lock, cheap) and allocate its name.
+    fn snapshot_job(&self) -> io::Result<SnapshotJob> {
+        let mut inner = self.lock();
+        let cut = inner.cut("raft snapshot")?;
+        inner.snapshot_seq += 1;
+        Ok(SnapshotJob { cut, dir: inner.snapshot_dir(), seq: inner.snapshot_seq })
+    }
+
+    /// Build a snapshot now, start to finish. Shared by the crash tests; OpenRaft goes
+    /// through [`SnapshotBuilder`], which does the same in two steps.
     pub fn build_snapshot_now(&self) -> io::Result<(SnapshotMeta, PathBuf)> {
-        let built = self.lock().build_snapshot();
+        let built = self.snapshot_job()?.run();
         if built.is_ok() {
             self.counters.snapshots_built.fetch_add(1, Ordering::Relaxed);
         }
         built
     }
 
+    /// A cut of the whole group at the last applied position: read snapshots of every
+    /// database, released when it is dropped. The lock is held only while they are opened.
+    pub fn cut(&self, label: &str) -> io::Result<GroupCut> {
+        self.lock().cut(label)
+    }
+
+    /// Write a backup of this replica's whole group, at its last applied position, to the
+    /// new file `dest`, while apply goes on. The file has the snapshot format (sealed with
+    /// the cluster's snapshot key when the node has keys) and is restored with
+    /// [`restore_backup`]. It is built under `<dest>.partial`, synced, and only then
+    /// renamed to `dest` (and the directory synced): an interrupted backup never leaves
+    /// a file under `dest`, and a leftover `.partial` is replaced by the next attempt.
+    ///
+    /// Consistency across the cluster is the caller's part: on the leader, after
+    /// confirming leadership and waiting for apply (`NodeCore::backup`), the backup holds
+    /// every write acknowledged before the call.
+    pub fn backup_to(&self, dest: &Path) -> io::Result<SnapshotMeta> {
+        let (cut, work) = {
+            let mut inner = self.lock();
+            inner.snapshot_seq += 1;
+            (inner.cut("backup")?, inner.snapshot_dir().join(format!("backup-{}", inner.snapshot_seq)))
+        };
+        let vfs = cut.vfs.clone();
+        if vfs.exists(dest) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "the backup file exists already"));
+        }
+        let mut partial = dest.as_os_str().to_owned();
+        partial.push(".partial");
+        let partial = PathBuf::from(partial);
+        if vfs.exists(&partial) {
+            vfs.remove_file(&partial)?;
+        }
+        let written = cut.write_packed(&work, &partial).and_then(|()| {
+            vfs.rename(&partial, dest)?;
+            match dest.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => vfs.sync_dir(dir),
+                _ => vfs.sync_dir(Path::new("")),
+            }
+        });
+        if let Err(e) = written {
+            let _ = vfs.remove_dir_all(&work);
+            let _ = vfs.remove_file(&partial);
+            return Err(e);
+        }
+        self.counters.backups_written.fetch_add(1, Ordering::Relaxed);
+        Ok(cut.meta.clone())
+    }
+
     /// Install a snapshot file. Shared by OpenRaft and the crash tests.
     pub fn install_snapshot_file(&self, meta: &SnapshotMeta, file: &Path) -> io::Result<()> {
-        self.lock().install(meta, file)?;
+        self.lock().install(meta, file, true)?;
         self.counters.snapshots_installed.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -1090,6 +1378,54 @@ impl GroupStateMachine {
     pub fn vfs(&self) -> Arc<dyn Vfs> {
         self.lock().vfs.clone()
     }
+}
+
+/// The log position and membership a backup file holds, after checking the whole file
+/// (decrypting it with `at_rest`).
+pub fn read_backup(vfs: &dyn Vfs, at_rest: &AtRest, backup: &Path) -> io::Result<SnapshotMeta> {
+    walk_snapshot(vfs, at_rest, backup, None)
+}
+
+/// Prepare a NEW node's data from a backup, before the node is first started: `dir` is
+/// the node's state directory (as for [`GroupStateMachine::open_on`]) and `log` its Raft
+/// log path. Refuses a directory that already holds state or a log.
+///
+/// The restored state is the backup's, at the backup's log position L, but with the
+/// membership `members` (the new cluster) instead of the old cluster's. The log is
+/// created empty with a vote in L's term, so new terms start above every term in the
+/// backed-up history; OpenRaft then treats everything up to L as applied and purged.
+/// Restore every node of the new cluster from the same file and start them: they agree
+/// from the first moment, and elect a leader. (A new node restored from nothing is
+/// caught up by a snapshot from them, like any lagging node.)
+pub fn restore_backup(
+    vfs: Arc<dyn Vfs>,
+    at_rest: &AtRest,
+    backup: &Path,
+    dir: &Path,
+    log: &Path,
+    me: u64,
+    members: BTreeMap<u64, openraft::BasicNode>,
+) -> io::Result<LogId> {
+    if vfs.exists(log) || vfs.exists(&dir.join("state").join("CURRENT")) {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "restore needs a new, empty data directory"));
+    }
+    if !members.contains_key(&me) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "this node is not in the new membership"));
+    }
+    let meta = read_backup(&*vfs, at_rest, backup)?;
+    let last = meta.last_log_id.ok_or_else(|| io_err("the backup holds no applied entry"))?;
+    let voters: std::collections::BTreeSet<u64> = members.keys().copied().collect();
+    let membership = openraft::impls::Membership::new(vec![voters], members).map_err(io_err)?;
+    let new_meta = SnapshotMeta { last_log_id: Some(last), last_membership: Membership::new(Some(last), membership) };
+    let sm = GroupStateMachine::open_on(vfs.clone(), dir, at_rest.clone())?;
+    if !sm.workspace_ids().is_empty() || sm.last_applied().is_some() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "restore needs a new, empty data directory"));
+    }
+    sm.lock().install(&new_meta, backup, false)?;
+    drop(sm);
+    let store = crate::RedbLogStore::open_on(&*vfs, log, at_rest)?;
+    store.store_vote(&openraft::impls::Vote::new(last.leader_id.term, me))?;
+    Ok(last)
 }
 
 impl<RT: AsyncRuntime> RaftStateMachine<Types<RT>> for GroupStateMachine {
@@ -1115,7 +1451,7 @@ impl<RT: AsyncRuntime> RaftStateMachine<Types<RT>> for GroupStateMachine {
     }
 
     async fn get_snapshot_builder(&mut self) -> SnapshotBuilder {
-        SnapshotBuilder { built: Some(self.build_snapshot_now()) }
+        SnapshotBuilder { job: Some(self.snapshot_job()), counters: self.counters.clone() }
     }
 
     async fn install_snapshot(&mut self, meta: &SnapshotMeta, snapshot: SnapshotFile) -> Result<(), io::Error> {

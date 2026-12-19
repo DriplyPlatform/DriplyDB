@@ -103,23 +103,35 @@ pub fn peer_addr<T>(request: &Request<T>) -> Option<SocketAddr> {
 // OpenRaft's network over gRPC (the dialing side)
 // ---------------------------------------------------------------------------
 
-/// Where each node's cluster listener is, and how to reach it.
+/// Where each node's cluster listener is, and how to reach it. Starts from the
+/// configured members; a node added later is reached at the address its membership
+/// entry carries (`BasicNode::addr`), which OpenRaft hands to [`RaftNetworkFactory::new_client`].
 #[derive(Clone)]
 pub struct GrpcNetwork {
     me: u64,
-    peers: Arc<BTreeMap<u64, SocketAddr>>,
+    peers: Arc<std::sync::RwLock<BTreeMap<u64, SocketAddr>>>,
     tls: Arc<rustls::ClientConfig>,
 }
 
 impl GrpcNetwork {
     /// `tls` must present this node's certificate (mutual TLS).
     pub fn new(me: u64, peers: BTreeMap<u64, SocketAddr>, tls: Arc<rustls::ClientConfig>) -> GrpcNetwork {
-        GrpcNetwork { me, peers: Arc::new(peers), tls }
+        GrpcNetwork { me, peers: Arc::new(std::sync::RwLock::new(peers)), tls }
+    }
+
+    /// Remember where node `id` listens (from a membership entry or an operator call).
+    pub fn learn(&self, id: u64, addr: SocketAddr) {
+        self.peers.write().unwrap_or_else(|p| p.into_inner()).insert(id, addr);
+    }
+
+    /// Where node `id` listens, if known.
+    pub fn address(&self, id: u64) -> Option<SocketAddr> {
+        self.peers.read().unwrap_or_else(|p| p.into_inner()).get(&id).copied()
     }
 
     /// A client for node `id`'s cluster listener.
     pub fn client(&self, id: u64) -> Option<RaftClient<Channel>> {
-        let addr = *self.peers.get(&id)?;
+        let addr = self.address(id)?;
         let channel = tls_channel(addr, tls::node_name(id), self.tls.clone());
         Some(
             RaftClient::new(channel)
@@ -172,7 +184,12 @@ fn unreachable(e: impl std::fmt::Display) -> Unreachable<TypeConfig> {
 impl RaftNetworkFactory<TypeConfig> for GrpcNetwork {
     type Network = GrpcConnection;
 
-    async fn new_client(&mut self, target: u64, _node: &()) -> GrpcConnection {
+    async fn new_client(&mut self, target: u64, node: &openraft::BasicNode) -> GrpcConnection {
+        // The certificate check (it must name `node-<target>`) is what authenticates the
+        // peer; the address only says where to dial.
+        if let Ok(addr) = node.addr.parse() {
+            self.learn(target, addr);
+        }
         GrpcConnection { me: self.me, target, client: self.client(target) }
     }
 }
@@ -311,6 +328,20 @@ impl RaftService {
         RaftService { me, raft, sm, members: Arc::new(members), anchors, transfers: Default::default() }
     }
 
+    /// Whether `id` may talk to this node: a voter or learner of the current membership.
+    /// Before this node has any membership (a node being added, before the leader's
+    /// first append reaches it), the configured members.
+    fn is_member(&self, id: u64) -> bool {
+        use openraft::async_runtime::watch::WatchReceiver as _;
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        let membership = metrics.membership_config.membership();
+        let mut nodes = membership.nodes().map(|(nid, _)| *nid).peekable();
+        if nodes.peek().is_none() {
+            return self.members.contains_key(&id);
+        }
+        nodes.any(|nid| nid == id)
+    }
+
     /// The request must come from a cluster member other than this node, over a
     /// connection whose client certificate names that member.
     fn check_sender<T>(&self, request: &Request<T>, from: u64) -> Result<(), Status> {
@@ -322,7 +353,7 @@ impl RaftService {
         certs: Option<Arc<Vec<rustls::pki_types::CertificateDer<'static>>>>,
         from: u64,
     ) -> Result<(), Status> {
-        if from == self.me || !self.members.contains_key(&from) {
+        if from == self.me || !self.is_member(from) {
             return Err(Status::permission_denied("unauthorized: not a peer of this node"));
         }
         let certs = certs.ok_or_else(|| Status::permission_denied("unauthorized: no client certificate"))?;

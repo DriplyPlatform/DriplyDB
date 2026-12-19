@@ -1,4 +1,5 @@
-//! Deterministic simulation of a three-node Driply group (milestone S1, item 1).
+//! Deterministic simulation of a Driply group (milestone S1, item 1; membership changes
+//! from S1 part 2).
 //!
 //! The real log store, state machine and OpenRaft code run on OpenRaft's simulated
 //! runtime (`openraft-rt-sim` 0.10.2: one thread, virtual time, seeded randomness), over a
@@ -17,17 +18,23 @@
 //!   files that survived. At most two nodes are down at once.
 //! - snapshots: a snapshot is taken every 20 entries and the log behind it purged, so
 //!   restarted and lagging nodes are often caught up by a snapshot transfer.
+//! - membership: the group starts with nodes 1-3; nodes 4 and 5 are spares. Now and then
+//!   a spare is started on an empty disk and added (learner, then voter, through joint
+//!   consensus), or one of four voters is removed (then stopped and its disk wiped, so
+//!   it can rejoin later as a new node). Changes run while clients write and faults
+//!   strike; a change that times out has an unknown outcome.
 //!
 //! Clients write one command at a time each, through whichever node they think leads,
 //! with a timeout; a write whose outcome is unknown is retried with the SAME command ID
 //! (the idempotent retry the server offers). Each command appends one event, whose
 //! event ID is the command ID, to a stream of its workspace, and puts one record.
 //!
-//! The checker, after healing everything, restarting every node and letting the group
+//! The checker, after healing everything, restarting every crashed node and letting the group
 //! settle:
+//! 0. the final voter set is one the membership changes allow;
 //! 1. every acknowledged command is in the state, on every replica, at exactly the
 //!    stream position its acknowledgement reported (no acknowledged write lost or moved);
-//! 2. every replica's workspaces are identical (they agree);
+//! 2. every voter's workspaces are identical (they agree);
 //! 3. nothing appears that no client sent, and no command took effect twice.
 
 mod common;
@@ -35,7 +42,7 @@ mod common;
 use common::simfs::{SimFs, Survivors};
 use common::Rng;
 use driply_core::{StreamRead as _, Value};
-use driply_server::{Command, CommandResult, GroupStateMachine, Op, OpResult, RedbLogStore, Types};
+use driply_server::{Command, CommandResult, GroupStateMachine, Op, OpResult, Types};
 use openraft::alias::{SnapshotOf, VoteOf};
 use openraft::async_runtime::watch::WatchReceiver as _;
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
@@ -52,7 +59,9 @@ use std::time::Duration;
 type C = Types<SimRuntime>;
 type SimRaft = openraft::Raft<C, GroupStateMachine>;
 
-const NODES: [u64; 3] = [1, 2, 3];
+/// Every node that may ever run. The group starts with `INITIAL`; the others join later.
+const NODES: [u64; 5] = [1, 2, 3, 4, 5];
+const INITIAL: [u64; 3] = [1, 2, 3];
 const WORKSPACES: [u64; 2] = [1, 2];
 
 fn sleep(ms: u64) -> impl Future<Output = ()> {
@@ -82,6 +91,13 @@ struct World {
     /// What happened, in order: faults and acknowledgements. Compared across runs.
     trace: Vec<String>,
     stats: Stats,
+    /// Voter sets the group may end with, given the membership changes so far (one, or
+    /// more while a change's outcome is unknown).
+    possible_voters: BTreeSet<BTreeSet<u64>>,
+    /// The voter set the group settled on.
+    final_voters: BTreeSet<u64>,
+    /// A membership change is in flight.
+    changing: bool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -97,6 +113,9 @@ struct Stats {
     acked: u64,
     retried: u64,
     unknown: u64,
+    members_added: u64,
+    members_removed: u64,
+    membership_unknown: u64,
 }
 
 #[derive(Clone)]
@@ -143,7 +162,7 @@ struct Conn {
 
 impl RaftNetworkFactory<C> for NodeNet {
     type Network = Conn;
-    async fn new_client(&mut self, target: u64, _node: &()) -> Conn {
+    async fn new_client(&mut self, target: u64, _node: &openraft::BasicNode) -> Conn {
         Conn { net: self.net.clone(), from: self.from, to: target }
     }
 }
@@ -266,11 +285,14 @@ fn config() -> Arc<Config> {
 }
 
 async fn start(net: &Net, id: u64) -> Result<(), String> {
+    if net.lock().running.contains_key(&id) {
+        return Ok(());
+    }
     let disk = net.lock().disks[&id].clone();
     let vfs: Arc<dyn driply_server::vfs::Vfs> = Arc::new(disk.clone());
     vfs.create_dir_all(&node_dir()).map_err(|e| e.to_string())?;
-    let log = RedbLogStore::open_on(&disk, &node_dir().join("raft.redb")).map_err(|e| format!("log: {e}"))?;
-    let sm = GroupStateMachine::open_on(vfs, &node_dir()).map_err(|e| format!("state: {e}"))?;
+    let log = common::open_log(&disk, &node_dir().join("raft.redb")).map_err(|e| format!("log: {e}"))?;
+    let sm = common::open_sm(vfs, &node_dir()).map_err(|e| format!("state: {e}"))?;
     let network = NodeNet { net: net.clone(), from: id };
     let raft = SimRaft::new(id, config(), network, log, sm.clone()).await.map_err(|e| e.to_string())?;
     net.lock().running.insert(id, Running { raft, sm });
@@ -349,7 +371,7 @@ async fn client(net: Net, client: u64, count: u64, acked: Arc<Mutex<Vec<Acked>>>
             }
             let raft = { net.lock().running.get(&guess).map(|r| r.raft.clone()) };
             let Some(raft) = raft else {
-                guess = 1 + net.below(3);
+                guess = 1 + net.below(NODES.len() as u64);
                 continue;
             };
             let cmd = command(workspace, &command_id, n, 1);
@@ -377,11 +399,11 @@ async fn client(net: Net, client: u64, count: u64, acked: Arc<Mutex<Vec<Acked>>>
                             continue;
                         }
                     }
-                    guess = 1 + net.below(3);
+                    guess = 1 + net.below(NODES.len() as u64);
                 }
                 Err(_) => {
                     // Timed out: outcome unknown. Retry with the same ID, maybe elsewhere.
-                    guess = 1 + net.below(3);
+                    guess = 1 + net.below(NODES.len() as u64);
                 }
             }
         }
@@ -415,15 +437,17 @@ fn run(seed: u64, shape: Shape) -> Result<Outcome, String> {
     let mut rt = SimRuntime::with_seed(seed);
     rt.block_on(run_inner(seed, shape))
 }
-
 async fn run_inner(seed: u64, shape: Shape) -> Result<Outcome, String> {
     let net = Net(Arc::new(Mutex::new(World { rng: Some(Rng::new(seed)), ..World::default() })));
     for id in NODES {
         net.lock().disks.insert(id, SimFs::new());
+    }
+    for id in INITIAL {
         start(&net, id).await?;
     }
     let first = net.lock().running[&1].raft.clone();
-    first.initialize(BTreeSet::from(NODES)).await.map_err(|e| e.to_string())?;
+    first.initialize(nodes(INITIAL)).await.map_err(|e| e.to_string())?;
+    net.lock().possible_voters = BTreeSet::from([BTreeSet::from(INITIAL)]);
 
     let acked = Arc::new(Mutex::new(Vec::new()));
     let mut clients = Vec::new();
@@ -431,13 +455,15 @@ async fn run_inner(seed: u64, shape: Shape) -> Result<Outcome, String> {
         clients.push(SimRuntime::spawn(client(net.clone(), c, shape.commands_per_client, acked.clone())));
     }
 
-    // Faults, while the clients run.
+    // Faults and membership changes, while the clients run.
     let mut down: BTreeSet<u64> = BTreeSet::new();
+    let mut change = None;
     for round in 0..shape.fault_rounds {
         sleep(100 + net.below(300)).await;
         let roll = net.below(100);
-        let node = 1 + net.below(3);
-        if roll < 15 && down.len() < 2 && !down.contains(&node) {
+        let node = 1 + net.below(NODES.len() as u64);
+        let running = net.lock().running.contains_key(&node);
+        if roll < 15 && running && down.len() < 2 {
             net.note(format!("round {round}: crash {node}"));
             crash(&net, node).await;
             down.insert(node);
@@ -457,7 +483,7 @@ async fn run_inner(seed: u64, shape: Shape) -> Result<Outcome, String> {
             }
             w.trace.push(format!("round {round}: isolate {node}"));
         } else if roll < 52 {
-            let other = 1 + (node % 3);
+            let other = 1 + (node % NODES.len() as u64);
             let mut w = net.lock();
             w.stats.partitions += 1;
             w.cut.insert((node.min(other), node.max(other)));
@@ -466,10 +492,20 @@ async fn run_inner(seed: u64, shape: Shape) -> Result<Outcome, String> {
             let mut w = net.lock();
             w.cut.clear();
             w.trace.push(format!("round {round}: heal"));
+        } else if roll < 78 && !net.lock().changing {
+            if let Some(plan) = plan_change(&net, &down) {
+                net.note(format!("round {round}: membership {plan:?}"));
+                net.lock().changing = true;
+                change = Some(SimRuntime::spawn(change_membership(net.clone(), plan)));
+            }
         }
     }
 
-    // Heal everything, bring every node back, let the clients finish.
+    // Let a membership change in flight finish, heal everything, bring every node that
+    // was crashed back, let the clients finish.
+    if let Some(h) = change {
+        h.await.map_err(|e| format!("membership task failed: {e}"))?;
+    }
     net.lock().cut.clear();
     for id in down {
         net.note(format!("final restart {id}"));
@@ -483,7 +519,8 @@ async fn run_inner(seed: u64, shape: Shape) -> Result<Outcome, String> {
 
     let state = {
         let w = net.lock();
-        WORKSPACES.iter().map(|ws| (*ws, w.running[&1].sm.dump(*ws).unwrap())).collect()
+        let member = *w.final_voters.iter().next().unwrap();
+        WORKSPACES.iter().map(|ws| (*ws, w.running[&member].sm.dump(*ws).unwrap())).collect()
     };
     let rafts: Vec<SimRaft> = net.lock().running.values().map(|r| r.raft.clone()).collect();
     for raft in rafts {
@@ -493,40 +530,209 @@ async fn run_inner(seed: u64, shape: Shape) -> Result<Outcome, String> {
     Ok(Outcome { trace: w.trace.clone(), stats: w.stats.clone(), state })
 }
 
-/// Wait until a leader commits a no-op write and every node has applied up to it.
+// ---------------------------------------------------------------------------
+// Membership changes
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+enum Plan {
+    /// Start `node` on a wiped disk, add it as a learner, then as a voter.
+    Add(u64),
+    /// Remove voter `node`; once that is confirmed, stop it and wipe its disk.
+    Remove(u64),
+}
+
+/// A leader as seen from its own metrics: its ID, its handle and the voter sets of its
+/// membership (two while joint); then every node that any running node's membership
+/// still lists (learners included).
+type LeaderView = (u64, SimRaft, Vec<BTreeSet<u64>>, BTreeSet<u64>);
+
+/// The node that leads, if any, with its view of the membership.
+///
+/// A node's metrics can claim leadership long after it lost it: a node removed from the
+/// group hears from nobody again, so it keeps the term and leader it last knew, even
+/// across a restart (seed 128: a removed node 1 restarted still saying "leader 1, term 2"
+/// while node 5 led in term 8). So a claim counts only from a node that is a voter in
+/// its own membership, and the highest term wins.
+fn current_leader(net: &Net) -> Option<LeaderView> {
+    let w = net.lock();
+    let mut best: Option<(u64, LeaderView)> = None;
+    let mut listed = BTreeSet::new();
+    for (id, r) in &w.running {
+        let m = r.raft.metrics().borrow_watched().clone();
+        let membership = m.membership_config.membership();
+        listed.extend(membership.nodes().map(|(n, _)| *n));
+        let configs = membership.get_joint_config().to_vec();
+        let voter = configs.iter().any(|c| c.contains(id));
+        if m.current_leader == Some(*id) && voter && best.as_ref().is_none_or(|(term, _)| m.current_term > *term) {
+            best = Some((m.current_term, (*id, r.raft.clone(), configs, BTreeSet::new())));
+        }
+    }
+    best.map(|(_, (id, raft, configs, _))| (id, raft, configs, listed))
+}
+
+/// Choose a change: with three voters add a node that no membership lists, with
+/// four remove one. Nothing while a joint configuration is in place or no leader is known.
+fn plan_change(net: &Net, down: &BTreeSet<u64>) -> Option<Plan> {
+    let (_, _, configs, all) = current_leader(net)?;
+    if configs.len() != 1 {
+        return None;
+    }
+    let voters = &configs[0];
+    if voters.len() <= 3 {
+        let spares: Vec<u64> = NODES.iter().copied().filter(|n| !all.contains(n) && !down.contains(n)).collect();
+        (!spares.is_empty()).then(|| Plan::Add(spares[net.below(spares.len() as u64) as usize]))
+    } else {
+        let v: Vec<u64> = voters.iter().copied().collect();
+        Some(Plan::Remove(v[net.below(v.len() as u64) as usize]))
+    }
+}
+
+/// Run one membership change through whichever node leads, with a timeout. The
+/// outcome of a change that times out is unknown: both voter sets stay possible.
+async fn change_membership(net: Net, plan: Plan) {
+    struct Done(Net);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            self.0.lock().changing = false;
+        }
+    }
+    let _done = Done(net.clone());
+    use openraft::impls::ChangeMembers;
+    let Some((_, raft, configs, _)) = current_leader(&net) else { return };
+    let before = configs[0].clone();
+    let timeout = Duration::from_millis(5000);
+    let outcome = match plan {
+        Plan::Add(node) => {
+            // A node joins with an empty disk; anything left from an earlier life is gone.
+            let old = net.lock().running.remove(&node);
+            if let Some(old) = old {
+                let _ = old.raft.shutdown().await;
+            }
+            net.lock().disks.insert(node, SimFs::new());
+            if start(&net, node).await.is_err() {
+                return;
+            }
+            let learner = <SimRuntime as AsyncRuntime>::timeout(
+                timeout,
+                raft.add_learner(node, openraft::BasicNode::default(), true),
+            )
+            .await;
+            if !matches!(learner, Ok(Ok(_))) {
+                // Not a voter whatever happened: no new voter set is possible.
+                return;
+            }
+            let after: BTreeSet<u64> = before.iter().copied().chain([node]).collect();
+            let r = <SimRuntime as AsyncRuntime>::timeout(
+                timeout,
+                raft.change_membership(ChangeMembers::AddVoterIds(BTreeSet::from([node])), false),
+            )
+            .await;
+            (after, matches!(r, Ok(Ok(_))), matches!(r, Ok(Err(ref e)) if e.forward_to_leader().is_some()))
+        }
+        Plan::Remove(node) => {
+            let after: BTreeSet<u64> = before.iter().copied().filter(|n| *n != node).collect();
+            let r = <SimRuntime as AsyncRuntime>::timeout(
+                timeout,
+                raft.change_membership(ChangeMembers::RemoveVoters(BTreeSet::from([node])), false),
+            )
+            .await;
+            let ok = matches!(r, Ok(Ok(_)));
+            if ok {
+                // Confirmed: the node is out. Stop it and wipe its disk so it can come back
+                // later as a new node.
+                let old = net.lock().running.remove(&node);
+                if let Some(old) = old {
+                    let _ = old.raft.shutdown().await;
+                }
+                net.lock().disks.insert(node, SimFs::new());
+            }
+            (after, ok, matches!(r, Ok(Err(ref e)) if e.forward_to_leader().is_some()))
+        }
+    };
+    let (after, ok, refused) = outcome;
+    let mut w = net.lock();
+    if ok {
+        match plan {
+            Plan::Add(_) => w.stats.members_added += 1,
+            Plan::Remove(_) => w.stats.members_removed += 1,
+        }
+        w.trace.push(format!("membership {plan:?} done: {after:?}"));
+        w.possible_voters = BTreeSet::from([after]);
+    } else if !refused {
+        // Timed out or failed without a clear refusal: it may have happened.
+        w.stats.membership_unknown += 1;
+        w.trace.push(format!("membership {plan:?} unknown"));
+        w.possible_voters.insert(after);
+    }
+}
+
+/// Wait until a leader commits a no-op write and every voter has applied up to it.
+/// Records the final voter set, and starts any voter that is not running.
 async fn settle(net: &Net) -> Result<(), String> {
     for attempt in 0..200 {
         sleep(200).await;
-        let leader = {
-            let w = net.lock();
-            let any = w.running.values().next().unwrap().raft.clone();
-            let leader = any.metrics().borrow_watched().current_leader;
-            leader.and_then(|l| w.running.get(&l).map(|r| r.raft.clone()))
-        };
-        let Some(leader) = leader else { continue };
+        let Some((_, leader, configs, _)) = current_leader(net) else { continue };
         let barrier = Command::batch(1, format!("settle-{attempt}"), 1, vec![]);
         let Ok(Ok(resp)) =
             <SimRuntime as AsyncRuntime>::timeout(Duration::from_secs(2), leader.client_write(barrier)).await
         else {
             continue;
         };
+        if configs.len() != 1 {
+            continue;
+        }
+        let voters = configs[0].clone();
         let index = resp.log_id.index;
+        let missing: Vec<u64> = voters.iter().copied().filter(|v| !net.lock().running.contains_key(v)).collect();
+        for v in missing {
+            start(net, v).await?;
+        }
         for _ in 0..100 {
-            let all = { net.lock().running.values().all(|r| r.sm.last_applied().is_some_and(|l| l.index >= index)) };
+            let all = {
+                let w = net.lock();
+                voters.iter().all(|v| w.running[v].sm.last_applied().is_some_and(|l| l.index >= index))
+            };
             if all {
+                net.lock().final_voters = voters;
                 return Ok(());
             }
             sleep(100).await;
         }
     }
-    Err("the group did not settle after healing".into())
+    let w = net.lock();
+    let nodes: Vec<String> = w
+        .running
+        .iter()
+        .map(|(id, r)| {
+            let m = r.raft.metrics().borrow_watched().clone();
+            format!(
+                "node {id}: term {} leader {:?} applied {:?} membership {:?}",
+                m.current_term,
+                m.current_leader,
+                m.last_applied.map(|l| l.index),
+                m.membership_config.membership()
+            )
+        })
+        .collect();
+    let recent: Vec<&String> = w.trace.iter().rev().take(15).rev().collect();
+    Err(format!(
+        "the group did not settle after healing: {nodes:#?}; possible voters {:?}; recent {recent:#?}",
+        w.possible_voters
+    ))
 }
 
 fn check(net: &Net, acked: &[Acked]) -> Result<(), String> {
     let w = net.lock();
+    // 0. the membership is one the acknowledged changes allow.
+    if !w.possible_voters.contains(&w.final_voters) {
+        return Err(format!("final voters {:?}, expected one of {:?}", w.final_voters, w.possible_voters));
+    }
+    let members: Vec<u64> = w.final_voters.iter().copied().collect();
     // 2. replicas agree.
     for ws in WORKSPACES {
-        let dumps: Vec<(u64, Vec<String>)> = w.running.iter().map(|(id, r)| (*id, r.sm.dump(ws).unwrap())).collect();
+        let dumps: Vec<(u64, Vec<String>)> =
+            members.iter().map(|id| (*id, w.running[id].sm.dump(ws).unwrap())).collect();
         for (id, d) in &dumps[1..] {
             if *d != dumps[0].1 {
                 let diff: Vec<&String> = d.iter().filter(|l| !dumps[0].1.contains(l)).take(5).collect();
@@ -534,7 +740,7 @@ fn check(net: &Net, acked: &[Acked]) -> Result<(), String> {
             }
         }
     }
-    let sm = &w.running[&1].sm;
+    let sm = &w.running[&members[0]].sm;
     // 1. every acknowledged command is at the position its acknowledgement reported.
     for a in acked {
         let event = sm
@@ -587,6 +793,9 @@ fn run_seeds(seeds: impl Iterator<Item = u64>, shape: Shape) {
                 total.acked += s.acked;
                 total.retried += s.retried;
                 total.unknown += s.unknown;
+                total.members_added += s.members_added;
+                total.members_removed += s.members_removed;
+                total.membership_unknown += s.membership_unknown;
             }
             Err(e) => failures.push(e),
         }
@@ -623,6 +832,22 @@ fn the_same_seed_gives_the_same_run() {
     assert_ne!(a.trace, c.trace, "a different seed gives a different run");
 }
 
+/// Regression, seed 128: node 1 is removed (the change times out, but commits), then
+/// crashes and restarts. Nobody talks to a removed node, so its metrics still say it
+/// leads in term 2 while node 5 leads in term 8. Settling once went to node 1 forever
+/// and the run failed with "the group did not settle". A stale claim must not count.
+#[test]
+fn a_removed_node_that_still_claims_to_lead_is_not_taken_for_the_leader() {
+    let o = run(128, SHORT).unwrap();
+    let removed_1 = o.trace.iter().position(|t| t.contains("membership Remove(1)"));
+    let restarted_1 = o.trace.iter().rposition(|t| t.ends_with("restart 1"));
+    assert!(
+        matches!((removed_1, restarted_1), (Some(r), Some(s)) if r < s),
+        "seed 128 no longer removes node 1 and restarts it: {:#?}",
+        o.trace
+    );
+}
+
 /// The checker must catch a lost write. A run whose state machine silently drops a
 /// workspace's file on restart must fail check 1 or 2.
 #[test]
@@ -630,12 +855,13 @@ fn the_checker_notices_a_lost_acknowledged_write() {
     let mut rt = SimRuntime::with_seed(3);
     let result: Result<(), String> = rt.block_on(async {
         let net = Net(Arc::new(Mutex::new(World { rng: Some(Rng::new(3)), ..World::default() })));
-        for id in NODES {
+        for id in INITIAL {
             net.lock().disks.insert(id, SimFs::new());
             start(&net, id).await?;
         }
+        net.lock().possible_voters = BTreeSet::from([BTreeSet::from(INITIAL)]);
         let first = net.lock().running[&1].raft.clone();
-        first.initialize(BTreeSet::from(NODES)).await.map_err(|e| e.to_string())?;
+        first.initialize(nodes(INITIAL)).await.map_err(|e| e.to_string())?;
         let acked = Arc::new(Mutex::new(Vec::new()));
         client(net.clone(), 0, 5, acked.clone()).await;
         settle(&net).await?;
@@ -649,4 +875,8 @@ fn the_checker_notices_a_lost_acknowledged_write() {
         }
     });
     result.unwrap();
+}
+
+fn nodes(ids: impl IntoIterator<Item = u64>) -> BTreeMap<u64, openraft::BasicNode> {
+    ids.into_iter().map(|id| (id, openraft::BasicNode::default())).collect()
 }

@@ -22,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod at_rest;
 pub mod audit;
 pub mod auth;
 pub mod command;

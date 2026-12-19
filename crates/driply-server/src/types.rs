@@ -22,18 +22,18 @@ pub struct Types<RT>(PhantomData<fn() -> RT>);
 pub type TypeConfig = Types<openraft::TokioRuntime>;
 
 type LeaderIdT = impls::leader_id_adv::LeaderId<u64, u64>;
-type MembershipT = impls::Membership<u64, ()>;
+type MembershipT = impls::Membership<u64, openraft::BasicNode>;
 
 impl<RT: AsyncRuntime> RaftTypeConfig for Types<RT> {
     type D = Command;
     type R = CommandResult;
     type NodeId = u64;
-    type Node = ();
+    type Node = openraft::BasicNode;
     type Term = u64;
     type LeaderId = LeaderIdT;
     type Vote = impls::Vote<LeaderIdT>;
     type Membership = MembershipT;
-    type MembershipEdit = impls::ChangeMembers<u64, ()>;
+    type MembershipEdit = impls::ChangeMembers<u64, openraft::BasicNode>;
     type Payload = impls::EntryPayload<Command, MembershipT>;
     type Entry = impls::Entry<<LeaderIdT as RaftLeaderId>::Committed, Self::Payload>;
     type AsyncRuntime = RT;
