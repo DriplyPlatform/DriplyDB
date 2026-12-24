@@ -280,7 +280,9 @@ pub struct Hit {
     /// Position (from 1) among the keyword candidates, when the keyword index found it.
     pub keyword_rank: Option<usize>,
     pub vector_rank: Option<usize>,
-    /// Best-matching chunk, when the vector index found the document.
+    /// Best-matching chunk: the one the vector index matched, or, for a document found
+    /// only by its words, the chunk holding the most distinct query words (ties to the
+    /// earliest). None when the document has no chunks.
     pub chunk: Option<ChunkRef>,
 }
 
@@ -903,6 +905,9 @@ impl SearchIndex {
         access: &Access,
     ) -> Result<SearchResponse> {
         let text = request.text.as_deref().filter(|t| !t.trim().is_empty());
+        // The query's words, to point a hit found only by its words at its best chunk.
+        let query_words: std::collections::BTreeSet<String> =
+            text.map(|t| crate::text::tokenize(t).collect()).unwrap_or_default();
         let keyword = match (text, &self.keyword) {
             (Some(text), Some(index)) => Some((text, index)),
             (Some(_), None) => return Err(Error::invalid("this search index has no keyword index")),
@@ -1042,9 +1047,12 @@ impl SearchIndex {
                     }
                 };
                 let Some(document) = verdict else { continue };
-                let chunk = v.and_then(|c| c.chunk).and_then(|n| {
-                    document.chunks.get(n as usize).map(|c| ChunkRef { index: n, start: c.start, end: c.end })
-                });
+                let chunk = v
+                    .and_then(|c| c.chunk)
+                    .and_then(|n| {
+                        document.chunks.get(n as usize).map(|c| ChunkRef { index: n, start: c.start, end: c.end })
+                    })
+                    .or_else(|| if k.is_some() { keyword_chunk(&document, &query_words) } else { None });
                 let (mut keyword_rank, mut vector_rank) = (None, None);
                 let mut ranks = f.ranks.iter();
                 if keyword.is_some() {
@@ -1072,6 +1080,24 @@ impl SearchIndex {
             fetch = fetch.saturating_mul(4).min(ceiling);
         }
     }
+}
+
+/// The chunk of `document` holding the most distinct words of the query, the earliest of
+/// equals; None without chunks or when no chunk holds any of them.
+fn keyword_chunk(document: &Document, query: &std::collections::BTreeSet<String>) -> Option<ChunkRef> {
+    if query.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, ChunkRef)> = None;
+    for (i, c) in document.chunks.iter().enumerate() {
+        let Some(text) = document.text.get(c.start as usize..c.end as usize) else { continue };
+        let found: std::collections::BTreeSet<String> =
+            crate::text::tokenize(text).filter(|w| query.contains(w)).collect();
+        if !found.is_empty() && best.as_ref().is_none_or(|(n, _)| found.len() > *n) {
+            best = Some((found.len(), ChunkRef { index: i as u32, start: c.start, end: c.end }));
+        }
+    }
+    best.map(|(_, c)| c)
 }
 
 #[cfg(test)]

@@ -229,7 +229,14 @@ fn the_database_recheck_holds_even_when_the_index_lies() {
         let r = index.search(&db, &request, &carol).unwrap();
         let found: Vec<&str> = r.hits.iter().map(|h| h.document.id.as_str()).collect();
         assert_eq!(found, ["allowed"], "only the permitted, existing, current document is returned");
-        assert_eq!(r.hits[0].chunk, None, "a chunk number the document does not have is not passed on");
+        // A chunk number the document does not have is not passed on; a real chunk that
+        // holds the query's words may be named instead.
+        let hit = &r.hits[0];
+        if let Some(c) = hit.chunk {
+            assert_ne!(c.index, 7, "a chunk number the document does not have is not passed on");
+            let real = &hit.document.chunks[c.index as usize];
+            assert_eq!((c.start, c.end), (real.start, real.end));
+        }
         assert!(r.diagnostics.dropped_forbidden >= 1 && r.diagnostics.dropped_deleted >= 1);
     }
     // With full access the same lies yield exactly the documents that exist at the

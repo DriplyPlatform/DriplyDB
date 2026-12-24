@@ -134,6 +134,31 @@ server; files written with it are refused by builds without it. Don't use it in 
 - No independent review of the encryption design yet.
 - Mobile: type-checked for Android and iOS, never built or run on a device.
 
+### Things the first pilot ran into
+
+From `pilots/local-agent` (documents through DocPipe into Driply, a small agent on top):
+
+- **One process per file.** A second process that opens the same file gets a "file locked"
+  storage error. Share one `Database` between threads (the SDKs allow it), or go through
+  `driply-server`.
+- **Stream names** must match `[A-Za-z_][A-Za-z0-9_]*` (at most 64 bytes): `agent_events`,
+  not `agent.events`. Collection names follow the same rule.
+- **Chunk offsets are UTF-8 bytes.** `start`/`end` of a search document's chunks count bytes
+  of its `text`, not characters; a Thai character is 3 bytes. Tools that give character
+  offsets (DocPipe, most chunkers) need converting.
+- **Hits name a chunk only if the document has chunks.** `hit.chunk` is the chunk the vector
+  index matched or, for a hit found by its words alone, the chunk holding the most of the
+  query's words. Chunks need embeddings; a document stored without them has none. For
+  citations either way, one search document per passage (file and pages in `meta`) is the
+  simplest; it also keeps keyword scores per passage.
+- **A finish after the lease ran out is accepted if nobody took the task over.** The fencing
+  token protects against a worker whose task was reassigned, not against a slow one. If a
+  late result must be refused, run a sweeper that re-leases expired tasks, or check
+  `lease_expires_ms` yourself before acting.
+- **Embedding is yours.** Driply stores and searches vectors; it does not compute them. Keep
+  the model loaded in a long-running process: loading bge-m3 per question took 6 s of a 6 s
+  answer, and 45 ms once it stayed loaded.
+
 ## 4. A first trial, step by step
 
 1. Pick one feature of one application where losing the data would be annoying, not a

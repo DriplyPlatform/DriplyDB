@@ -494,3 +494,41 @@ fn read_scans_are_unaffected_by_the_search_collections() {
     index.sync(&db).unwrap();
     assert_eq!(db.read().unwrap().scan(COLLECTION, None, 10).unwrap().len(), 1);
 }
+
+#[test]
+fn a_hit_found_by_its_words_names_the_chunk_that_holds_them() {
+    each_engine("keyword_chunk", |_, db, index, label| {
+        // Chunks of at most 64 bytes: the words asked for are only in later ones.
+        let text = "opening words about nothing in particular at all here. \
+                    more filler that says little of note to anyone reading. \
+                    the overdue fine is five baht per book for each day late. \
+                    ห้องสมุดปิดทำการในวันอาทิตย์";
+        let d = doc("notice", text, &["*"]);
+        assert!(d.chunks.len() >= 4, "{label}: {} chunks", d.chunks.len());
+        put(db, &d);
+        index.sync(db).unwrap();
+        let all = Access::all();
+        for query in ["overdue fine", "อาทิตย์"] {
+            let response = index.search(db, &SearchRequest::keyword(query, 3), &all).unwrap();
+            let hit = &response.hits[0];
+            assert_eq!(hit.vector_rank, None, "{label}");
+            let chunk = hit.chunk.unwrap_or_else(|| panic!("{label}: a keyword hit names its chunk for {query:?}"));
+            let words = &hit.document.text[chunk.start as usize..chunk.end as usize];
+            let first = query.split(' ').next().unwrap();
+            assert!(words.contains(first), "{label}: {query:?} pointed at {words:?}");
+            assert_eq!(
+                (chunk.start, chunk.end),
+                (d.chunks[chunk.index as usize].start, d.chunks[chunk.index as usize].end),
+                "{label}"
+            );
+        }
+        // A query whose words are in no chunk leaves the chunk empty, never a wrong one.
+        let mut bare = Document::new("bare", "no embedded chunks here, overdue");
+        bare.chunks.clear();
+        put(db, &bare);
+        index.sync(db).unwrap();
+        let response = index.search(db, &SearchRequest::keyword("overdue", 5), &all).unwrap();
+        let hit = response.hits.iter().find(|h| h.document.id == "bare").expect("bare is found by its words");
+        assert_eq!(hit.chunk, None, "{label}: no chunks, no chunk");
+    });
+}
