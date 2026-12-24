@@ -1,0 +1,187 @@
+[
+ {
+  "q": "What must a data controller tell the data subject when collecting personal data?",
+  "expect": {
+   "file": "pdpa-2019-en.pdf",
+   "words": [
+    "purpose"
+   ]
+  }
+ },
+ {
+  "q": "maximum administrative fine for sensitive personal data",
+  "expect": {
+   "file": "pdpa-2019-en.pdf",
+   "words": [
+    "million"
+   ]
+  }
+ },
+ {
+  "q": "When can personal data be sent to another country?",
+  "expect": {
+   "file": "pdpa-2019-en.pdf",
+   "words": [
+    "foreign country"
+   ]
+  }
+ },
+ {
+  "q": "Who must appoint a data protection officer?",
+  "expect": {
+   "file": "pdpa-2019-en.pdf",
+   "words": [
+    "data protection officer"
+   ]
+  }
+ },
+ {
+  "q": "Thailand GDP growth forecast for 2025",
+  "expect": {
+   "file": "tem-feb-2025-en.pdf",
+   "words": [
+    "2025"
+   ]
+  }
+ },
+ {
+  "q": "household debt in Thailand",
+  "expect": {
+   "file": "tem-feb-2025-en.pdf",
+   "words": [
+    "household debt"
+   ]
+  }
+ },
+ {
+  "q": "how did tourism arrivals recover",
+  "expect": {
+   "file": "tem-feb-2025-en.pdf",
+   "words": [
+    "touris"
+   ]
+  }
+ },
+ {
+  "q": "หนี้ครัวเรือน",
+  "expect": {
+   "file": "tem-feb-2025-th.pdf",
+   "words": [
+    "หนี้ครัวเรือน"
+   ]
+  }
+ },
+ {
+  "q": "การท่องเที่ยวฟื้นตัวอย่างไร",
+  "expect": {
+   "file": "tem-feb-2025-th.pdf",
+   "words": [
+    "ท่องเที่ยว"
+   ]
+  }
+ },
+ {
+  "q": "เศรษฐกิจไทยจะขยายตัวเท่าไรในปี 2568",
+  "expect": {
+   "file": "tem-feb-2025-th.pdf",
+   "words": [
+    "ขยายตัว"
+   ]
+  }
+ },
+ {
+  "q": "ห้องสมุดเปิดกี่โมง",
+  "expect": {
+   "file": "th-notice.png",
+   "words": [
+    "09.00"
+   ]
+  }
+ },
+ {
+  "q": "late return fine for library books",
+  "expect": {
+   "file": "en-notice.png",
+   "words": [
+    "five baht"
+   ]
+  }
+ },
+ {
+  "q": "ขอใช้ห้องประชุม",
+  "expect": {
+   "file": "mix-memo.png",
+   "words": [
+    "ห้องประชุม"
+   ]
+  }
+ },
+ {
+  "q": "Data Literacy Workshop",
+  "expect": {
+   "file": "mix-memo.png",
+   "words": [
+    "Workshop"
+   ]
+  }
+ },
+ {
+  "q": "Can a company keep my records after I withdraw consent?",
+  "expect": {
+   "file": "pdpa-2019-en.pdf",
+   "words": [
+    "consent"
+   ]
+  }
+ },
+ {
+  "q": "penalty for leaking customers private information",
+  "expect": {
+   "file": "pdpa-2019-en.pdf",
+   "words": [
+    "fine"
+   ]
+  }
+ },
+ {
+  "q": "how much do families owe compared with the size of the economy",
+  "expect": {
+   "file": "tem-feb-2025-en.pdf",
+   "words": [
+    "household"
+   ]
+  }
+ },
+ {
+  "q": "ผู้ควบคุมข้อมูลต้องแจ้งอะไรแก่เจ้าของข้อมูล",
+  "expect": {
+   "file": "pdpa-2019-en.pdf",
+   "words": [
+    "data subject"
+   ]
+  }
+ },
+ {
+  "q": "โทษปรับสูงสุดตามกฎหมายคุ้มครองข้อมูลส่วนบุคคล",
+  "expect": {
+   "file": "pdpa-2019-en.pdf",
+   "words": [
+    "fine"
+   ]
+  }
+ },
+ {
+  "q": "What happens if I return a library book two days late?",
+  "expect": {
+   "file": "th-notice.png en-notice.png en-notice-sideways.png",
+   "words": []
+  }
+ },
+ {
+  "q": "startups and small firms as a source of growth",
+  "expect": {
+   "file": "tem-feb-2025-en.pdf tem-feb-2025-th.pdf",
+   "words": []
+  }
+ }
+]
