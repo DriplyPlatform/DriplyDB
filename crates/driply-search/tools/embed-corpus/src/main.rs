@@ -10,6 +10,10 @@
 //!   (gpahal/bge-m3-onnx-int8, about 0.6 GB), dense vectors, 1024 dimensions.
 //! * `multilingual-e5-small`: intfloat/multilingual-e5-small, 384 dimensions.
 //!
+//! With `--serve` the model stays loaded: each line on stdin, a JSON object with a "text"
+//! field, is answered on stdout with its vector (`dims` little-endian f32, normalised),
+//! so a long-running agent pays for loading the model once.
+//!
 //! The model is downloaded into `FASTEMBED_CACHE_DIR` (default `.fastembed_cache` in
 //! the current directory).
 
@@ -33,11 +37,13 @@ impl Model {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 4 {
+    if args.len() < 3 || (args.len() < 4 && args[2] != "--serve") {
         eprintln!("usage: embed-corpus <bge-m3|bge-m3-int8|multilingual-e5-small> <input.jsonl> <output-prefix> [max_tokens] [batch]");
+        eprintln!("       embed-corpus <model> --serve [max_tokens]");
         std::process::exit(2);
     }
-    let max_tokens: usize = args.get(4).map_or(512, |s| s.parse().unwrap());
+    let serving = args[2] == "--serve";
+    let max_tokens: usize = args.get(if serving { 3 } else { 4 }).map_or(512, |s| s.parse().unwrap());
     let batch: usize = args.get(5).map_or(16, |s| s.parse().unwrap());
     let cache: std::path::PathBuf =
         std::env::var("FASTEMBED_CACHE_DIR").unwrap_or_else(|_| ".fastembed_cache".into()).into();
@@ -70,6 +76,10 @@ fn main() {
         "multilingual-e5-small" => (text_model(EmbeddingModel::MultilingualE5Small), 384, "passage: "),
         other => panic!("unknown model {other}"),
     };
+    if serving {
+        serve(&mut model, dims, prefix);
+        return;
+    }
     let input = std::fs::File::open(&args[2]).expect("input");
     let texts: Vec<String> = std::io::BufReader::new(input)
         .lines()
@@ -99,5 +109,29 @@ fn main() {
         n += vectors.len();
         let rate = (n - done) as f64 / start.elapsed().as_secs_f64();
         eprintln!("{n}/{} embedded, {rate:.1} texts/s", texts.len());
+    }
+}
+
+fn normalised(v: &[f32]) -> impl Iterator<Item = f32> + '_ {
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+    v.iter().map(move |x| x / norm)
+}
+
+/// One vector on stdout for each JSON line on stdin, until stdin closes.
+fn serve(model: &mut Model, dims: usize, prefix: &str) {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for line in std::io::stdin().lock().lines() {
+        let line = line.expect("stdin");
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(&line).expect("json line");
+        let text = format!("{prefix}{}", v["text"].as_str().expect("text field"));
+        let vector = model.embed(&[text], 1).remove(0);
+        assert_eq!(vector.len(), dims);
+        let bytes: Vec<u8> = normalised(&vector).flat_map(f32::to_le_bytes).collect();
+        out.write_all(&bytes).expect("write");
+        out.flush().expect("flush");
     }
 }

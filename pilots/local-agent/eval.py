@@ -14,7 +14,7 @@ from pathlib import Path
 
 import driply
 
-from bridge import DIMENSIONS, DOCS, embed
+from bridge import DIMENSIONS, DOCS, embed, open_db
 
 HERE = Path(__file__).resolve().parent
 
@@ -35,7 +35,7 @@ def main() -> None:
     modes = {"words": lambda q, v: (q, None), "meaning": lambda q, v: (None, v), "both": lambda q, v: (q, v)}
     totals = {m: {"top1": 0, "top5": 0, "words": 0, "ms": 0.0} for m in modes}
     rows = []
-    with driply.open(args.db) as db:
+    with open_db(args.db) as db:
         index = db.open_search(
             collections=[DOCS], keyword="basic", vector={"model": args.model, "dimensions": DIMENSIONS[args.model]},
             name="pilot-docs", dir=args.db.parent / "search-docs",

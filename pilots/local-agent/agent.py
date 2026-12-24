@@ -20,13 +20,12 @@ import json
 import os
 import socket
 import sys
-import tempfile
 import time
 from pathlib import Path
 
 import driply
 
-from bridge import DIMENSIONS, DOCS, embed
+from bridge import DIMENSIONS, DOCS, ResidentEmbedder, open_db
 
 AGENT = "pilot-agent"
 SCOPE = "pilot"
@@ -47,6 +46,7 @@ class Agent:
         self.memories = (
             db.open_search(memory=vector, name="pilot-memory", dir=folder / "search-memory") if vector else None
         )
+        self.embedder = ResidentEmbedder(exe, model) if exe else None
         self.docs.sync()
         if self.memories is not None:
             self.memories.sync()
@@ -57,12 +57,11 @@ class Agent:
         if self.memories is not None:
             self.memories.flush()
             self.memories.close()
+        if self.embedder is not None:
+            self.embedder.close()
 
     def vector(self, text: str) -> list[float] | None:
-        if self.exe is None:
-            return None
-        with tempfile.TemporaryDirectory() as tmp:
-            return embed(self.exe, self.model, [text], Path(tmp) / "query")[0]
+        return None if self.embedder is None else self.embedder(text)
 
     def event(self, kind: str, **data: object) -> None:
         self.db.append(STREAM, f"{kind}:{now_ms()}:{os.getpid()}:{data.get('task', '')}", {"kind": kind, "at": now_ms(), **data})
@@ -161,23 +160,31 @@ def show(answer: dict) -> None:
 
 def main() -> None:
     sys.stdout.reconfigure(encoding="utf-8")  # Thai text on a Windows console
+    sys.stdin.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("db", type=Path)
-    parser.add_argument("command", choices=["ask", "remember", "status"])
+    parser.add_argument("command", choices=["ask", "remember", "status", "serve"])
     parser.add_argument("text", nargs="?")
     parser.add_argument("--embed", type=Path)
     parser.add_argument("--model", default="bge-m3-int8", choices=sorted(DIMENSIONS))
     parser.add_argument("--principal", default="*")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    if args.command != "status" and not args.text:
+    if args.command in ("ask", "remember") and not args.text:
         parser.error(f"{args.command} needs the text")
-    with driply.open(args.db) as db:
+    with open_db(args.db) as db:
         agent = Agent(db, args.db.parent, args.embed, args.model)
         try:
             if args.command == "ask":
                 answer = agent.ask(args.text, args.principal)
                 print(json.dumps(answer, ensure_ascii=False, indent=2)) if args.json else show(answer)
+            elif args.command == "serve":
+                # One question per line on stdin, answered as one JSON line each; the database,
+                # its indexes and the model stay loaded between questions.
+                print("ready", flush=True)
+                for line in sys.stdin:
+                    if line.strip():
+                        print(json.dumps(agent.ask(line.strip(), args.principal), ensure_ascii=False), flush=True)
             elif args.command == "remember":
                 print(agent.remember(args.text))
             else:

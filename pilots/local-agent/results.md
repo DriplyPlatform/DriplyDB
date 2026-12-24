@@ -74,8 +74,76 @@ indexes kept beside the database and caught up on open.
    outside the pilot mid-run. The Python SDK then failed with a clear "not a file" error, and was
    fixed by rebuilding into a folder of its own.
 
+## Round 2, 25 December 2026
+
+### Encryption and backups
+
+- **Encrypted load.** The same 241 chunks went into a new database encrypted with a passphrase,
+  in 7 s (the vectors were already computed).
+- **Nothing readable.** No sample phrase (English or Thai) and no file name can be found in the
+  database file, and none in the search index folder.
+- **Access.** A wrong or missing passphrase is refused (`UnauthorizedError`).
+- **Backup and restore.** `backup` copied 274 entries in 0.15 s, protected like the original. The
+  restored copy scores exactly as the original on all 21 questions.
+- **Keyword index in memory.** The index folder holds only `vector.snap`; the keyword index is
+  rebuilt on open from the database.
+
+### Two agents at once (`workers.py`)
+
+A Driply file is open in one process at a time: a second process gets "file locked". Two agents
+therefore share one `Database` as threads (or would go through `driply-server`).
+
+- **Shared queue.** Two agents took 21 tasks from one queue in opposite orders. Every task was
+  completed exactly once; each agent was refused 21 times on the other's leases. 2.0 s in all.
+- **A stalled worker.** Agent A paused on one task past its 0.8 s lease. A sweeper re-leased it
+  (token 46) and finished it; A's late finish with token 31 was refused as stale.
+- **Late finish without a takeover.** When nobody had re-leased the task, A's late finish was
+  accepted: the fencing token guards against reassignment, not expiry. That is by design, and is
+  now in the guide.
+- **A killed process.** A worker process holding a lease was killed. A new worker was refused
+  until the lease ran out, then leased the task with a higher token and completed it. The dead
+  worker's old token was refused.
+
+### The model kept loaded
+
+`embed-corpus --serve` keeps bge-m3 loaded, and `agent.py serve` answers one question per line.
+Over the 21 questions:
+- start to ready: 1.0 s;
+- first answer: 2.5 s (model load);
+- every later answer: median 45 ms, down from about 6 s per `ask`. That covers the embedding, the
+  hybrid search, the memory recall and write, the task lease and finish, and the events.
+
+### Thai scans with a known answer (`scan_test.py`)
+
+**How the scans were made.** Every page of the Thai World Bank report was rendered at 200 dpi in
+grey, tilted by up to ±1.2°, given noise and blur, saved as JPEG at quality 60, and put together as
+an image-only PDF. DocPipe then sent all 17 pages to PageRead, in 67 s. The original PDF's text
+layer is the reference.
+
+| pages | what | character error rate | characters found, any order |
+|---|---|---|---|
+| 3–12 | body text | 3.2–4.5% | 98.5–99.6% |
+| 13 | text and a chart | 7.0% | 98.3% |
+| 14–17 | charts, side-by-side figures | 57–95% | 98.5–99.3% |
+| 1–2 | cover (little text, the watermark) | 49–95% | 66–96% |
+| all | | 14.9% | 98.9% |
+
+- **Chart pages.** The high rates there are reading order, not misreading: PageRead reads two
+  side-by-side figure titles and the chart labels in a different order than the text layer.
+- **The reference is imperfect too.** Its text layer splits ำ into " า" ("ท าอะไร"), and PageRead
+  reads ทำ correctly.
+- **Search.** With the text copy taken out, so the scan is the only Thai version, all 6 Thai
+  questions (`questions-scanned.json`) find the scanned report first, both by words alone and by
+  words and meaning together. By meaning alone, 4 of 6 are first and all 6 are in the top 5.
+
+### Fixed after the pilot
+
+- **Hits found by words now name a chunk.** A hit found only by its words now names the chunk
+  holding the most of the query's words; before, only vector hits named one. Change in
+  `driply-search`, with a new test.
+- **The guide has the pilot's findings.** `docs/using-driply.md` now has a section on them.
+
 ## Not tested yet
 
-Encryption at rest, backups of the pilot database, more than one agent process at once (lease
-conflicts), documents over 100 pages, and scanned PDFs of real Thai government documents (none of
-the public candidates downloaded).
+Documents over 100 pages, a corpus of a few hundred documents, scans of real paper (these scans
+were made from a clean PDF), and several agents through `driply-server`.

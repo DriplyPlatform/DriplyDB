@@ -1,0 +1,56 @@
+[
+ {
+  "q": "หนี้ครัวเรือน",
+  "expect": {
+   "file": "tem-feb-2025-th-scanned.pdf",
+   "words": [
+    "หนี้ครัวเรือน"
+   ]
+  }
+ },
+ {
+  "q": "การท่องเที่ยวฟื้นตัวอย่างไร",
+  "expect": {
+   "file": "tem-feb-2025-th-scanned.pdf",
+   "words": [
+    "ท่องเที่ยว"
+   ]
+  }
+ },
+ {
+  "q": "เศรษฐกิจไทยจะขยายตัวเท่าไรในปี 2568",
+  "expect": {
+   "file": "tem-feb-2025-th-scanned.pdf",
+   "words": [
+    "ขยายตัว"
+   ]
+  }
+ },
+ {
+  "q": "การส่งออกของไทย",
+  "expect": {
+   "file": "tem-feb-2025-th-scanned.pdf",
+   "words": [
+    "ส่งออก"
+   ]
+  }
+ },
+ {
+  "q": "สตาร์ทอัพและนวัตกรรม",
+  "expect": {
+   "file": "tem-feb-2025-th-scanned.pdf",
+   "words": [
+    "นวัตกรรม"
+   ]
+  }
+ },
+ {
+  "q": "ความยากจน",
+  "expect": {
+   "file": "tem-feb-2025-th-scanned.pdf",
+   "words": [
+    "ยากจน"
+   ]
+  }
+ }
+]

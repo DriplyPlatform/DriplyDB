@@ -22,7 +22,10 @@ files ──► DocPipe (docpipe_run.py) ──► extraction.json, document.md,
 | `docpipe_run.py` | DocPipe's environment | calls DocPipe's own `extract()` and block chunker on a folder of files and writes DocPipe's per-document files. Postgres, object storage, the queue and Milvus are left out: they only move these files around. |
 | `ocr/pageread_provider.py`, `ocr/pageread-ocr.mjs` | DocPipe's environment + Node | a DocPipe OCR provider that reads pages with [PageRead](https://github.com/akarapolb/PageRead) (what Center Work uses: OpenThai 2.0 for Thai and English, PaddleOCR's tiny reader for Latin-only lines, ONNX Runtime in WebAssembly). Its lines go through DocPipe's own OpenThai mapping into paragraphs and lists. DocPipe's code is not changed. |
 | `bridge.py` | Driply's Python SDK | loads each chunk as a search document (`<document id>:<seq>`, the text DocPipe embeds, file and pages in `meta`), with a bge-m3 vector when `--embed` is given. Reruns are idempotent. |
-| `agent.py` | Driply's Python SDK | `ask`, `remember`, `status`. An answer is the best passages with file and pages plus matching memories: no language model. |
+| `agent.py` | Driply's Python SDK | `ask`, `remember`, `status`, and `serve` (one question per line on stdin, with the database, indexes and model kept loaded). An answer is the best passages with file and pages plus matching memories: no language model. |
+| `eval.py`, `questions.json`, `questions-scanned.json` | Driply's Python SDK | scores search by words, by meaning and both. |
+| `workers.py` | Driply's Python SDK | two agents on one task queue: leases, a stalled worker, a killed worker process. |
+| `scan_test.py` | DocPipe's environment | makes a scanned copy of a text PDF and scores the OCR against its text layer. |
 
 ## Running it
 
@@ -39,8 +42,8 @@ uv run --project sdk/python python pilots/local-agent/agent.py C:\Claude\pilot-d
 ```
 
 Add `--embed <path to embed-corpus.exe>` to both `bridge.py` and `agent.py` for hybrid search
-(words and meaning, fused by rank). Documents, models, DocPipe's output and the database stay out
-of git.
+(words and meaning, fused by rank). Set `DRIPLY_PILOT_PASSPHRASE` to keep the database encrypted
+at rest. Documents, models, DocPipe's output and the database stay out of git.
 
 ## What it exercises
 

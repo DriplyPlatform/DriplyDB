@@ -18,6 +18,7 @@ import argparse
 import array
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,11 @@ DOCS = "pilot_docs"
 SOURCES = "pilot_sources"
 STREAM = "pilot_ingest"
 DIMENSIONS = {"bge-m3": 1024, "bge-m3-int8": 1024, "multilingual-e5-small": 384}
+
+
+def open_db(path: Path) -> driply.Database:
+    """The pilot database; encrypted at rest with DRIPLY_PILOT_PASSPHRASE when it is set."""
+    return driply.open(path, passphrase=os.environ.get("DRIPLY_PILOT_PASSPHRASE") or None)
 
 
 def embed(exe: Path, model: str, texts: list[str], prefix: Path) -> list[list[float]]:
@@ -47,6 +53,33 @@ def embed(exe: Path, model: str, texts: list[str], prefix: Path) -> list[list[fl
     if sys.byteorder != "little":
         values.byteswap()
     return [list(values[i * dims : (i + 1) * dims]) for i in range(len(texts))]
+
+
+class ResidentEmbedder:
+    """embed-corpus --serve: the model loaded once, one vector per call."""
+
+    def __init__(self, exe: Path, model: str) -> None:
+        self.dims = DIMENSIONS[model]
+        self.process = subprocess.Popen([str(exe), model, "--serve", "8192"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def __call__(self, text: str) -> list[float]:
+        assert self.process.stdin is not None and self.process.stdout is not None
+        self.process.stdin.write((json.dumps({"text": text}, ensure_ascii=False) + "\n").encode())
+        self.process.stdin.flush()
+        data = self.process.stdout.read(4 * self.dims)
+        if len(data) != 4 * self.dims:
+            raise RuntimeError("embed-corpus --serve stopped")
+        values = array.array("f")
+        values.frombytes(data)
+        if sys.byteorder != "little":
+            values.byteswap()
+        return list(values)
+
+    def close(self) -> None:
+        if self.process.poll() is None:
+            assert self.process.stdin is not None
+            self.process.stdin.close()
+            self.process.wait(timeout=30)
 
 
 def byte_len(text: str) -> int:
@@ -107,7 +140,7 @@ def main() -> None:
     parser.add_argument("--model", default="bge-m3-int8", choices=sorted(DIMENSIONS))
     args = parser.parse_args()
     folders = sorted(p.parent for p in args.docpipe_output.glob("*/source.json"))
-    with driply.open(args.db) as db:
+    with open_db(args.db) as db:
         for folder in folders:
             name, count, new = load(folder, db, args.embed, args.model)
             print(f"  {name}: {count} chunks" + ("" if new else " (unchanged since the last load)"))
