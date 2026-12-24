@@ -1,0 +1,166 @@
+"""DocPipe with Driply as its vector store: the pilot's chunks through docpipe.driply_service.
+
+    cd <docpipe checkout, on the driply-index branch>
+    uv run python <this file> <docpipe output> --embed <embed-corpus.exe> [--store <folder>]
+
+Starts `python -m docpipe.driply_service` as its own process (a random bearer token, a new
+encrypted file), loads every chunk of the pilot's DocPipe output as the ChunkRows DocPipe's index
+worker writes (the bge-m3 vectors bridge.py cached), with the scans in a second namespace, and
+asks questions.json through DocPipe's own retrievers' calls and its rank fusion (`search.fuse`).
+Reports the right file first and in the top 5, and the time each search took over HTTP.
+"""
+
+import argparse
+import asyncio
+import json
+import os
+import secrets
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import httpx
+
+from docpipe.chunking.contract import HEADING_SEPARATOR
+from docpipe.driply_service import RemoteDriplyIndex
+from docpipe.search import fuse
+from docpipe.vectors import ChunkRow, Scope, row_id
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from bridge import ResidentEmbedder  # noqa: E402
+
+COLLECTION = "client_pilot"
+SCANS = {"th-notice.png", "en-notice.png", "en-notice-sideways.png", "mix-memo.png"}
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def cached_vectors(folder: Path) -> list[list[float]]:
+    import array
+
+    [path] = folder.glob("vectors-bge-m3-int8-*.f32")
+    values = array.array("f")
+    values.frombytes(path.read_bytes())
+    return [list(values[i : i + 1024]) for i in range(0, len(values), 1024)]
+
+
+def rows(output: Path, namespaces: dict[str, uuid.UUID]) -> list[ChunkRow]:
+    out = []
+    for source_file in sorted(output.glob("*/source.json")):
+        folder = source_file.parent
+        source = json.loads(source_file.read_text("utf-8"))
+        if "scanned" in source["filename"]:
+            continue  # the round-2 copy of the Thai report: keep one copy of it
+        chunks = json.loads((folder / "chunks.json").read_text("utf-8"))["chunks"]
+        vectors = cached_vectors(folder)
+        document = uuid.uuid5(uuid.NAMESPACE_URL, source["sha256"])
+        ns = namespaces["scans" if source["filename"] in SCANS else "reports"]
+        for chunk, vector in zip(chunks, vectors, strict=True):
+            out.append(
+                ChunkRow(
+                    id=row_id(document, 1, chunk["seq"]),
+                    namespace_id=str(ns),
+                    document_id=str(document),
+                    generation=1,
+                    seq=chunk["seq"],
+                    folder_id="",
+                    folder_lineage=[],
+                    page_start=chunk.get("page_start") or 1,
+                    page_end=chunk.get("page_end") or 1,
+                    char_start=chunk["char_start"],
+                    char_end=chunk["char_end"],
+                    headings=HEADING_SEPARATOR.join(chunk.get("headings", [])),
+                    text=chunk["text"],
+                    vector=vector,
+                )
+            )
+    return out
+
+
+async def run(output: Path, exe: Path, store: Path) -> None:
+    store.mkdir(parents=True, exist_ok=True)
+    token, port = secrets.token_urlsafe(24), free_port()
+    env = {
+        **os.environ,
+        "DOCPIPE_DRIPLY_PATH": str(store / "vectors.drip"),
+        "DOCPIPE_DRIPLY_PASSPHRASE": secrets.token_urlsafe(24),
+        "DOCPIPE_DRIPLY_TOKEN": token,
+        "DOCPIPE_DRIPLY_PORT": str(port),
+    }
+    service = subprocess.Popen([sys.executable, "-m", "docpipe.driply_service"], env=env)
+    url = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(100):
+            try:
+                httpx.post(f"{url}/v1/ensure_collection", json={"collection": "_ping"}, timeout=1)
+                break
+            except httpx.TransportError:
+                time.sleep(0.1)
+        refused = httpx.post(f"{url}/v1/ensure_collection", json={"collection": "x"}).status_code
+        print(f"service up on {url}; a request without the token: HTTP {refused}")
+
+        index = RemoteDriplyIndex(url, token)
+        namespaces = {"reports": uuid.uuid4(), "scans": uuid.uuid4()}
+        all_rows = rows(output, namespaces)
+        await index.ensure_collection(COLLECTION)
+        started = time.perf_counter()
+        for i in range(0, len(all_rows), 64):  # the index worker's batches
+            await index.insert(COLLECTION, all_rows[i : i + 64])
+        print(f"inserted {len(all_rows)} rows in {time.perf_counter() - started:.1f} s")
+
+        # Which file each document id is, for scoring.
+        files = {}
+        for source_file in output.glob("*/source.json"):
+            source = json.loads(source_file.read_text("utf-8"))
+            files[str(uuid.uuid5(uuid.NAMESPACE_URL, source["sha256"]))] = source["filename"]
+
+        embed = ResidentEmbedder(exe, "bge-m3-int8")
+        questions = json.loads((HERE / "questions.json").read_text("utf-8"))
+        first = top5 = 0
+        times: list[float] = []
+        for q in questions:
+            wanted = q["expect"]["file"].split()
+            ns = namespaces["scans" if set(wanted) <= SCANS else "reports"]
+            vector = embed(q["q"])
+            t = time.perf_counter()
+            dense, bm25 = await asyncio.gather(
+                index.search_dense(COLLECTION, Scope(ns), vector, 50),
+                index.search_bm25(COLLECTION, Scope(ns), q["q"], 50),
+            )
+            times.append((time.perf_counter() - t) * 1000)
+            ranked = [files[str(c.chunk.document_id)] for c in fuse({"dense": dense, "bm25": bm25})[:5]]
+            first += bool(ranked) and ranked[0] in wanted
+            top5 += any(f in wanted for f in ranked)
+        embed.close()
+        # A namespace sees only itself.
+        crossed = await index.search_bm25(COLLECTION, Scope(namespaces["scans"]), "household debt", 5)
+        print(f"{len(questions)} questions, DocPipe's fusion over Driply: right file first {first}, in top 5 {top5}")
+        times.sort()
+        print(f"dense + BM25 over HTTP: median {times[len(times) // 2]:.1f} ms, max {times[-1]:.1f} ms")
+        print(f"report words searched in the scans' namespace: {len(crossed)} hits")
+        await index.close()
+    finally:
+        service.terminate()
+        service.wait(timeout=30)
+
+
+def main() -> None:
+    sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--embed", type=Path, required=True)
+    parser.add_argument("--store", type=Path, default=Path("C:/Claude/pilot-docpipe-store"))
+    args = parser.parse_args()
+    asyncio.run(run(args.output, args.embed, args.store))
+
+
+if __name__ == "__main__":
+    main()

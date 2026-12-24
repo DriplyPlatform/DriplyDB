@@ -143,7 +143,36 @@ layer is the reference.
   `driply-search`, with a new test.
 - **The guide has the pilot's findings.** `docs/using-driply.md` now has a section on them.
 
+## DriplyDB as DocPipe's vector store (`docpipe_store.py`)
+
+**The adapter.** DocPipe can now keep its chunks in DriplyDB instead of Milvus: set
+`DOCPIPE_VECTOR_STORE=driply`. It is on the local branch `driply-index` of the DocPipe checkout and
+is not pushed. It implements DocPipe's existing `VectorIndex` protocol, so nothing else in DocPipe
+changes.
+
+**Why there is a service.** DocPipe's API and workers are separate processes, and a Driply file
+opens in one process at a time. So one process owns the file
+(`python -m docpipe.driply_service`) and the others reach it over local HTTP with a bearer token,
+the way they reach Milvus today.
+
+**Tests.** DocPipe's Milvus test cases pass against it, both in one process and through the
+service: generation and namespace deletes, batch deletes, folder and document scope, and Thai BM25
+with Thai digits folded. All 299 DocPipe unit tests, ruff and mypy pass.
+
+**End to end.** The service ran as its own process on a new encrypted file, and the pilot's 241
+chunks went in as DocPipe's own `ChunkRow`s, the reports and the scans in two namespaces:
+- a request without the token was refused (HTTP 401);
+- the 241 rows went in, in batches of 64, in 0.6 s;
+- DocPipe's own rank fusion put the right file first on 19 of 21 questions, and in the top 5 on
+  all 21;
+- dense and BM25 searches over HTTP took a median 44 ms each, and at most 132 ms;
+- report words searched in the scans' namespace found nothing.
+
+The 44 ms is HTTP, JSON and catching up the index before each search; in one process a search
+took about 1.6 ms. Exact vector search suits up to about 100,000 chunks per DocPipe client.
+
 ## Not tested yet
 
-Documents over 100 pages, a corpus of a few hundred documents, scans of real paper (these scans
+DocPipe's full stack on Driply (with Postgres, object storage and the queue running), documents
+over 100 pages, a corpus of a few hundred documents, scans of real paper (these scans
 were made from a clean PDF), and several agents through `driply-server`.

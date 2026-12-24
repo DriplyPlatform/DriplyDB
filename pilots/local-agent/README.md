@@ -25,6 +25,7 @@ files ──► DocPipe (docpipe_run.py) ──► extraction.json, document.md,
 | `agent.py` | Driply's Python SDK | `ask`, `remember`, `status`, and `serve` (one question per line on stdin, with the database, indexes and model kept loaded). An answer is the best passages with file and pages plus matching memories: no language model. |
 | `eval.py`, `questions.json`, `questions-scanned.json` | Driply's Python SDK | scores search by words, by meaning and both. |
 | `workers.py` | Driply's Python SDK | two agents on one task queue: leases, a stalled worker, a killed worker process. |
+| `docpipe_store.py` | DocPipe's environment, `driply-index` branch | DocPipe with Driply as its vector store: starts `docpipe.driply_service`, loads the chunks as DocPipe rows, scores the questions through DocPipe's own fusion. |
 | `scan_test.py` | DocPipe's environment | makes a scanned copy of a text PDF and scores the OCR against its text layer. |
 
 ## Running it
