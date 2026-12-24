@@ -7,7 +7,9 @@ touches ctypes.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
+import subprocess
 import sys
 import threading
 from ctypes import CFUNCTYPE, POINTER, Structure, byref, c_char_p, c_int32, c_size_t, c_uint32, c_uint64, c_void_p
@@ -62,12 +64,30 @@ def _library_file_name() -> str:
     return "libdriply_ffi.so"
 
 
+def _target_dirs(repo: Path) -> list[Path]:
+    """Where a source checkout's builds may be: cargo's build folder (moved by
+    CARGO_TARGET_DIR or a ``build.target-dir`` setting) and ``target/``."""
+    dirs = []
+    try:
+        out = subprocess.run(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+            check=True, capture_output=True, cwd=repo, timeout=60,
+        ).stdout
+        dirs.append(Path(json.loads(out)["target_directory"]))
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+        pass
+    if repo / "target" not in dirs:
+        dirs.append(repo / "target")
+    return dirs
+
+
 def find_library() -> Path:
     """Where the native library is.
 
     Order: the ``DRIPLY_LIBRARY`` environment variable (a file path); a copy
     packaged inside this package (``driply/_lib``); and, when running from a source
-    checkout, the newest build under the repository's ``target`` directory.
+    checkout, the newest build under cargo's build folder (``target/`` unless
+    CARGO_TARGET_DIR or a .cargo/config.toml moves it).
     """
     name = _library_file_name()
     from_env = os.environ.get("DRIPLY_LIBRARY")
@@ -82,7 +102,7 @@ def find_library() -> Path:
         return packaged
     for parent in here.parents:
         if (parent / "Cargo.toml").is_file() and (parent / "crates" / "driply-ffi").is_dir():
-            built = [parent / "target" / profile / name for profile in ("ffi", "release", "debug")]
+            built = [d / profile / name for d in _target_dirs(parent) for profile in ("ffi", "release", "debug")]
             built = [p for p in built if p.is_file()]
             if built:
                 return max(built, key=lambda p: p.stat().st_mtime)

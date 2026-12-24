@@ -32,7 +32,14 @@ const file = {
   win32: "driply_node.dll",
   darwin: "libdriply_node.dylib",
 }[process.platform] ?? "libdriply_node.so";
-const targetDir = process.env.CARGO_TARGET_DIR ? resolve(process.env.CARGO_TARGET_DIR) : join(repo, "target");
+// Cargo's build folder: target/ unless CARGO_TARGET_DIR or a .cargo/config.toml moves it.
+let targetDir = join(repo, "target");
+try {
+  const meta = execFileSync("cargo", ["metadata", "--format-version", "1", "--no-deps"], { cwd: repo, maxBuffer: 64 * 1024 * 1024 });
+  targetDir = JSON.parse(meta.toString()).target_directory;
+} catch {
+  if (process.env.CARGO_TARGET_DIR) targetDir = resolve(process.env.CARGO_TARGET_DIR);
+}
 const built = join(targetDir, outDir, file);
 if (!existsSync(built)) {
   console.error(`expected ${built} after the build, but it is not there`);

@@ -18,6 +18,7 @@ Nothing is uploaded anywhere.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -34,6 +35,19 @@ def library_name(target: str) -> str:
     if "apple" in target or (not target and sys.platform == "darwin"):
         return "libdriply_ffi.dylib"
     return "libdriply_ffi.so"
+
+
+def target_dir() -> Path:
+    """Cargo's build folder for the workspace: ``target/`` unless CARGO_TARGET_DIR
+    or a ``build.target-dir`` setting in a .cargo/config.toml moves it."""
+    try:
+        out = subprocess.run(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+            check=True, capture_output=True, cwd=ROOT,
+        ).stdout
+        return Path(json.loads(out)["target_directory"])
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError):
+        return ROOT / "target"
 
 
 def run(command: list, env: dict) -> None:
@@ -61,7 +75,7 @@ def main() -> int:
     if not args.skip_cargo:
         run(cargo, env)
 
-    built = ROOT / "target" / (args.target or "") / "ffi" / library_name(args.target)
+    built = target_dir() / (args.target or "") / "ffi" / library_name(args.target)
     if not built.is_file():
         print(f"error: {built} was not built", file=sys.stderr)
         return 1

@@ -11,7 +11,8 @@ The library is NOT built here: build it first (``scripts/build_wheel.py`` does b
 steps), then this hook copies it. Which file and which platform tag:
 
 * ``DRIPLY_WHEEL_LIBRARY``: path of the library to bundle. Default: the ``ffi``
-  build in the repository, ``target/ffi/<name>``.
+  build in the repository, ``<cargo target dir>/ffi/<name>`` (``target/`` unless
+  CARGO_TARGET_DIR or a .cargo/config.toml moves it).
 * ``DRIPLY_WHEEL_PLAT``: the platform tag, for example ``win_amd64``,
   ``manylinux_2_28_x86_64``, ``macosx_11_0_arm64``. Default: this machine's
   (``linux_x86_64`` on Linux, which ``auditwheel repair`` then turns into a
@@ -24,9 +25,11 @@ checkout the package finds the library under ``target/`` by itself.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import platform
 import re
+import subprocess
 import sys
 import sysconfig
 from pathlib import Path
@@ -82,6 +85,19 @@ def _library_name() -> str:
     return "libdriply_ffi.so"
 
 
+def _target_dir(root: Path) -> Path:
+    """Cargo's build folder for the workspace at ``root``: ``target/`` unless
+    CARGO_TARGET_DIR or a ``build.target-dir`` setting moves it."""
+    try:
+        out = subprocess.run(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+            check=True, capture_output=True, cwd=root,
+        ).stdout
+        return Path(json.loads(out)["target_directory"])
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError):
+        return root / "target"
+
+
 def _default_platform_tag() -> str:
     if sys.platform == "darwin":
         # sysconfig reports the Python build's target (often universal2), not this library's.
@@ -100,7 +116,7 @@ class BundleNativeLibraryHook(BuildHookInterface):
             library = Path(from_env).resolve()
         else:
             root = HERE.parent.parent
-            library = root / "target" / "ffi" / _library_name()
+            library = _target_dir(root) / "ffi" / _library_name()
         if not library.is_file():
             raise RuntimeError(
                 f"the native library {library} does not exist. Build it first "
