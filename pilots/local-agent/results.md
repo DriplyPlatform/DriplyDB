@@ -171,8 +171,37 @@ chunks went in as DocPipe's own `ChunkRow`s, the reports and the scans in two na
 The 44 ms is HTTP, JSON and catching up the index before each search; in one process a search
 took about 1.6 ms. Exact vector search suits up to about 100,000 chunks per DocPipe client.
 
+## DocPipe on driply-server (`docpipe_store.py --server`)
+
+**Why.** A Driply file opens in one process at a time, and the DocPipe adapter needed a service
+of its own to get around that. `driply-server` now does search, tasks and memories itself, so
+every DocPipe process can talk to it directly (`DOCPIPE_DRIPLY_SERVER`, second commit on the
+`driply-index` branch).
+
+**What changed in Driply:**
+- **Search on the server:** words, vectors or both, filtered by ACL principals, and linearizable.
+  Each node keeps an in-memory index per workspace that follows the change feed and never writes
+  to the database (a new read-only mode in driply-search), so the replicas stay identical. A
+  cluster test checks this.
+- **Tasks:** finish (the worker must hold the lease, and the fencing token must match), reconcile,
+  and reading a task.
+- **Memories:** remember, forget, and recall by scope.
+- **A Python client,** `driply.server`: pure Python, no native library.
+- **A local pilot group,** the `pilot_node` example: one to three nodes on 127.0.0.1 with
+  throwaway certificates.
+
+**The run.** One node, release build, TLS 1.3, the same 241 chunks and 21 questions:
+- the right file first on 19 of 21 questions, and in the top 5 on all 21, the same as before;
+- 241 rows inserted in 0.2 s;
+- dense and BM25 searches took a median 28 ms each (at most 70 ms), faster than the 44 ms through
+  DocPipe's own HTTP service;
+- report words searched in the scans' namespace found nothing.
+
+A debug build of the server took 445 ms per search: exact vector search and the word index
+are slow without optimisation.
+
 ## Not tested yet
 
 DocPipe's full stack on Driply (with Postgres, object storage and the queue running), documents
 over 100 pages, a corpus of a few hundred documents, scans of real paper (these scans
-were made from a clean PDF), and several agents through `driply-server`.
+were made from a clean PDF), and several agents on a three-node `driply-server` group through a leader change.

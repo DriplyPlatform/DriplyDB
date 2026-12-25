@@ -15,12 +15,14 @@ import asyncio
 import json
 import os
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -85,7 +87,10 @@ def rows(output: Path, namespaces: dict[str, uuid.UUID]) -> list[ChunkRow]:
     return out
 
 
-async def run(output: Path, exe: Path, store: Path) -> None:
+async def run(output: Path, exe: Path, store: Path, pilot_node: Path | None) -> None:
+    if pilot_node is not None:
+        await run_on_server(output, exe, store, pilot_node)
+        return
     store.mkdir(parents=True, exist_ok=True)
     token, port = secrets.token_urlsafe(24), free_port()
     env = {
@@ -108,6 +113,36 @@ async def run(output: Path, exe: Path, store: Path) -> None:
         print(f"service up on {url}; a request without the token: HTTP {refused}")
 
         index = RemoteDriplyIndex(url, token)
+        await evaluate(index, output, exe, "over HTTP")
+    finally:
+        service.terminate()
+        service.wait(timeout=30)
+
+
+async def run_on_server(output: Path, exe: Path, store: Path, pilot_node: Path) -> None:
+    """The same, with DocPipe on driply-server (a one-node pilot group, throwaway certificates)."""
+    from docpipe.vectors_driply_server import ServerDriplyIndex
+
+    folder = store / "server"
+    if folder.exists():
+        shutil.rmtree(folder)
+    node = subprocess.Popen([str(pilot_node), str(folder)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert node.stdin is not None and node.stdout is not None
+    try:
+        ready = json.loads(node.stdout.readline())
+        print(f"driply-server up on {ready['address']} (TLS 1.3, a writer token for workspace {ready['workspace']})")
+        index = ServerDriplyIndex(
+            ready["address"], ready["writer"], 1024, ca_file=ready["ca_file"], server_name=ready["server_name"]
+        )
+        await evaluate(index, output, exe, "over gRPC")
+    finally:
+        node.stdin.close()
+        node.wait(timeout=60)
+        node.stdout.close()
+
+
+async def evaluate(index: Any, output: Path, exe: Path, how: str) -> None:
+    if True:  # the body below was the service run; kept as it was
         namespaces = {"reports": uuid.uuid4(), "scans": uuid.uuid4()}
         all_rows = rows(output, namespaces)
         await index.ensure_collection(COLLECTION)
@@ -144,12 +179,9 @@ async def run(output: Path, exe: Path, store: Path) -> None:
         crossed = await index.search_bm25(COLLECTION, Scope(namespaces["scans"]), "household debt", 5)
         print(f"{len(questions)} questions, DocPipe's fusion over Driply: right file first {first}, in top 5 {top5}")
         times.sort()
-        print(f"dense + BM25 over HTTP: median {times[len(times) // 2]:.1f} ms, max {times[-1]:.1f} ms")
+        print(f"dense + BM25 {how}: median {times[len(times) // 2]:.1f} ms, max {times[-1]:.1f} ms")
         print(f"report words searched in the scans' namespace: {len(crossed)} hits")
         await index.close()
-    finally:
-        service.terminate()
-        service.wait(timeout=30)
 
 
 def main() -> None:
@@ -158,8 +190,9 @@ def main() -> None:
     parser.add_argument("output", type=Path)
     parser.add_argument("--embed", type=Path, required=True)
     parser.add_argument("--store", type=Path, default=Path("C:/Claude/pilot-docpipe-store"))
+    parser.add_argument("--server", type=Path, metavar="PILOT_NODE", help="use driply-server: the built pilot_node example")
     args = parser.parse_args()
-    asyncio.run(run(args.output, args.embed, args.store))
+    asyncio.run(run(args.output, args.embed, args.store, args.server))
 
 
 if __name__ == "__main__":
