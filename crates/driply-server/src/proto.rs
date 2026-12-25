@@ -11,3 +11,8 @@ pub mod driply {
 pub mod cluster {
     tonic::include_proto!("driply.cluster.v1");
 }
+
+/// The client API's protobuf descriptor set (`proto/driply.proto` alone, without source
+/// comments), for clients that build their message types at run time. The Python client
+/// carries a copy (`sdk/python/src/driply/server_api.binpb`); a test checks it is current.
+pub const CLIENT_DESCRIPTOR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/driply_client.binpb"));

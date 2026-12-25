@@ -151,6 +151,38 @@ pub enum Op {
         ttl_ms: u64,
         intent: Vec<u8>,
     },
+    /// Finish the lease `worker` holds with `fencing_token`. `status` is completed,
+    /// failed or uncertain. Added after S1's first log entries; older entries never hold it.
+    TaskFinish {
+        id: String,
+        worker: String,
+        fencing_token: u64,
+        status: String,
+        outcome: Vec<u8>,
+    },
+    /// Resolve an uncertain task to pending, completed or failed.
+    TaskReconcile {
+        id: String,
+        status: String,
+        outcome: Vec<u8>,
+    },
+    /// Store or replace an agent memory with its embedding (driply-memory).
+    Remember {
+        memory_id: String,
+        owner: String,
+        scope: String,
+        kind: String,
+        content: String,
+        model: String,
+        embedding: Vec<f32>,
+        source_refs: Vec<String>,
+        confidence: f64,
+        /// 0: never expires.
+        expires_at_ms: u64,
+    },
+    Forget {
+        memory_id: String,
+    },
 
     // --- system operations: only on SYSTEM_WORKSPACE ---
     /// Record a new API token. Carries the keyed hash of the secret, never the secret.

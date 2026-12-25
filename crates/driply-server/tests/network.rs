@@ -675,3 +675,170 @@ async fn a_node_refuses_to_start_without_pilot_acknowledgement_or_with_an_open_k
     node.stop().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn op(o: pb::op::Op) -> pb::Op {
+    pb::Op { op: Some(o) }
+}
+
+fn document(id: &str, text: &str, acl: &[&str], embedder: &driply_search::HashEmbedder) -> pb::Op {
+    let mut d = driply_search::Document::new(id, text).with_acl(acl.iter().copied());
+    d.chunk_and_embed(embedder, 1000, 0).unwrap();
+    op(pb::op::Op::Put(pb::Put { collection: "docs".into(), id: id.into(), value: d.to_value().encode().unwrap() }))
+}
+
+fn search(text: &str, vector: Vec<f32>, model: &str, principals: &[&str], memories: bool) -> pb::SearchRequest {
+    pb::SearchRequest {
+        collections: vec!["docs".into()],
+        text: text.into(),
+        vector,
+        model: model.into(),
+        limit: 10,
+        principals: principals.iter().map(|p| p.to_string()).collect(),
+        memories,
+    }
+}
+
+fn remember(id: &str, owner: &str, scope: &str, content: &str, embedder: &driply_search::HashEmbedder) -> pb::Op {
+    op(pb::op::Op::Remember(pb::Remember {
+        memory_id: id.into(),
+        owner: owner.into(),
+        scope: scope.into(),
+        kind: "semantic".into(),
+        content: content.into(),
+        model: driply_search::Embedder::model_id(embedder).into(),
+        embedding: embedder.embed_one(content),
+        source_refs: vec![],
+        confidence: 0.9,
+        expires_at_ms: 0,
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agents_search_lease_finish_and_remember_through_the_server() {
+    let c = Cluster::start("agents").await;
+    let writer = c.issue(9, pb::Role::Writer, &[], day_from_now()).await;
+    let reader = c.issue(9, pb::Role::Reader, &[], day_from_now()).await;
+    let agent = c.issue(9, pb::Role::Writer, &["agent-a"], day_from_now()).await;
+    let leader = c.leader().await;
+    let mut client = c.client(leader);
+    let embedder = driply_search::HashEmbedder::new(16);
+    let model = driply_search::Embedder::model_id(&embedder).to_string();
+    let ids = |r: pb::SearchResponse| r.hits.into_iter().map(|h| h.id).collect::<Vec<_>>();
+
+    // Documents are records in the document shape, written with Put.
+    let docs = vec![
+        document("debt", "household debt in Thailand rose again this year", &["team"], &embedder),
+        document("tariff", "the electricity tariff for households", &["*"], &embedder),
+    ];
+    client.execute(authed(&writer, execute("docs-1", docs))).await.unwrap();
+
+    // By words, filtered by the end user's principals; a reader token may search.
+    let found = client.search(authed(&reader, search("household debt", vec![], "", &["team"], false))).await.unwrap();
+    let found = found.into_inner();
+    assert_eq!(found.hits[0].id, "debt");
+    assert!(found.hits[0].keyword_rank == 1 && found.hits[0].has_chunk);
+    assert_eq!(found.hits[0].record.as_ref().unwrap().version, 1);
+    let outsider = client.search(authed(&reader, search("debt", vec![], "", &["guest"], false))).await.unwrap();
+    assert!(ids(outsider.into_inner()).is_empty(), "a team document for a guest");
+    // By vector, and both fused.
+    let v = embedder.embed_one("household debt in Thailand");
+    let by_vector = client.search(authed(&reader, search("", v.clone(), &model, &[], false))).await.unwrap();
+    assert_eq!(ids(by_vector.into_inner())[0], "debt");
+    let hybrid = client.search(authed(&reader, search("tariff", v, &model, &[], false))).await.unwrap().into_inner();
+    assert_eq!(hybrid.hits.len(), 2);
+
+    // A search sees every write acknowledged before it, and nothing deleted.
+    let more = vec![document("budget", "the household budget survey", &["*"], &embedder)];
+    client.execute(authed(&writer, execute("docs-2", more))).await.unwrap();
+    let delete = op(pb::op::Op::Delete(pb::Delete { collection: "docs".into(), id: "debt".into() }));
+    client.execute(authed(&writer, execute("docs-3", vec![delete]))).await.unwrap();
+    let now = client.search(authed(&reader, search("household tariff", vec![], "", &[], false))).await.unwrap();
+    let mut now = ids(now.into_inner());
+    now.sort();
+    assert_eq!(now, ["budget", "tariff"]);
+
+    // Refused: an agent-scoped token searching, reserved collections, an empty query.
+    let e = client.search(authed(&agent, search("debt", vec![], "", &[], false))).await.unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied);
+    let mut reserved = search("debt", vec![], "", &[], false);
+    reserved.collections = vec!["_memory".into()];
+    assert_eq!(code_of(&client.search(authed(&reader, reserved)).await.unwrap_err()), "invalid_input");
+    assert_eq!(
+        code_of(&client.search(authed(&reader, search(" ", vec![], "", &[], false))).await.unwrap_err()),
+        "invalid_input"
+    );
+
+    // Tasks: created by the app, leased and finished by the agent as itself.
+    let create = op(pb::op::Op::TaskCreate(pb::TaskCreate { id: "t1".into(), payload: Value::Null.encode().unwrap() }));
+    client.execute(authed(&writer, execute("task-create", vec![create]))).await.unwrap();
+    let lease = |worker: &str| {
+        op(pb::op::Op::TaskLease(pb::TaskLease {
+            id: "t1".into(),
+            worker: worker.into(),
+            ttl_ms: 60_000,
+            intent: Value::from("summarise").encode().unwrap(),
+        }))
+    };
+    let e = client.execute(authed(&agent, execute("lease-as-b", vec![lease("agent-b")]))).await.unwrap_err();
+    assert_eq!(e.code(), Code::PermissionDenied);
+    let leased = client.execute(authed(&agent, execute("lease-as-a", vec![lease("agent-a")]))).await.unwrap();
+    let Some(pb::op_result::Result::Task(t)) = leased.into_inner().results[0].result else { panic!() };
+    let state = client.task_get(authed(&reader, pb::TaskGetRequest { id: "t1".into() })).await.unwrap().into_inner();
+    assert_eq!(
+        (state.status.as_str(), state.owner.as_str(), state.fencing_token),
+        ("leased", "agent-a", t.fencing_token)
+    );
+    let finish = |worker: &str, token: u64| {
+        op(pb::op::Op::TaskFinish(pb::TaskFinish {
+            id: "t1".into(),
+            worker: worker.into(),
+            fencing_token: token,
+            status: "completed".into(),
+            outcome: Value::from("done").encode().unwrap(),
+        }))
+    };
+    // Someone else, even with the right token number, cannot finish agent-a's lease.
+    let e = client.execute(authed(&writer, execute("finish-as-b", vec![finish("agent-b", t.fencing_token)]))).await;
+    assert_eq!(code_of(&e.unwrap_err()), "conflict");
+    let e = client.execute(authed(&agent, execute("finish-stale", vec![finish("agent-a", t.fencing_token - 1)]))).await;
+    assert_eq!(code_of(&e.unwrap_err()), "conflict");
+    client.execute(authed(&agent, execute("finish-a", vec![finish("agent-a", t.fencing_token)]))).await.unwrap();
+    let state = client.task_get(authed(&reader, pb::TaskGetRequest { id: "t1".into() })).await.unwrap().into_inner();
+    assert_eq!(state.status, "completed");
+    assert_eq!(Value::decode(&state.outcome).unwrap(), Value::from("done"));
+    let missing = client.task_get(authed(&reader, pb::TaskGetRequest { id: "nope".into() })).await.unwrap();
+    assert!(!missing.into_inner().found);
+
+    // Memories: remembered by the agent as itself, recalled by scope.
+    let m = vec![
+        remember("m1", "agent-a", "user-7", "the user prefers short answers in Thai", &embedder),
+        remember("m2", "agent-a", "user-8", "another user's preference for long answers", &embedder),
+    ];
+    client.execute(authed(&agent, execute("remember-a", m))).await.unwrap();
+    let as_b = vec![remember("m3", "agent-b", "user-7", "not mine", &embedder)];
+    assert_eq!(
+        client.execute(authed(&agent, execute("remember-b", as_b))).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    let recall = |scope: &str| search("", embedder.embed_one("short answers in Thai"), &model, &[scope], true);
+    let r = client.search(authed(&reader, recall("user-7"))).await.unwrap().into_inner();
+    assert_eq!(ids(r.clone()), ["m1"]);
+    assert_eq!(r.hits[0].collection, "_memory");
+    let forget = op(pb::op::Op::Forget(pb::Forget { memory_id: "m1".into() }));
+    client.execute(authed(&writer, execute("forget-m1", vec![forget]))).await.unwrap();
+    assert!(ids(client.search(authed(&reader, recall("user-7"))).await.unwrap().into_inner()).is_empty());
+
+    // Searching wrote nothing: every replica holds the same data, with no index records.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let dumps: Vec<Vec<String>> = c.nodes.values().map(|n| n.core.sm.dump(9).unwrap()).collect();
+        if dumps.windows(2).all(|w| w[0] == w[1]) {
+            assert!(dumps[0].iter().all(|l| !l.contains("_search")), "an index wrote to the database");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the replicas differ");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!c.nodes[&leader].core.search.is_empty());
+    c.stop().await;
+}

@@ -136,7 +136,10 @@ impl Document {
         Ok(())
     }
 
-    fn to_value(&self) -> Value {
+    /// The record value a document is stored as, for writing one without a local
+    /// database, such as through driply-server's Put. [`put_document`] also sets the
+    /// revision; an index recomputes it from the content in any case.
+    pub fn to_value(&self) -> Value {
         let opt = |s: &Option<String>| s.clone().map_or(Value::Null, Value::Str);
         let chunks = self
             .chunks

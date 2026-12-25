@@ -10,6 +10,8 @@ rust-version = "1.88"
 [dependencies]
 driply-core.workspace = true
 driply-storage.workspace = true
+driply-search.workspace = true
+driply-memory.workspace = true
 redb.workspace = true
 serde_json.workspace = true
 serde = { version = "1", features = ["derive"] }
@@ -37,6 +39,7 @@ getrandom = "0.3"
 [build-dependencies]
 # protox compiles the .proto files in Rust, so building needs no `protoc` on the machine.
 protox = "0.10"
+prost = "0.14"
 tonic-prost-build = "0.14"
 
 [dev-dependencies]

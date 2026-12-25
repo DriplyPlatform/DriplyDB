@@ -35,6 +35,15 @@ service Driply {
   rpc Scan(ScanRequest) returns (ScanResponse);
   rpc CheckpointGet(CheckpointGetRequest) returns (Checkpoint);
   rpc Info(InfoRequest) returns (InfoResponse);
+
+  // Search documents (driply-search's document shape) or agent memories (driply-memory's),
+  // by words, by a query vector, or both fused. Linearizable like Get: the answer includes
+  // every write acknowledged before the call. Each node keeps its own in-memory index per
+  // workspace, built on the first search and kept in step from the workspace's change
+  // feed; it is never written to the database, so replicas stay identical.
+  rpc Search(SearchRequest) returns (SearchResponse);
+  // A task's current state. Linearizable.
+  rpc TaskGet(TaskGetRequest) returns (TaskState);
 }
 
 message Op {
@@ -46,6 +55,10 @@ message Op {
     CheckpointPut checkpoint = 6;
     TaskCreate task_create = 7;
     TaskLease task_lease = 8;
+    TaskFinish task_finish = 9;
+    TaskReconcile task_reconcile = 10;
+    Remember remember = 11;
+    Forget forget = 12;
   }
 }
 
@@ -57,6 +70,26 @@ message CheckpointPut { string agent = 1; uint64 expected_version = 2; bytes pay
 message TaskCreate { string id = 1; bytes payload = 2; }
 // No time field: the leader stamps the command.
 message TaskLease { string id = 1; string worker = 2; uint64 ttl_ms = 3; bytes intent = 4; }
+// Finish the current lease: completed, failed or uncertain. `worker` must hold the lease and
+// `fencing_token` must be its token; a reassigned lease refuses the old holder with `conflict`.
+message TaskFinish { string id = 1; string worker = 2; uint64 fencing_token = 3; string status = 4; bytes outcome = 5; }
+// Resolve an uncertain task: back to pending, or to completed or failed.
+message TaskReconcile { string id = 1; string status = 2; bytes outcome = 3; }
+// Store or replace an agent memory (driply-memory) with its embedding, dated by the leader.
+// Recall it with Search { memories: true, principals: [scope] }.
+message Remember {
+  string memory_id = 1;
+  string owner = 2;             // the agent; an agent-scoped token remembers only as its agents
+  string scope = 3;             // who may recall it
+  string kind = 4;              // working, episodic, semantic, procedural, shared or prospective
+  string content = 5;
+  string model = 6;             // the embedding model
+  repeated float embedding = 7;
+  repeated string source_refs = 8;
+  double confidence = 9;        // 0 to 1
+  uint64 expires_at_ms = 10;    // 0: never
+}
+message Forget { string memory_id = 1; }
 
 message OpResult {
   oneof result {
@@ -109,6 +142,47 @@ message ScanResponse { repeated Record records = 1; bool more = 2; }
 
 message CheckpointGetRequest { string agent = 1; }
 message Checkpoint { string agent = 1; uint64 version = 2; bytes payload = 3; bool found = 4; }
+
+message SearchRequest {
+  // Collections to search, each holding documents (ignored with `memories`). At least one.
+  repeated string collections = 1;
+  string text = 2;              // words; empty for a vector-only search
+  repeated float vector = 3;    // query embedding; empty for a words-only search
+  string model = 4;             // the embedding model, with `vector`: documents embedded by another are not seen
+  uint32 limit = 5;             // capped by the server
+  // ACL principals of the end user: a hit is returned only when its ACL names one of them
+  // (or is public). Empty: no ACL filter, every document the token may read.
+  repeated string principals = 6;
+  // Search agent memories (driply-memory) instead of documents: by vector only.
+  bool memories = 7;
+}
+message SearchHit {
+  string collection = 1;
+  string id = 2;
+  float score = 3;              // comparable only within one response
+  uint32 keyword_rank = 4;      // from 1; 0 when the words did not find it
+  uint32 vector_rank = 5;       // from 1; 0 when the vector did not find it
+  bool has_chunk = 6;
+  uint32 chunk_index = 7;       // the best-matching chunk, as UTF-8 byte offsets into the text
+  uint32 chunk_start = 8;
+  uint32 chunk_end = 9;
+  Record record = 10;           // the record as it is now
+}
+message SearchResponse { repeated SearchHit hits = 1; }
+
+message TaskGetRequest { string id = 1; }
+message TaskState {
+  string id = 1;
+  bool found = 2;
+  uint64 version = 3;
+  string status = 4;            // pending, leased, completed, failed, uncertain
+  uint64 fencing_token = 5;
+  string owner = 6;
+  uint64 lease_expires_ms = 7;
+  bytes payload = 8;
+  bytes intent = 9;
+  bytes outcome = 10;
+}
 
 message InfoRequest {}
 message InfoResponse {

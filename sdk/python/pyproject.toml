@@ -10,6 +10,10 @@ description = "Python SDK for DriplyDB, an embedded database for AI agents (ctyp
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = []
+[project.optional-dependencies]
+# driply.server: the client for driply-server (pure Python, no native library).
+server = ["grpcio>=1.60", "protobuf>=4.25"]
+
 # No `license` field on purpose: the project's license is not decided yet (the
 # spec proposes Apache-2.0, pending review, and the repository has no license
 # file). Add `license = "<SPDX expression>"` and `license-files` once it is.

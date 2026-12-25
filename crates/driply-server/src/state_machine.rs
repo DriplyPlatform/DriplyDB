@@ -288,6 +288,42 @@ fn run(tx: &mut WriteTxn<'_>, cmd: &Command, now: u64) -> Result<Vec<OpResult>, 
             Op::TaskLease { id, worker, ttl_ms, intent } => {
                 task_result(tx.task_lease(id, worker, *ttl_ms, now, &client_value(intent)?)?)
             }
+            Op::TaskFinish { id, worker, fencing_token, status, outcome } => {
+                // Core checks the token; the server also checks who holds the lease, so an
+                // agent-scoped token cannot finish another agent's lease by its number.
+                if let Some(task) = tx.task(id)? {
+                    if task.owner.as_deref() != Some(worker.as_str()) {
+                        return Err(reject("conflict", "this worker does not hold the task's lease"));
+                    }
+                }
+                let status = driply_core::TaskStatus::parse(status)?;
+                task_result(tx.task_finish(id, *fencing_token, status, &client_value(outcome)?)?)
+            }
+            Op::TaskReconcile { id, status, outcome } => {
+                let status = driply_core::TaskStatus::parse(status)?;
+                task_result(tx.task_reconcile(id, status, &client_value(outcome)?)?)
+            }
+            Op::Remember {
+                memory_id,
+                owner,
+                scope,
+                kind,
+                content,
+                model,
+                embedding,
+                source_refs,
+                confidence,
+                expires_at_ms,
+            } => {
+                let kind = driply_memory::Kind::parse(kind)?;
+                let mut record = driply_memory::MemoryRecord::new(memory_id, owner, scope, kind, content, now);
+                record.embedding_model_id = Some(model.clone());
+                record.source_refs = source_refs.clone();
+                record.confidence = *confidence;
+                record.expires_at = (*expires_at_ms > 0).then_some(*expires_at_ms);
+                OpResult::Version(driply_memory::remember_embedded(tx, &record, embedding, now)?)
+            }
+            Op::Forget { memory_id } => OpResult::Deleted(driply_memory::forget(tx, memory_id)?),
             Op::TokenIssue { token_id, workspace, role, agents, expires_at_ms, secret_hash } => {
                 if *role == Role::Operator && *workspace != SYSTEM_WORKSPACE {
                     return Err(reject("invalid_input", "an operator token is server-wide; give workspace 0"));
@@ -1102,6 +1138,13 @@ impl GroupStateMachine {
             None => Ok(None),
             Some(db) => db.view(f).map(Some),
         }
+    }
+
+    /// This replica's database of one workspace, for a local follower that only reads it
+    /// (a search index). `None` if the workspace does not exist here. The handle stays
+    /// valid after a snapshot install replaces the workspace; it then names the old one.
+    pub fn workspace_db(&self, workspace: u64) -> Option<Arc<Db>> {
+        self.lock().workspaces.get(&workspace).cloned()
     }
 
     /// A long-lived read snapshot of one workspace (`None` if it does not exist here).

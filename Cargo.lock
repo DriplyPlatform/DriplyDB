@@ -980,6 +980,8 @@ name = "driply-server"
 version = "0.2.0-alpha"
 dependencies = [
  "driply-core",
+ "driply-memory",
+ "driply-search",
  "driply-storage",
  "futures-util",
  "getrandom 0.3.4",

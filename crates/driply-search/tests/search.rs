@@ -532,3 +532,36 @@ fn a_hit_found_by_its_words_names_the_chunk_that_holds_them() {
         assert_eq!(hit.chunk, None, "{label}: no chunks, no chunk");
     });
 }
+
+#[test]
+fn a_read_only_index_follows_the_database_without_writing_to_it() {
+    for (keyword, vector) in engines() {
+        let label = format!("{keyword:?}/{vector:?}");
+        let temp = Temp::new("read-only");
+        let db = temp.db();
+        let mut c = config(keyword, vector, Some(temp.index_dir()));
+        c.read_only = true;
+        // The feed must already be on: a read-only index will not turn it on.
+        assert!(SearchIndex::open(&db, c.clone()).is_err(), "{label}");
+        db.enable_change_feed(FeedRetention::default()).unwrap();
+        put(&db, &doc("a", "uniqreadonly first document", &["*"]));
+        let head = db.read().unwrap().feed_head().unwrap();
+
+        let index = SearchIndex::open(&db, c.clone()).unwrap();
+        index.sync(&db).unwrap();
+        index.flush(&db).unwrap();
+        assert_eq!(keyword_ids(&index, &db, "uniqreadonly", &Access::all()), ["a"], "{label}");
+        put(&db, &doc("b", "uniqreadonly second document", &["*"]));
+        let found = index.search(&db, &SearchRequest::keyword("uniqreadonly", 5).strict(), &Access::all()).unwrap();
+        assert_eq!(found.hits.len(), 2, "{label}");
+        assert!(!index.release(&db).unwrap(), "{label}");
+
+        // Nothing but the two documents was ever written: no meta record, no feed
+        // consumer, no files.
+        let tx = db.read().unwrap();
+        assert!(tx.get(driply_search::META_COLLECTION, "default").unwrap().is_none(), "{label}");
+        assert!(tx.feed_consumers().unwrap().is_empty(), "{label}");
+        assert_eq!(tx.feed_head().unwrap().seq, head.seq + 1, "{label}");
+        assert!(!temp.index_dir().exists() || all_bytes(&temp.index_dir()).is_empty(), "{label}");
+    }
+}

@@ -103,6 +103,27 @@ any thread, one call at a time. Only one transaction (or single write) runs at a
 time; others wait. A transaction that is not used for 60 seconds is rolled back
 (`db.transaction(idle_timeout_ms=...)` changes that).
 
+## driply-server (pilot)
+
+`driply.server.Server` talks to driply-server, for processes that share one database. It is
+pure Python and needs no native library: `pip install "driply[server]"` (grpcio and protobuf).
+
+```python
+from driply.server import Server
+
+with Server("127.0.0.1:7443", token, ca_file="ca.pem", server_name="api.driply.test") as s:
+    s.put_document("docs", "d1", "household debt rose", acl=["team"],
+                   chunks=[(0, 19, vector)], model="bge-m3")
+    hits = s.search(["docs"], text="household debt", vector=query, model="bge-m3", principals=["team"])
+    lease = s.lease_task("job-1", "agent-a", 60_000)
+    s.finish_task("job-1", "agent-a", lease.fencing_token, "completed")
+```
+
+Several operations go in one command with `execute([s.op_put(...), s.op_put_if(...)])`: all or
+nothing. Messages are built at run time from `server_api.binpb`, a copy of the server's
+protocol that a Rust test keeps current. `tests/test_server.py` runs against a real server when
+`DRIPLY_PILOT_NODE` names the built `pilot_node` example.
+
 ## Where the native library comes from
 
 The package looks for `driply_ffi.dll` / `libdriply_ffi.so` / `libdriply_ffi.dylib` in

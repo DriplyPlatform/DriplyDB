@@ -18,10 +18,34 @@ inside the team.
 | Node.js / TypeScript | package `@driply/node` (`sdk/node`) | build the addon locally, then `npm install` the folder |
 | C, C++, Go, anything with a C FFI | `driply_ffi` C library, ABI 1.2 (`crates/driply-ffi`) | `cargo build --profile ffi -p driply-ffi`; header in `crates/driply-ffi/include` |
 | An AI agent that should *read* a database | `driply-mcp`, a read-only MCP server over stdio | `cargo build --release -p driply-mcp` |
+| Several processes, or several machines, sharing one database | `driply-server` (a pilot) and the Python client `driply.server` | see "Sharing one database between processes" below |
 | A person who wants to look inside a file | `driply-studio <file>` (read-only, local browser) or the `driply` CLI | `cargo build --release -p driply-studio -p driply-cli` |
 
 All of these open the same file format. One process writes to a file at a time;
 readers in the same process run in parallel on snapshots.
+
+### Sharing one database between processes
+
+An application with an API process and separate workers cannot all open one file. Either
+one process owns the file and serves the others (the DocPipe adapter's
+`docpipe.driply_service` does this), or every process talks to `driply-server`:
+
+- **What the server does:** records, compare-and-set, transactions, streams, checkpoints,
+  tasks (create, lease, finish with fencing, reconcile), agent memories (remember, forget,
+  recall), and search: words, vectors or both, filtered by ACL principals. Reads and searches
+  are linearizable: they see every write acknowledged before them.
+- **Search on the server** keeps an in-memory index on each node, per workspace and kind of
+  query. It is built by the first search and kept in step from the workspace's change feed.
+  It never writes to the database, so the replicas stay identical. The first search of a
+  kind after a start reads every document once; at most 100 hits per search.
+- **Documents** are records in driply-search's document shape (`Document::to_value` in Rust,
+  `Server.put_document` in Python), so any client that can `Put` can index.
+- **The Python client** `driply.server.Server` is pure Python (`pip install "driply[server]"`:
+  grpcio and protobuf, no native library).
+- **Trying it:** `cargo run -p driply-server --example pilot_node -- <empty folder>` starts a
+  local group with throwaway certificates and prints its address, CA file and tokens.
+- **It is a pilot** (milestone S1): TLS 1.3, tokens, roles, audit and Raft replication are in;
+  nobody has reviewed it, and data in it may be lost on upgrade. Keep real data out of it.
 
 ### Rust
 

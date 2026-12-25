@@ -252,12 +252,13 @@ pub fn authorize(p: &Principal, need: Need<'_>) -> Result<(), &'static str> {
                 for op in ops {
                     let ok = match op {
                         Op::Checkpoint { agent, .. } => in_scope(agent),
-                        Op::TaskLease { worker, .. } => in_scope(worker),
+                        Op::TaskLease { worker, .. } | Op::TaskFinish { worker, .. } => in_scope(worker),
+                        Op::Remember { owner, .. } => in_scope(owner),
                         _ => false,
                     };
                     if !ok {
                         return Err(
-                            "an agent-scoped token may only write its agents' checkpoints and lease tasks as them",
+                            "an agent-scoped token may only write its agents' checkpoints, lease and finish tasks as them, and remember as them",
                         );
                     }
                 }

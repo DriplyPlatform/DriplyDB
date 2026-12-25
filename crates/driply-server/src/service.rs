@@ -102,6 +102,8 @@ pub struct NodeCore {
     pub network: GrpcNetwork,
     /// Where `Admin.Backup` writes. `None`: backups are refused.
     pub backup_dir: Option<std::path::PathBuf>,
+    /// This node's search indexes (crate::search).
+    pub search: crate::search::Indexes,
     sessions: Mutex<BTreeMap<String, Session>>,
 }
 
@@ -163,6 +165,27 @@ fn to_op(op: pb::Op) -> Result<Op, Status> {
         P::Checkpoint(p) => Op::Checkpoint { agent: p.agent, expected_version: p.expected_version, payload: p.payload },
         P::TaskCreate(p) => Op::TaskCreate { id: p.id, payload: p.payload },
         P::TaskLease(p) => Op::TaskLease { id: p.id, worker: p.worker, ttl_ms: p.ttl_ms, intent: p.intent },
+        P::TaskFinish(p) => Op::TaskFinish {
+            id: p.id,
+            worker: p.worker,
+            fencing_token: p.fencing_token,
+            status: p.status,
+            outcome: p.outcome,
+        },
+        P::TaskReconcile(p) => Op::TaskReconcile { id: p.id, status: p.status, outcome: p.outcome },
+        P::Remember(p) => Op::Remember {
+            memory_id: p.memory_id,
+            owner: p.owner,
+            scope: p.scope,
+            kind: p.kind,
+            content: p.content,
+            model: p.model,
+            embedding: p.embedding,
+            source_refs: p.source_refs,
+            confidence: p.confidence,
+            expires_at_ms: p.expires_at_ms,
+        },
+        P::Forget(p) => Op::Forget { memory_id: p.memory_id },
     })
 }
 
@@ -237,6 +260,7 @@ impl NodeCore {
             metrics: Metrics::default(),
             network,
             backup_dir: None,
+            search: crate::search::Indexes::default(),
             sessions: Mutex::new(BTreeMap::new()),
         }
     }
@@ -728,6 +752,65 @@ impl Driply for ClientService {
                 found: true,
             },
             None => pb::Checkpoint { agent, version: 0, payload: Vec::new(), found: false },
+        }))
+    }
+
+    async fn search(&self, request: Request<pb::SearchRequest>) -> Result<Response<pb::SearchResponse>, Status> {
+        let core = self.0.clone();
+        let p = core.check(&request, "Search", Need::Read)?;
+        let r = request.into_inner();
+        let query =
+            crate::search::Query::new(r.collections, r.text, r.vector, r.model, r.limit, r.principals, r.memories)
+                .map_err(core_err)?;
+        core.linearize().await?;
+        let Some(db) = core.sm.workspace_db(p.workspace) else {
+            return Ok(Response::new(pb::SearchResponse { hits: Vec::new() }));
+        };
+        let now = now_ms();
+        let found = tokio::task::spawn_blocking(move || core.search.search(p.workspace, db, &query, now))
+            .await
+            .map_err(|_| status("io", "the search stopped unexpectedly"))?
+            .map_err(core_err)?;
+        let hits = found
+            .into_iter()
+            .map(|f| {
+                Ok(pb::SearchHit {
+                    collection: f.collection,
+                    id: f.record.id.clone(),
+                    score: f.score,
+                    keyword_rank: f.keyword_rank.map_or(0, |r| r as u32),
+                    vector_rank: f.vector_rank.map_or(0, |r| r as u32),
+                    has_chunk: f.chunk.is_some(),
+                    chunk_index: f.chunk.map_or(0, |c| c.index),
+                    chunk_start: f.chunk.map_or(0, |c| c.start),
+                    chunk_end: f.chunk.map_or(0, |c| c.end),
+                    record: Some(record(f.record)?),
+                })
+            })
+            .collect::<Result<_, Status>>()?;
+        Ok(Response::new(pb::SearchResponse { hits }))
+    }
+
+    async fn task_get(&self, request: Request<pb::TaskGetRequest>) -> Result<Response<pb::TaskState>, Status> {
+        let core = &self.0;
+        let p = core.check(&request, "TaskGet", Need::Read)?;
+        let id = request.into_inner().id;
+        core.linearize().await?;
+        let task = core.sm.view(p.workspace, |tx| tx.task(&id)).map_err(core_err)?.flatten();
+        let Some(t) = task else {
+            return Ok(Response::new(pb::TaskState { id, ..Default::default() }));
+        };
+        Ok(Response::new(pb::TaskState {
+            id: t.id,
+            found: true,
+            version: t.version,
+            status: t.status.as_str().to_string(),
+            fencing_token: t.fencing_token,
+            owner: t.owner.unwrap_or_default(),
+            lease_expires_ms: t.lease_expires_ms,
+            payload: t.payload.encode().map_err(core_err)?,
+            intent: t.intent.encode().map_err(core_err)?,
+            outcome: t.outcome.encode().map_err(core_err)?,
         }))
     }
 

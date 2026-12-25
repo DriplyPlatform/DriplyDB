@@ -30,6 +30,7 @@ pub mod inproc;
 pub mod log_store;
 pub mod node;
 pub mod proto;
+pub mod search;
 pub mod service;
 pub mod state_machine;
 pub mod system;

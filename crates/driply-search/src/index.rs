@@ -111,6 +111,12 @@ pub struct SearchConfig {
     /// decoded content ([`crate::content_revision`]). A record the decoder refuses is
     /// left out of the index.
     pub decode: Decoder,
+    /// Never write to the database: the index only follows it. For a database whose
+    /// writes all come from elsewhere, such as a server replica whose every write is a
+    /// replicated command (a local write would make the replicas differ). The change
+    /// feed must already be on; the index is kept in memory under an identity made at
+    /// open (so it is rebuilt at every open), and it registers no feed consumer.
+    pub read_only: bool,
 }
 
 /// See [`SearchConfig::decode`].
@@ -140,6 +146,7 @@ impl SearchConfig {
             owner_only: true,
             verify_on_open: true,
             decode: Document::from_value,
+            read_only: false,
         }
     }
 
@@ -498,6 +505,19 @@ impl SearchIndex {
         if config.keyword == KeywordEngine::None && config.vector.is_none() {
             return Err(Error::invalid("a search index needs a keyword index, a vector index, or both"));
         }
+        if config.read_only {
+            if !db.read()?.feed_enabled()? {
+                return Err(Error::invalid("a read-only search index needs the database's change feed on"));
+            }
+            let database = db
+                .read()?
+                .database_id()?
+                .ok_or_else(|| Error::corrupt("the change feed is on but the database has no id"))?;
+            let mut id = [0u8; 16];
+            getrandom::fill(&mut id).map_err(|e| Error::Io(format!("operating system random source failed: {e}")))?;
+            let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
+            return Ok((Storage::Memory, format!("{id}|{database}|{}", config.fingerprint()), database));
+        }
         let database = feed_ready(db, config)?;
         drain_outbox(db)?;
         let (id, key) = meta_record(db, &config.name)?;
@@ -772,7 +792,7 @@ impl SearchIndex {
     /// Tell the change feed how far this index has durably got, so it keeps the commits
     /// the index would need after a restart (and may trim the rest).
     fn acknowledge(&self, db: &Db, state: &mut SyncState) -> Result<()> {
-        if !self.config.feed_consumer {
+        if !self.config.feed_consumer || self.config.read_only {
             return Ok(());
         }
         let positions: Option<Vec<FeedPosition>> =
@@ -812,6 +832,9 @@ impl SearchIndex {
     pub fn release(&self, db: &Db) -> Result<bool> {
         let mut state = self.sync.lock().map_err(poisoned)?;
         state.acked = None;
+        if self.config.read_only {
+            return Ok(false);
+        }
         let name = self.config.consumer_name();
         db.update(|tx| tx.feed_unregister(&name))
     }
