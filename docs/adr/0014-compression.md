@@ -184,7 +184,7 @@ automatic (owner question 9).
 
 ## Measurements
 
-See `docs/bench/compression-1m.md`. Work in progress: the redb footprint investigation (above) and quantized-vector recall are complete; of the 1M-record runs only redb + zstd 3 finished (logical bytes per record 1,160 to 735, 37% smaller; file size unchanged until compaction); the plain baseline, dictionary and encrypted runs were stopped when the shared disk filled and still have to be run on an idle machine. int8 vectors keep 97.6 to 97.8% recall@10 at a quarter of the memory; binary alone 37 to 44%; binary with int8 re-ranking of 10 x k matches int8 (synthetic vectors only).
+See `docs/bench/compression-1m.md`. 1M x 1 KiB text documents on redb (25 December 2026, one run each): zstd 3 stores 39% fewer bytes per record and zstd with a trained dictionary 63% fewer; the file stays at 2.28 GB with zstd alone (it does not cross a redb growth step) and halves to 1.14 GB with the dictionary. Load rate is unchanged by compression, reads and scans are faster, and encryption costs about a quarter of the load rate. SQLite, LMDB, repetitions and the footprint after compaction are still to do. int8 vectors keep 97.6 to 97.8% recall@10 at a quarter of the memory; binary alone 37 to 44%; binary with int8 re-ranking of 10 x k matches int8 (synthetic vectors only).
 
 ## Tests
 

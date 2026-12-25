@@ -1,10 +1,10 @@
 # Compression (ADR 0014): footprint, read and write cost, quantized vectors
 
-Measured 17 December 2026 on the `claude/compression-drip014-8dc430` branch, one Windows 11 workstation
+Section 2 was measured on 25 December 2026 on an otherwise idle machine (see there). Sections 1 and 3 were measured 17 December 2026 on the `claude/compression-drip014-8dc430` branch, one Windows 11 workstation
 (x86-64, 12 logical CPUs, NVMe), release builds. **The machine was saturated the whole time** (five sessions
 building and benchmarking at once, CPU at 100%): the same 1M-record load that took 111 s for 128-byte values on an
 idle machine (`1m-128b.txt`) took 90 minutes here. Footprint and recall numbers do not depend on load; **every
-time and rate below is pessimistic and noisy**, and runs that overlapped are marked. One run each.
+time and rate in those sections is pessimistic and noisy**, and runs that overlapped are marked. One run each.
 
 ## 1. Where a redb file's space goes
 
@@ -32,26 +32,39 @@ but less than real English; real text usually compresses better). zstd level 3. 
 dictionary is trained on the first 10,000 records once they are loaded, set, and those records rewritten; that
 time is reported separately and left out of the load rate.
 
-**Incomplete (work in progress).** Only one 1M run finished: redb with zstd level 3, no dictionary
-(`compression-1m-1kib-zstd-redb.txt`). The plain baseline, the dictionary run and the encrypted runs were stopped
-on 18 December 2026 when the shared disk ran out of space, and the finished run spanned a machine suspend (78,445 s
-elapsed), so **its times and rates are not usable**. What it does show:
+**Results, 25 December 2026** (redb only, one run each, the same workstation running nothing else, on battery).
+The laptop went into standby during two runs; both were rerun. The dictionary rerun was hit again after its load
+had finished, so only its sizes and its load rate are shown. Files: `compression-1m-1kib-{plain,zstd,zstd-dict,plain-enc,zstd-enc}-redb.{txt,json}`.
 
-| redb, 1M x ~1 KiB text documents, zstd 3 | per record |
-|---|---:|
-| value bytes before compression | 1,160 |
-| logical bytes stored (key + envelope + compressed value) | 735 |
-| records stored compressed | 100% |
-| file size | 2,282 (2.28 GB, file / logical 3.1) |
+| redb, 1M x ~1 KiB text documents | plain | zstd 3 | zstd 3 + dictionary | encrypted | zstd 3 + encrypted |
+|---|---:|---:|---:|---:|---:|
+| logical bytes stored per record | 1,199 | 735 (-39%) | **448 (-63%)** | 1,199 | 735 |
+| file size per record | 2,282 | 2,282 | **1,141** | 2,282 | 2,282 |
+| file size, 1M records | 2.28 GB | 2.28 GB | **1.14 GB** | 2.28 GB | 2.28 GB |
+| bytes written to disk per record, load | 13.6 KB | 11.4 KB | 9.8 KB | 13.6 KB | 11.4 KB |
+| load, 1,000 per commit (records/s) | 5,740 | 6,172 | 4,902 | 4,221 | 4,459 |
+| dictionary: train + rewrite 10,000 records | | | 2.2 s | | |
+| write, 1 per commit (records/s) | 295 | 658 | (spoiled) | 305 | 298 |
+| agent step p50 (ms) | 3.0 | 4.5 | (spoiled) | 3.3 | 1.7 |
+| point read, uniform, 1 thread (ops/s) | 5,447 | 7,029 | (spoiled) | 6,061 | 31,149 |
+| point read, uniform, 32 threads (ops/s) | 9,732 | 20,169 | (spoiled) | 14,073 | 36,081 |
+| range scan, per record p50 (µs) | 45 | 19 | (spoiled) | 42 | 16 |
 
-- Compression cut the logical bytes per record by **37%** (1,160 B of value to about 690 B, plus the key).
-- **The file did not shrink**: 2,281,705,472 bytes, exactly the size of the uncompressed redb file in the plain run (whose
-  other results were lost when it was stopped). redb grows the file in large regions (finding 3 above), so at this size a 37% smaller
-  payload still lands in the same region step. Footprint gains from compression show on disk only together with
-  `Db::compact` (or past the next growth step); the smoke run at 20,000 records with a dictionary went from 1,160
-  to 446 logical bytes per record (62% smaller).
-- To finish: rerun plain, `--compress`, `--compress --compress-dict` on redb, SQLite and LMDB, and the two
-  `--encrypt` runs on redb, on an idle machine, and add `Db::compact` before measuring the footprint.
+- **Compression cuts what is stored by 39%, and by 63% with a dictionary** trained on the first 10,000 records
+  (training and rewriting them took 2.2 s).
+- **The file shrinks only when it crosses one of redb's growth steps.** zstd alone stays at exactly 2,281,705,472
+  bytes, the plain file's size; the dictionary run halves it to 1.14 GB. To get the space back otherwise, run
+  `Db::compact` after a large load; this bench does not measure the file after compacting.
+- **Compression costs no write speed** at 1,000 records per commit (6,172 against 5,740 records/s) and writes
+  about 16% fewer bytes to disk per record (28% with the dictionary).
+- **Reads and scans get faster with compression,** because there are fewer pages to read: range scans took less
+  than half the time per record, and 32-thread reads about twice the rate. The 31,149 reads/s of the zstd +
+  encrypted run is far above the others and probably the file cache, not the format; one run each, so treat
+  read rates as rough.
+- **Encryption costs about a quarter of the load rate** (4,221 against 5,740 records/s plain) and leaves sizes
+  unchanged; encrypted reads were not slower here.
+- Still to do: SQLite and LMDB with the same flags, three repetitions on mains power, the dictionary run's read
+  and write times, and the footprint after `Db::compact`.
 
 ## 3. Quantized vectors (driply-search)
 
