@@ -301,6 +301,7 @@ fn known_key() -> (DbKey, [u8; 32], String) {
     (DbKey::from_bytes(&bytes).unwrap(), bytes, hex)
 }
 
+#[cfg(windows)]
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
