@@ -72,6 +72,9 @@ pub struct NodeConfig {
     pub accept_pilot_data_loss: bool,
 }
 
+/// How often a node catches its warm search indexes up.
+const SEARCH_WARM_EVERY: Duration = Duration::from_secs(1);
+
 /// The three listeners, bound by the caller (so tests can bind port 0 and learn the port).
 pub struct Listeners {
     pub public: TcpListener,
@@ -222,6 +225,27 @@ impl Node {
                 let head = anchor_core.audit.head().ok().flatten();
                 if head.is_some() && head != last && anchor_core.anchor_now().await.is_ok() {
                     last = head;
+                }
+            }
+        }));
+
+        // Keep the search indexes of every recorded kind built and caught up, on every
+        // node, so a node that becomes leader answers its first search without building
+        // an index from every record (crate::search). Runs at start, then every second.
+        let warm_core = core.clone();
+        let mut rx = stopped.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let c = warm_core.clone();
+                let warming = tokio::task::spawn_blocking(move || c.warm_search());
+                tokio::select! {
+                    // A stop does not wait for a build in progress; it finishes on its own.
+                    _ = rx.wait_for(|s| *s) => break,
+                    _ = warming => {}
+                }
+                tokio::select! {
+                    _ = rx.wait_for(|s| *s) => break,
+                    _ = tokio::time::sleep(SEARCH_WARM_EVERY) => {}
                 }
             }
         }));

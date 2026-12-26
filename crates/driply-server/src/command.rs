@@ -183,6 +183,12 @@ pub enum Op {
     Forget {
         memory_id: String,
     },
+    /// Record a kind of search index the workspace uses (`crate::search::Kind` as JSON),
+    /// so every replica keeps one warm. Proposed by the server itself, never by a client:
+    /// the client protocol has no such operation.
+    SearchKind {
+        kind: String,
+    },
 
     // --- system operations: only on SYSTEM_WORKSPACE ---
     /// Record a new API token. Carries the keyed hash of the secret, never the secret.
@@ -213,7 +219,53 @@ pub enum Op {
     },
 }
 
+impl Command {
+    /// An upper bound of this command's size in the log, without encoding it: the pilot
+    /// log is JSON, where a byte can take 4 characters ("255,"), a string byte 6 (an
+    /// escape) and an f32 16. Used to keep every entry small enough to replicate.
+    pub fn logged_bytes_bound(&self) -> usize {
+        let reads = serde_json::to_vec(&self.reads).map_or(usize::MAX / 2, |v| v.len());
+        let ops: usize = self.ops.iter().map(Op::logged_bytes_bound).fold(0, usize::saturating_add);
+        (1024 + 6 * (self.command_id.len() + self.principal.len())).saturating_add(reads).saturating_add(ops)
+    }
+}
+
 impl Op {
+    fn logged_bytes_bound(&self) -> usize {
+        let s = |x: &String| 6 * x.len();
+        let b = |x: &Vec<u8>| 4 * x.len();
+        64 + match self {
+            Op::Put { collection, id, value } | Op::PutIf { collection, id, value, .. } => {
+                s(collection) + s(id) + b(value)
+            }
+            Op::Delete { collection, id } => s(collection) + s(id),
+            Op::Append { stream, event_id, payload } => s(stream) + s(event_id) + b(payload),
+            Op::Checkpoint { agent, payload, .. } => s(agent) + b(payload),
+            Op::TaskCreate { id, payload } => s(id) + b(payload),
+            Op::TaskLease { id, worker, intent, .. } => s(id) + s(worker) + b(intent),
+            Op::TaskFinish { id, worker, status, outcome, .. } => s(id) + s(worker) + s(status) + b(outcome),
+            Op::TaskReconcile { id, status, outcome } => s(id) + s(status) + b(outcome),
+            Op::Remember { memory_id, owner, scope, kind, content, model, embedding, source_refs, .. } => {
+                s(memory_id)
+                    + s(owner)
+                    + s(scope)
+                    + s(kind)
+                    + s(content)
+                    + s(model)
+                    + 16 * embedding.len()
+                    + source_refs.iter().map(|r| s(r) + 3).sum::<usize>()
+            }
+            Op::Forget { memory_id } => s(memory_id),
+            Op::SearchKind { kind } => s(kind),
+            Op::TokenIssue { token_id, agents, secret_hash, .. } => {
+                s(token_id) + s(secret_hash) + agents.iter().map(|a| s(a) + 3).sum::<usize>()
+            }
+            Op::TokenRevoke { token_id } => s(token_id),
+            Op::AuditAnchor { hash, .. } => s(hash),
+            Op::AuditNote { action, target } => s(action) + s(target),
+        }
+    }
+
     /// Whether this operation belongs to the system workspace.
     pub fn is_system(&self) -> bool {
         matches!(self, Op::TokenIssue { .. } | Op::TokenRevoke { .. } | Op::AuditAnchor { .. } | Op::AuditNote { .. })

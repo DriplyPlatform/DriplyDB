@@ -298,6 +298,20 @@ impl NodeCore {
 
     /// Propose a command and wait for its result.
     pub async fn propose(&self, cmd: Command) -> Result<CommandResult, Status> {
+        // Every log entry must fit in one replication message (transport::fit_append
+        // splits batches, not entries). The log encodes values as JSON, about four bytes
+        // per byte of a vector, so this is checked on the encoded command.
+        let size = cmd.logged_bytes_bound();
+        if size > crate::transport::MAX_ENTRY_BYTES {
+            self.metrics.limit_hits.fetch_add(1, Ordering::Relaxed);
+            return Err(status(
+                "quota_exhausted",
+                format!(
+                    "the command is too large to replicate (up to {size} bytes as logged, at most {}); split it into smaller commands",
+                    crate::transport::MAX_ENTRY_BYTES
+                ),
+            ));
+        }
         self.metrics.commands_proposed.fetch_add(1, Ordering::Relaxed);
         match self.raft.client_write(cmd).await {
             Ok(resp) => {
@@ -430,6 +444,33 @@ impl NodeCore {
     }
 
     /// Hand the head of this node's audit chain to the replicated chain.
+    /// Record a search kind in `workspace` (an internal command, see [`crate::search`]).
+    pub async fn record_search_kind(&self, workspace: u64, kind: &crate::search::Kind) -> Result<(), Status> {
+        let json = serde_json::to_string(kind).map_err(|_| status("internal", "a search kind did not encode"))?;
+        let now = now_ms();
+        let cmd = Command {
+            version: COMMAND_VERSION,
+            workspace,
+            epoch: 1,
+            command_id: format!("search-kind-{}", kind.id()),
+            issued_ms: now,
+            now_ms: now,
+            principal: "search".to_string(),
+            reads: Vec::new(),
+            ops: vec![Op::SearchKind { kind: json }],
+        };
+        match self.propose(cmd).await? {
+            CommandResult::Rejected { code, message } => Err(status(&code, message)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Build and catch up this node's indexes of every search kind its workspaces
+    /// record. Blocking; run about once a second on every node, followers included.
+    pub fn warm_search(&self) -> usize {
+        self.sm.client_workspaces().iter().map(|(w, db)| self.search.warm(*w, db).unwrap_or(0)).sum()
+    }
+
     pub async fn anchor_now(&self) -> Result<(), Status> {
         let Some((seq, hash)) = self.audit.head().map_err(|e| status("io", e))? else { return Ok(()) };
         match self
@@ -775,10 +816,23 @@ impl Driply for ClientService {
             return Ok(Response::new(pb::SearchResponse { hits: Vec::new(), more: false }));
         };
         let now = now_ms();
-        let (found, more) = tokio::task::spawn_blocking(move || core.search.search(p.workspace, db, &query, now))
-            .await
-            .map_err(|_| status("io", "the search stopped unexpectedly"))?
-            .map_err(core_err)?;
+        let searcher = core.clone();
+        let check = db.clone();
+        let (found, more, built) =
+            tokio::task::spawn_blocking(move || searcher.search.search(p.workspace, db, &query, now))
+                .await
+                .map_err(|_| status("io", "the search stopped unexpectedly"))?
+                .map_err(core_err)?;
+        if let Some(kind) = built {
+            // A kind this node had to build: record it, so every replica keeps it warm.
+            // In the background; a failure is retried by the next search that builds it.
+            if !crate::search::is_recorded(&check, &kind).unwrap_or(true) {
+                let workspace = p.workspace;
+                tokio::spawn(async move {
+                    let _ = core.record_search_kind(workspace, &kind).await;
+                });
+            }
+        }
         let hits = found
             .into_iter()
             .map(|f| {

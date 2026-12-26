@@ -1,9 +1,16 @@
 //! Search on a server node.
 //!
-//! Each node keeps its own search indexes, in memory, one per workspace and kind of
-//! query (which collections, documents or memories, which embedding model). An index is
-//! built on the first search that needs it and is then kept in step with the workspace's
-//! database through its change feed, caught up before every search (strict).
+//! Each node keeps its own search indexes, in memory, one per workspace and [`Kind`] of
+//! search (documents or memories, which collections, words, which embedding model). An
+//! index with words and vectors also answers searches by words alone or a vector alone
+//! on the same collections. Indexes follow the workspace's database through its change
+//! feed and are caught up before every search (strict).
+//!
+//! Warm indexes: the first time the leader builds a kind, it records the kind in the
+//! workspace ([`KINDS`], a replicated record, so every replica knows it). Every node,
+//! followers included, builds the recorded kinds when it starts and keeps them caught up
+//! ([`Indexes::warm`], about once a second). A node that becomes leader is then ready,
+//! instead of building an index from every record on its first search.
 //!
 //! The indexes are read-only followers ([`SearchConfig::read_only`]): they never write to
 //! the workspace database. Every write to a replica is a replicated command, so a local
@@ -18,9 +25,15 @@ use driply_core::{Error, Result};
 use driply_search::{
     Access, ChunkRef, KeywordEngine, SearchConfig, SearchIndex, SearchRequest, VectorConfig, VectorEngine,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+/// The collection recording a workspace's search kinds (written only by the server).
+pub const KINDS: &str = "_kinds";
+/// Search kinds a workspace may record.
+pub const MAX_KINDS: usize = 32;
 
 /// Indexes a node keeps at once. The least recently used goes when another is needed.
 pub const MAX_INDEXES: usize = 32;
@@ -106,22 +119,76 @@ impl Query {
         })
     }
 
-    /// Which index answers this query: queries with the same key share one.
-    fn key(&self) -> String {
+    /// The kind of index this query needs.
+    pub fn kind(&self) -> Kind {
         let dims = self.vector.as_ref().map_or(0, Vec::len);
-        let model = if dims > 0 { self.model.as_str() } else { "" };
-        let words = if self.text.is_some() { "words" } else { "" };
+        Kind {
+            memories: self.memories,
+            collections: self.collections.clone(),
+            words: self.text.is_some(),
+            model: if dims > 0 { self.model.clone() } else { String::new() },
+            dims,
+        }
+    }
+}
+
+/// A kind of search index: what it holds. Searches of one kind share an index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kind {
+    pub memories: bool,
+    /// Sorted, without duplicates.
+    pub collections: Vec<String>,
+    pub words: bool,
+    /// Empty when `dims` is 0 (no vectors).
+    pub model: String,
+    pub dims: usize,
+}
+
+impl Kind {
+    fn key(&self) -> String {
+        let words = if self.words { "words" } else { "" };
         let kind = if self.memories { "memories" } else { "documents" };
-        format!("{kind}|{}|{words}|{model}|{dims}", self.collections.join(","))
+        format!("{kind}|{}|{words}|{}|{}", self.collections.join(","), self.model, self.dims)
+    }
+
+    /// The record ID of this kind in [`KINDS`]: a hash of what it holds.
+    pub fn id(&self) -> String {
+        // FNV-1a, 64 bits: stable across builds and platforms.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in self.key().bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        format!("{h:016x}")
+    }
+
+    /// Whether an index of this kind can answer searches of `other`: the same documents,
+    /// with words if `other` needs them, and the same vectors if `other` needs them.
+    pub fn covers(&self, other: &Kind) -> bool {
+        self.memories == other.memories
+            && self.collections == other.collections
+            && (self.words || !other.words)
+            && (other.dims == 0 || (self.dims == other.dims && self.model == other.model))
+    }
+
+    /// Checked, when read back from the database.
+    pub fn valid(&self) -> bool {
+        let names = self.collections.len() <= MAX_COLLECTIONS
+            && !self.collections.is_empty()
+            && self.collections.windows(2).all(|w| w[0] < w[1]);
+        let memory = !self.memories || self.collections == [driply_memory::COLLECTION];
+        let user = self.memories || self.collections.iter().all(|c| !c.starts_with('_'));
+        let vectors = (self.dims == 0) == self.model.is_empty() && self.dims <= MAX_DIMENSIONS;
+        names && memory && user && vectors && (self.words || self.dims > 0)
     }
 
     fn config(&self) -> SearchConfig {
         let mut config = SearchConfig::new(self.collections.clone());
-        config.keyword = if self.text.is_some() { KeywordEngine::Basic } else { KeywordEngine::None };
-        config.vector = self.vector.as_ref().map(|v| VectorConfig {
+        config.keyword = if self.words { KeywordEngine::Basic } else { KeywordEngine::None };
+        config.vector = (self.dims > 0).then(|| VectorConfig {
             engine: VectorEngine::Exact,
             model: self.model.clone(),
-            dimensions: v.len(),
+            dimensions: self.dims,
         });
         if self.memories {
             config.name = "memory".to_string();
@@ -147,6 +214,7 @@ pub struct Found {
 }
 
 struct Entry {
+    kind: Kind,
     /// The database the index follows. A replica that installs a snapshot opens another
     /// one; the index is then rebuilt.
     db: Arc<Db>,
@@ -163,10 +231,17 @@ pub struct Indexes {
 impl Indexes {
     /// Run `query` against workspace `workspace`, whose database on this replica is `db`.
     /// Blocking: the first search of a kind builds its index from every record.
-    /// Returns the page and whether another may follow.
-    pub fn search(&self, workspace: u64, db: Arc<Db>, query: &Query, now_ms: u64) -> Result<(Vec<Found>, bool)> {
+    /// Returns the page, whether another may follow, and the kind of a new index this
+    /// search had to build (for the leader to record, see [`Indexes::warm`]).
+    pub fn search(
+        &self,
+        workspace: u64,
+        db: Arc<Db>,
+        query: &Query,
+        now_ms: u64,
+    ) -> Result<(Vec<Found>, bool, Option<Kind>)> {
         let depth = query.offset + query.limit;
-        let index = self.index(workspace, &db, query)?;
+        let (index, built) = self.index(workspace, &db, &query.kind())?;
         let mut request = SearchRequest {
             text: query.text.clone(),
             vector: query.vector.clone(),
@@ -200,7 +275,7 @@ impl Indexes {
             });
         }
         let more = seen > depth && depth < MAX_DEPTH;
-        Ok((out, more))
+        Ok((out, more, built.then(|| query.kind())))
     }
 
     /// Indexes this node holds now.
@@ -212,14 +287,36 @@ impl Indexes {
         self.len() == 0
     }
 
-    fn index(&self, workspace: u64, db: &Arc<Db>, query: &Query) -> Result<Arc<SearchIndex>> {
-        let key = (workspace, query.key());
+    /// Build (if needed) and catch up the index of every kind `workspace` records, on
+    /// this replica's database `db`. Blocking. Kinds that cannot be read are skipped.
+    pub fn warm(&self, workspace: u64, db: &Arc<Db>) -> Result<usize> {
+        let mut warmed = 0;
+        for kind in recorded_kinds(db)? {
+            let (index, _) = self.index(workspace, db, &kind)?;
+            index.sync(db)?;
+            warmed += 1;
+        }
+        Ok(warmed)
+    }
+
+    /// The index for `kind`: one of that kind, or one that covers it, else a new one.
+    /// The flag says whether it was built now.
+    fn index(&self, workspace: u64, db: &Arc<Db>, kind: &Kind) -> Result<(Arc<SearchIndex>, bool)> {
+        let key = (workspace, kind.key());
         let mut map = self.map.lock().map_err(|_| Error::Io("the search index table was poisoned".into()))?;
         if let Some(entry) = map.get_mut(&key) {
             if Arc::ptr_eq(&entry.db, db) {
                 entry.last_used = Instant::now();
-                return Ok(entry.index.clone());
+                return Ok((entry.index.clone(), false));
             }
+        }
+        let covering = map
+            .iter_mut()
+            .filter(|((w, _), e)| *w == workspace && Arc::ptr_eq(&e.db, db) && e.kind.covers(kind))
+            .min_by_key(|(_, e)| (e.kind.words, e.kind.dims));
+        if let Some((_, entry)) = covering {
+            entry.last_used = Instant::now();
+            return Ok((entry.index.clone(), false));
         }
         if !map.contains_key(&key) && map.len() >= MAX_INDEXES {
             if let Some(oldest) = map.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| k.clone()) {
@@ -227,10 +324,28 @@ impl Indexes {
             }
         }
         // Opening reads the database only; the first strict search fills the index.
-        let index = Arc::new(SearchIndex::open(db, query.config())?);
-        map.insert(key, Entry { db: db.clone(), index: index.clone(), last_used: Instant::now() });
-        Ok(index)
+        let index = Arc::new(SearchIndex::open(db, kind.config())?);
+        map.insert(key, Entry { kind: kind.clone(), db: db.clone(), index: index.clone(), last_used: Instant::now() });
+        Ok((index, true))
     }
+}
+
+/// The search kinds recorded in a workspace's database.
+pub fn recorded_kinds(db: &Db) -> Result<Vec<Kind>> {
+    let tx = db.read()?;
+    let rows = tx.scan(KINDS, None, MAX_KINDS)?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| match r.value {
+            Value::Str(json) => serde_json::from_str::<Kind>(&json).ok().filter(Kind::valid),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Whether `kind`, or a kind that covers it, is recorded in the workspace already.
+pub fn is_recorded(db: &Db, kind: &Kind) -> Result<bool> {
+    Ok(recorded_kinds(db)?.iter().any(|k| k.covers(kind)))
 }
 
 fn expired(value: &Value, now_ms: u64) -> bool {

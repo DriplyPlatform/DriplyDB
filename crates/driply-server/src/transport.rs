@@ -37,6 +37,12 @@ use tonic::{Request, Response, Status, Streaming};
 
 /// Largest gRPC message accepted or sent on any listener.
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Largest log entry, encoded: a command bigger than this is refused when it is proposed,
+/// so that every entry fits in one AppendEntries message with room to spare.
+pub const MAX_ENTRY_BYTES: usize = 6 * 1024 * 1024;
+/// What one AppendEntries may carry (its entries, encoded). Below MAX_MESSAGE_BYTES for
+/// the request's own fields and the message framing.
+const APPEND_BUDGET: usize = MAX_MESSAGE_BYTES - 512 * 1024;
 /// Snapshot stream chunk size.
 const CHUNK: usize = 1024 * 1024;
 /// Largest snapshot a node accepts from a peer. PILOT VALUE; S2 sets it from measured data.
@@ -147,6 +153,34 @@ pub struct GrpcConnection {
     client: Option<RaftClient<Channel>>,
 }
 
+/// The longest prefix of `rpc`'s entries whose encoding fits [`APPEND_BUDGET`], at least
+/// one entry. The leader's commit index sent with it is capped at the last entry sent.
+pub(crate) fn fit_append(mut rpc: AppendEntriesRequest<TypeConfig>) -> AppendEntriesRequest<TypeConfig> {
+    let mut used = 0usize;
+    let mut keep = 0usize;
+    for entry in &rpc.entries {
+        // An upper bound, not the encoding: encoding every entry twice would hold up
+        // this task (and the heartbeats beside it) on large batches.
+        let size = match &entry.payload {
+            openraft::EntryPayload::Normal(cmd) => cmd.logged_bytes_bound().saturating_add(256),
+            _ => 64 * 1024,
+        };
+        if keep > 0 && used.saturating_add(size) > APPEND_BUDGET {
+            break;
+        }
+        used = used.saturating_add(size);
+        keep += 1;
+    }
+    if keep < rpc.entries.len() {
+        rpc.entries.truncate(keep);
+        let last = rpc.entries.last().map(|e| e.log_id);
+        if rpc.leader_commit > last {
+            rpc.leader_commit = last;
+        }
+    }
+    rpc
+}
+
 /// The wire form of OpenRaft's `AppendResult`, which deliberately has no serde: the
 /// transport owns its encoding. The conflict hint is not carried (OpenRaft then probes
 /// back one entry at a time, as its docs describe for transports without hints).
@@ -210,6 +244,21 @@ impl GrpcConnection {
         Fut: Future<Output = Result<Response<RaftMessage>, Status>>,
     {
         let json = serde_json::to_vec(req).map_err(|e| RPCError::Unreachable(unreachable(e)))?;
+        self.call_json(json, option, f).await
+    }
+
+    /// [`GrpcConnection::call`] with the request already encoded.
+    async fn call_json<Resp, F, Fut>(
+        &self,
+        json: Vec<u8>,
+        option: &RPCOption,
+        f: F,
+    ) -> Result<Resp, RPCError<TypeConfig>>
+    where
+        Resp: serde::de::DeserializeOwned,
+        F: FnOnce(RaftClient<Channel>, Request<RaftMessage>) -> Fut,
+        Fut: Future<Output = Result<Response<RaftMessage>, Status>>,
+    {
         let mut request = Request::new(RaftMessage { from: self.me, json });
         request.set_timeout(option.hard_ttl());
         let response = tokio::time::timeout(option.hard_ttl(), f(self.client()?, request))
@@ -228,7 +277,22 @@ impl RaftNetworkV2<TypeConfig> for GrpcConnection {
         rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
-        let wire: WireAppend = self.call(&rpc, &option, |mut c, r| async move { c.append_entries(r).await }).await?;
+        // A lagging follower is sent many entries at once. Send only as many as fit in
+        // one message: the follower then answers with the last entry it took, and
+        // OpenRaft sends the rest next (a partial acknowledgement).
+        let rpc = fit_append(rpc);
+        // Encoding megabytes of entries takes a while: off the async threads, so this
+        // node's heartbeats to its other followers are not held up behind it.
+        let json = if rpc.entries.is_empty() {
+            serde_json::to_vec(&rpc)
+        } else {
+            tokio::task::spawn_blocking(move || serde_json::to_vec(&rpc))
+                .await
+                .map_err(|e| RPCError::Unreachable(unreachable(e)))?
+        }
+        .map_err(|e| RPCError::Unreachable(unreachable(e)))?;
+        let wire: WireAppend =
+            self.call_json(json, &option, |mut c, r| async move { c.append_entries(r).await }).await?;
         Ok(wire.into())
     }
 
@@ -382,7 +446,13 @@ impl RaftRpc for RaftService {
     async fn append_entries(&self, request: Request<RaftMessage>) -> Result<Response<RaftMessage>, Status> {
         let from = request.get_ref().from;
         self.check_sender(&request, from)?;
-        let rpc: AppendEntriesRequest<TypeConfig> = decode(&request.get_ref().json)?;
+        let json = request.into_inner().json;
+        // Like encoding on the sender: a large batch is decoded off the async threads.
+        let rpc: AppendEntriesRequest<TypeConfig> = if json.len() > 64 * 1024 {
+            tokio::task::spawn_blocking(move || decode(&json)).await.map_err(fatal)??
+        } else {
+            decode(&json)?
+        };
         if rpc.vote.leader_id.node_id != from {
             return Err(Status::permission_denied("unauthorized: append from a node that is not its leader"));
         }
@@ -483,5 +553,87 @@ impl RaftRpc for RaftService {
         }
         self.anchors.propose_anchor(node, seq, hash).await?;
         encode(self.me, &true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Command, Op};
+    use openraft::EntryPayload;
+
+    fn log_id(index: u64) -> crate::LogId {
+        serde_json::from_str(&format!(r#"{{"leader_id":{{"term":1,"node_id":1}},"index":{index}}}"#)).unwrap()
+    }
+
+    /// An entry whose command holds `bytes` bytes of value.
+    fn entry(index: u64, bytes: usize) -> openraft::alias::EntryOf<TypeConfig> {
+        let op = Op::Put { collection: "c".into(), id: format!("{index}"), value: vec![7; bytes] };
+        openraft::impls::Entry {
+            log_id: log_id(index),
+            payload: EntryPayload::Normal(Command::batch(1, format!("cmd-{index}"), 1, vec![op])),
+        }
+    }
+
+    fn request(entries: Vec<openraft::alias::EntryOf<TypeConfig>>, commit: u64) -> AppendEntriesRequest<TypeConfig> {
+        AppendEntriesRequest {
+            vote: openraft::impls::Vote::new_committed(1, 1),
+            prev_log_id: Some(log_id(0)),
+            entries,
+            leader_commit: Some(log_id(commit)),
+        }
+    }
+
+    #[test]
+    fn a_batch_too_big_for_one_message_is_cut_to_what_fits() {
+        // 30 entries of 300 KB of value: about 36 MB as logged, far over one message.
+        let rpc = fit_append(request((1..=30).map(|i| entry(i, 300 * 1024)).collect(), 30));
+        let kept = rpc.entries.len();
+        assert!((1..30).contains(&kept), "kept {kept}");
+        let bound: usize = rpc
+            .entries
+            .iter()
+            .map(|e| match &e.payload {
+                EntryPayload::Normal(c) => c.logged_bytes_bound(),
+                _ => 0,
+            })
+            .sum();
+        assert!(bound <= APPEND_BUDGET, "{bound}");
+        // Every entry sent is encoded within the bound, and the whole fits a message.
+        assert!(serde_json::to_vec(&rpc).unwrap().len() < MAX_MESSAGE_BYTES);
+        // The follower is not told to commit beyond what it was sent.
+        assert_eq!(rpc.leader_commit, Some(log_id(kept as u64)));
+
+        // A batch that fits is sent whole, its commit index unchanged.
+        let small = fit_append(request((1..=30).map(|i| entry(i, 1024)).collect(), 25));
+        assert_eq!((small.entries.len(), small.leader_commit), (30, Some(log_id(25))));
+        // One entry is always sent, even alone over the budget (propose refuses such).
+        let one = fit_append(request(vec![entry(1, 3 * 1024 * 1024)], 1));
+        assert_eq!(one.entries.len(), 1);
+    }
+
+    #[test]
+    fn the_size_bound_is_never_below_the_encoding() {
+        let cmd = Command::batch(
+            1,
+            "c-1",
+            1,
+            vec![
+                Op::Put { collection: "docs".into(), id: "é\"x".into(), value: vec![255; 5000] },
+                Op::Remember {
+                    memory_id: "m".into(),
+                    owner: "a".into(),
+                    scope: "s".into(),
+                    kind: "semantic".into(),
+                    content: "line\nbreak \u{1}".into(),
+                    model: "m".into(),
+                    embedding: vec![-1.234_567_9e-12; 64],
+                    source_refs: vec!["r".into()],
+                    confidence: 0.5,
+                    expires_at_ms: u64::MAX,
+                },
+            ],
+        );
+        assert!(cmd.logged_bytes_bound() >= serde_json::to_vec(&cmd).unwrap().len());
     }
 }

@@ -35,9 +35,18 @@ one process owns the file and serves the others (the DocPipe adapter's
   recall), and search: words, vectors or both, filtered by ACL principals. Reads and searches
   are linearizable: they see every write acknowledged before them.
 - **Search on the server** keeps an in-memory index on each node, per workspace and kind of
-  query. It is built by the first search and kept in step from the workspace's change feed.
-  It never writes to the database, so the replicas stay identical. The first search of a
-  kind after a start reads every document once; at most 100 hits per call, and further pages with `offset` (or `search_all` in Python) down to 1,000.
+  search (which collections, words, which vector model). An index with words and vectors
+  also answers searches by words or by a vector alone. The first search of a kind records
+  it in the workspace; from then on every node, followers included, builds that index when
+  it starts and keeps it caught up from the change feed, so a new leader answers at once.
+  Indexes never write to the database (the kind record is a replicated write), so the
+  replicas stay identical. A node that starts builds its indexes from every document:
+  about 16 s at 100,000 chunks of 1,024 dimensions. At most 100 hits per call, and further
+  pages with `offset` (or `search_all` in Python) down to 1,000.
+- **Command size:** a command must log as at most 6 MiB, so it can be replicated in one
+  message. The pilot log is JSON, about four bytes per byte of value: about 1.5 MB of
+  values per command. Larger loads go in several commands (100 documents of 1,024
+  dimensions take about 0.5 MB).
 - **Documents** are records in driply-search's document shape (`Document::to_value` in Rust,
   `Server.put_document` in Python), so any client that can `Put` can index.
 - **The Python client** `driply.server.Server` is pure Python (`pip install "driply[server]"`:

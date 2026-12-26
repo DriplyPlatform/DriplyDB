@@ -891,3 +891,153 @@ async fn search_pages_fit_together() {
     assert_eq!(code_of(&deep), "invalid_input");
     c.stop().await;
 }
+
+/// Wait until `cond` holds, or fail after [`WAIT`].
+async fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !cond() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_node_keeps_the_search_indexes_warm_so_a_new_leader_is_ready() {
+    let mut c = Cluster::start("warm").await;
+    let writer = c.issue(9, pb::Role::Writer, &[], day_from_now()).await;
+    let reader = c.issue(9, pb::Role::Reader, &[], day_from_now()).await;
+    let embedder = driply_search::HashEmbedder::new(16);
+    let model = driply_search::Embedder::model_id(&embedder).to_string();
+    let leader = c.leader().await;
+    let docs = (0..50).map(|i| document(&format!("d{i:02}"), &format!("tariff report number {i}"), &["*"], &embedder));
+    c.client(leader).execute(authed(&writer, execute("warm-1", docs.collect()))).await.unwrap();
+
+    // No search yet: no node holds an index.
+    assert!(c.nodes.values().all(|n| n.core.search.is_empty()));
+    // The first hybrid search builds one on the leader, which records its kind; every
+    // node then builds it too.
+    let v = embedder.embed_one("tariff report");
+    let r = c.client(leader).search(authed(&reader, search("tariff", v.clone(), &model, &[], false))).await.unwrap();
+    assert_eq!(r.into_inner().hits.len(), 10);
+    for node in c.nodes.values() {
+        let core = node.core.clone();
+        eventually("every node warms the recorded kind", || core.search.len() == 1).await;
+    }
+    // Words alone and the vector alone are answered by the same index.
+    let words = c.client(leader).search(authed(&reader, search("tariff", vec![], "", &[], false))).await.unwrap();
+    let vector = c.client(leader).search(authed(&reader, search("", v.clone(), &model, &[], false))).await.unwrap();
+    assert_eq!((words.into_inner().hits.len(), vector.into_inner().hits.len()), (10, 10));
+    assert_eq!(c.nodes[&leader].core.search.len(), 1, "a hybrid index answers both");
+
+    // The leader stops. The new leader has its index already, caught up on writes it
+    // received as a follower, and searching builds nothing.
+    c.nodes.remove(&leader).unwrap().stop().await.unwrap();
+    let next = c.leader().await;
+    assert_ne!(next, leader);
+    let more = vec![document("late", "tariff tariff tariff late report", &["*"], &embedder)];
+    c.client(next).execute(authed(&writer, execute("warm-2", more))).await.unwrap();
+    assert_eq!(c.nodes[&next].core.search.len(), 1);
+    let r = c.client(next).search(authed(&reader, search("tariff", v, &model, &[], false))).await.unwrap();
+    let ids: Vec<String> = r.into_inner().hits.into_iter().map(|h| h.id).collect();
+    assert!(ids.contains(&"late".to_string()), "{ids:?}");
+    assert_eq!(c.nodes[&next].core.search.len(), 1, "the new leader built no index");
+
+    // The kind is a replicated record: the remaining replicas hold the same one.
+    let kinds: Vec<_> = c
+        .nodes
+        .values()
+        .map(|n| driply_server::search::recorded_kinds(&n.core.sm.workspace_db(9).unwrap()).unwrap())
+        .collect();
+    assert_eq!(kinds[0].len(), 1);
+    assert!(kinds.iter().all(|k| *k == kinds[0]));
+    c.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release only: a debug build takes minutes over entries this large (the pilot's JSON log); \
+              transport's unit tests check the splitting in every build"
+)]
+async fn a_node_catches_up_through_entries_too_big_to_send_together() {
+    // Each command below logs as about 300 KB (bytes are JSON numbers in the pilot
+    // log), so the 40 entries a new node needs come to about 12 MB: more than one
+    // replication message may carry. They are sent a few at a time.
+    let mut c = Cluster::start("big-entries").await;
+    let writer = c.issue(9, pb::Role::Writer, &[], day_from_now()).await;
+    let big = |i: u8| pb::Op {
+        op: Some(pb::op::Op::Put(pb::Put {
+            collection: "blobs".into(),
+            id: format!("b{i}"),
+            value: Value::Bytes(vec![i; 80 * 1024]).encode().unwrap(),
+        })),
+    };
+    // A debug build handles entries this large slowly enough for leadership to move
+    // now and then (the JSON log; a release build does this in seconds): every call goes
+    // to whichever node leads at the time.
+    for i in 0..40u8 {
+        let req = execute(&format!("big-{i:02}-padding"), vec![big(i)]);
+        at_leader(&c, |l| {
+            let mut client = c.client(l);
+            let req = authed(&writer, req.clone());
+            async move { client.execute(req).await.map(|_| ()) }
+        })
+        .await;
+    }
+    // One entry too big to replicate at all is refused when proposed.
+    let huge = pb::Op {
+        op: Some(pb::op::Op::Put(pb::Put {
+            collection: "blobs".into(),
+            id: "huge".into(),
+            value: Value::Bytes(vec![255; 2 * 1024 * 1024]).encode().unwrap(),
+        })),
+    };
+    let e =
+        c.client(c.leader().await).execute(authed(&writer, execute("huge-command-1", vec![huge]))).await.unwrap_err();
+    assert_eq!(code_of(&e), "quota_exhausted", "{e:?}");
+
+    let addr = c.start_spare(4).await;
+    let add = pb::AddNodeRequest { node: 4, cluster_addr: addr.to_string() };
+    at_leader(&c, |l| {
+        let mut admin = c.admin(l);
+        let req = authed(&c.operator, add.clone());
+        async move { admin.add_node(req).await.map(|_| ()) }
+    })
+    .await;
+    let leader = c.leader().await;
+    let written = c.nodes[&leader].core.raft.metrics().borrow_watched().last_applied.unwrap().index;
+    let four = c.nodes[&4].core.clone();
+    eventually("node 4 catches up", || {
+        four.raft.metrics().borrow_watched().last_applied.is_some_and(|l| l.index >= written)
+    })
+    .await;
+    let got = four.sm.view(9, |tx| driply_core::Read::get(tx, "blobs", "b39")).unwrap().flatten().unwrap();
+    assert_eq!(got.value, Value::Bytes(vec![39; 80 * 1024]));
+    c.stop().await;
+}
+
+/// Run `call` on the leader, again on the next leader while the answer is "not the
+/// leader" (or the node is unavailable, or still settling in), for up to [`WAIT`].
+async fn at_leader<F, Fut>(c: &Cluster, mut call: F)
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), tonic::Status>>,
+{
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        match call(c.leader().await).await {
+            Ok(()) => return,
+            // A new leader refuses a membership change until it has committed its first
+            // entry.
+            Err(e)
+                if code_of(&e) == "not_leader"
+                    || code_of(&e) == "unavailable"
+                    || e.message().contains("membership change is blocked") =>
+            {
+                assert!(tokio::time::Instant::now() < deadline, "no stable leader: {e:?}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+}

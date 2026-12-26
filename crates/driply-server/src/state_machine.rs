@@ -324,6 +324,21 @@ fn run(tx: &mut WriteTxn<'_>, cmd: &Command, now: u64) -> Result<Vec<OpResult>, 
                 OpResult::Version(driply_memory::remember_embedded(tx, &record, embedding, now)?)
             }
             Op::Forget { memory_id } => OpResult::Deleted(driply_memory::forget(tx, memory_id)?),
+            Op::SearchKind { kind } => {
+                let parsed: crate::search::Kind = serde_json::from_str(kind)
+                    .ok()
+                    .filter(crate::search::Kind::valid)
+                    .ok_or_else(|| reject("invalid_input", "not a search kind"))?;
+                let id = parsed.id();
+                let known = tx.scan(crate::search::KINDS, None, crate::search::MAX_KINDS + 1)?;
+                if known.iter().any(|r| r.id == id) {
+                    OpResult::Version(0)
+                } else if known.len() >= crate::search::MAX_KINDS {
+                    return Err(reject("quota_exhausted", "this workspace records the most search kinds it may"));
+                } else {
+                    OpResult::Version(tx.put(crate::search::KINDS, &id, &Value::Str(kind.clone()))?)
+                }
+            }
             Op::TokenIssue { token_id, workspace, role, agents, expires_at_ms, secret_hash } => {
                 if *role == Role::Operator && *workspace != SYSTEM_WORKSPACE {
                     return Err(reject("invalid_input", "an operator token is server-wide; give workspace 0"));
@@ -1147,6 +1162,12 @@ impl GroupStateMachine {
         self.lock().workspaces.get(&workspace).cloned()
     }
 
+    /// Every client workspace on this replica, with its database (the system workspace
+    /// left out).
+    pub fn client_workspaces(&self) -> Vec<(u64, Arc<Db>)> {
+        self.lock().workspaces.iter().filter(|(w, _)| **w != SYSTEM_WORKSPACE).map(|(w, db)| (*w, db.clone())).collect()
+    }
+
     /// A long-lived read snapshot of one workspace (`None` if it does not exist here).
     /// Like [`GroupStateMachine::view`], a local read.
     pub fn snapshot_of(&self, workspace: u64, label: &str, ttl: Duration) -> Result<Option<Snapshot>, Error> {
@@ -1525,6 +1546,39 @@ mod tests {
 
     fn put(id: &str, n: i64) -> Op {
         Op::Put { collection: "k".into(), id: id.into(), value: Value::Int(n).encode().unwrap() }
+    }
+
+    #[test]
+    fn search_kinds_are_checked_recorded_once_and_capped() {
+        let (path, db) = temp_db("kinds");
+        let kind = |c: &str| crate::search::Kind {
+            memories: false,
+            collections: vec![c.to_string()],
+            words: true,
+            model: String::new(),
+            dims: 0,
+        };
+        let op = |k: &crate::search::Kind| Op::SearchKind { kind: serde_json::to_string(k).unwrap() };
+        let run = |n: u64, ops: Vec<Op>| {
+            apply_command(&db, &log_id(n), &Command::batch(7, format!("c{n}"), 10, ops)).unwrap().0
+        };
+        let rejected = |r: &CommandResult| matches!(r, CommandResult::Rejected { .. });
+
+        assert!(!rejected(&run(1, vec![op(&kind("docs"))])));
+        assert!(!rejected(&run(2, vec![op(&kind("docs"))])), "the same kind again changes nothing");
+        assert_eq!(crate::search::recorded_kinds(&db).unwrap(), [kind("docs")]);
+        // Not a kind, or not a valid one (reserved collections, no words and no vectors).
+        assert!(rejected(&run(3, vec![Op::SearchKind { kind: "{}".into() }])));
+        assert!(rejected(&run(4, vec![op(&kind("_memory"))])));
+        assert!(rejected(&run(5, vec![op(&crate::search::Kind { words: false, ..kind("docs") })])));
+        // At most MAX_KINDS per workspace.
+        for i in 1..crate::search::MAX_KINDS {
+            assert!(!rejected(&run(10 + i as u64, vec![op(&kind(&format!("c{i:02}")))])));
+        }
+        assert!(rejected(&run(100, vec![op(&kind("one-too-many"))])));
+        assert_eq!(crate::search::recorded_kinds(&db).unwrap().len(), crate::search::MAX_KINDS);
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
