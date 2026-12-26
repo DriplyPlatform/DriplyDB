@@ -200,8 +200,87 @@ every DocPipe process can talk to it directly (`DOCPIPE_DRIPLY_SERVER`, second c
 A debug build of the server took 445 ms per search: exact vector search and the word index
 are slow without optimisation.
 
+## Round 3, 26 December 2026: agents on a three-node group (`cluster_agents.py`)
+
+Six agent processes shared one task queue of 300 tasks on a three-node `driply-server`
+group (the `pilot_node` example, release build, TLS, one machine). Each agent leased a task,
+worked for 20 to 60 ms, then in one command wrote the result document, appended a "done"
+event, stored a memory, and finished the task with its fencing token. Meanwhile:
+- the leader was stopped three times, with the group running on two nodes for 2.5 s each
+  time, then started again;
+- one agent process was killed outright;
+- one agent froze on a task until its lease ran out and another agent had leased the task,
+  then tried to finish it.
+
+| | result |
+|---|---|
+| tasks completed | 300 of 300, each exactly once |
+| result documents | 300, each written by the agent the task names as finishing it |
+| found by searching (all pages) | 300 |
+| new leader after the leader stopped | 1.6, 1.6 and 1.9 s |
+| errors that reached an agent | **0** (other than the expected "conflict" for a taken lease) |
+| the frozen agent's late finish | refused; another agent did the task; nothing of the frozen agent's got in |
+| the killed agent | its work was done by the others |
+| finish command (4 operations) | median 14.7 ms; at most 2.1 s, while a leader change was going on |
+| lease | median 13.9 ms, at most 44 ms |
+| throughput | 11 tasks/s for six agents, including the 20 to 60 ms of "work" each |
+
+Before this round the Python client knew one address. Now `Server(..., nodes={id: address})`
+follows the leader. A node that is not the leader names the one that is. A node that cannot
+be reached is skipped for the next. A retried write keeps its command ID, so the server
+applies it once (it remembers each command ID for 24 hours). `pilot_node` takes `stop <n>`,
+`start <n>` and `leader` on its standard input.
+
+The first release run of this pilot spanned a night: the laptop slept twice in the middle
+of it, for about 7.7 hours in all. It passed every check after waking (the agents carried on,
+leases that had run out were taken over, and nothing was done twice). Only its times were
+lost.
+
+What this does not show: nodes on separate machines (all three were on 127.0.0.1), losing a
+disk, a network split that leaves an old leader running, and the group under heavy load.
+
+## Round 3: search time from 10,000 to 100,000 chunks (`server_scale.py`)
+
+The pilot corpus is 241 chunks, and getting a few hundred real documents means downloading
+them. This run measures what a larger corpus is really about: how server search time grows.
+It uses made-up chunks, each about 150 words from a 5,000-word vocabulary (Zipf) with a
+1024-dimension vector (the size bge-m3 gives). One node, release build, 30 queries of each
+kind per step. Search time does not depend on whether the text is real; recall was measured
+on the real corpus above.
+
+| chunks | load (chunks/s) | words p50 / p95 | vector p50 / p95 | hybrid p50 / p95 | a page at offset 900 |
+|---:|---:|---:|---:|---:|---:|
+| 10,000 | 1,023 | 6.9 / 10.6 ms | 12.5 / 15.3 ms | 14.9 / 20.1 ms | 117 ms |
+| 30,000 | 1,107 | 13.4 / 25.3 ms | 14.0 / 16.4 ms | 20.0 / 28.6 ms | 119 ms |
+| 100,000 | 1,033 | 41 / 137 ms | 55 / 79 ms | 68 / 158 ms | 235 ms |
+
+| chunks | first search after a restart: words / vector / hybrid | first search after loading the step |
+|---:|---:|---:|
+| 10,000 | 1.5 / 0.6 / 1.6 s | 1.8 s |
+| 30,000 | 4.0 / 1.6 / 4.3 s | 3.6 s |
+| 100,000 | **17.4 / 7.4 / 15.8 s** | 11.5 s |
+
+- **Steady-state search stays usable at 100,000 chunks:** 41 to 68 ms median. Exact vector
+  search grows with the corpus as expected. Past this size it needs the approximate (HNSW)
+  engine, which the server does not use yet.
+- **The first search after a restart is the problem: 16 to 17 s at 100,000 chunks.** A node
+  builds its in-memory indexes only when the first search of a kind arrives. After a leader
+  change, the new leader's first search pays that cost, and the client's 10 s timeout would
+  give up on it. Fixes, in order of effort:
+  - build the indexes when a node starts, before it can be elected;
+  - keep them warm on the followers too;
+  - persist them beside the database.
+- **Each kind of query has its own index.** Words-only, vector-only and hybrid searches each
+  build one, and the vector and hybrid indexes each hold a copy of every vector. A hybrid
+  index could answer the other two kinds.
+- **Disk: 3.5 GB for 100,000 chunks, about 35 KB each** for about 5 KB of text and vector.
+  The Raft log is JSON in this pilot, so each byte of a vector is written as a number in a
+  list, and the log keeps every entry until a snapshot. This is a pilot shortcut
+  (`command.rs`): the design calls for a binary log format.
+- Loading ran at about 1,000 chunks/s in batches of 100 (one replicated command each).
+
 ## Not tested yet
 
 DocPipe's full stack on Driply (with Postgres, object storage and the queue running), documents
-over 100 pages, a corpus of a few hundred documents, scans of real paper (these scans
-were made from a clean PDF), and several agents on a three-node `driply-server` group through a leader change.
+over 100 pages and a corpus of a few hundred real documents (only search time at that size was measured, with made-up chunks), scans of real paper (these scans
+were made from a clean PDF), and a `driply-server` group across machines.
