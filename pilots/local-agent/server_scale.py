@@ -41,6 +41,7 @@ def main() -> int:
     ap.add_argument("--dims", type=int, default=1024)
     ap.add_argument("--queries", type=int, default=30)
     ap.add_argument("--batch", type=int, default=100)
+    ap.add_argument("--nodes", type=int, default=1, help="1: restart the node; 3: stop the leader (failover)")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
     steps = [int(x) for x in args.steps.split(",")]
@@ -58,13 +59,20 @@ def main() -> int:
     import tempfile
 
     scratch = Path(tempfile.mkdtemp(prefix="driply-scale-pilot-"))
-    group = Group(args.pilot_node, scratch / "group", nodes=1)
+    group = Group(args.pilot_node, scratch / "group", nodes=args.nodes)
     ready = group.ready
-    out: dict[str, Any] = {"dims": args.dims, "steps": []}
+    nodes = {int(k): v for k, v in ready["addresses"].items()}
+    out: dict[str, Any] = {"dims": args.dims, "nodes": args.nodes, "steps": []}
 
     def connect() -> Server:
         return Server(
-            ready["address"], ready["writer"], ca_file=ready["ca_file"], server_name=ready["server_name"], timeout=600
+            ready["address"],
+            ready["writer"],
+            ca_file=ready["ca_file"],
+            server_name=ready["server_name"],
+            timeout=600,
+            nodes=nodes,
+            retries=50,
         )
 
     def timed(s: Server, **kw: Any) -> float:
@@ -115,22 +123,34 @@ def main() -> int:
                 for q, v in zip(word_queries, vector_queries, strict=True)
             ]
             deep = [timed(s, text=q, offset=900) for q in word_queries[:10]]
-            # Restart: the node builds its search indexes from every record on the first search.
-            s.close()
-            group.command("stop 1")
-            t1 = time.perf_counter()
-            started = group.command("start 1")
-            restart_ms = (time.perf_counter() - t1) * 1000
-            s = connect()
-            for _ in range(100):
-                try:
-                    s.info()
-                    break
-                except Exception:  # noqa: BLE001 - the node is still starting
-                    time.sleep(0.1)
+            if args.nodes == 1:
+                # Restart: the node builds its search indexes again, from every record.
+                s.close()
+                group.command("stop 1")
+                t1 = time.perf_counter()
+                started = group.command("start 1")
+                restart_ms = (time.perf_counter() - t1) * 1000
+                s = connect()
+                for _ in range(100):
+                    try:
+                        s.info()
+                        break
+                    except Exception:  # noqa: BLE001 - the node is still starting
+                        time.sleep(0.1)
+            else:
+                # Failover: stop the leader; the client finds the new one, whose indexes
+                # were kept warm while it was a follower.
+                old = group.command("leader")["leader"]
+                started = group.command(f"stop {old}")
+                t1 = time.perf_counter()
+                while group.command("leader")["leader"] in (None, old):
+                    time.sleep(0.05)
+                restart_ms = (time.perf_counter() - t1) * 1000
             first_words = timed(s, text=word_queries[1])
             first_vector = timed(s, vector=vector_queries[1].tolist(), model=MODEL)
             first_hybrid = timed(s, text=word_queries[2], vector=vector_queries[2].tolist(), model=MODEL)
+            if args.nodes > 1:
+                group.command(f"start {old}")
             step = {
                 "chunks": loaded,
                 "load_s": round(load_s, 1),
@@ -140,9 +160,9 @@ def main() -> int:
                 "vector_ms": summary(vectors),
                 "hybrid_ms": summary(hybrid),
                 "words_page_offset_900_ms": summary(deep),
-                "restart": started,
-                "node_start_ms": round(restart_ms, 1),
-                "first_search_after_restart_ms": {
+                "restart" if args.nodes == 1 else "failover": started,
+                "node_start_ms" if args.nodes == 1 else "new_leader_after_ms": round(restart_ms, 1),
+                "first_search_after_restart_ms" if args.nodes == 1 else "first_search_on_new_leader_ms": {
                     "words": round(first_words, 1),
                     "vector": round(first_vector, 1),
                     "hybrid": round(first_hybrid, 1),

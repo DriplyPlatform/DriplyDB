@@ -279,6 +279,46 @@ on the real corpus above.
   (`command.rs`): the design calls for a binary log format.
 - Loading ran at about 1,000 chunks/s in batches of 100 (one replicated command each).
 
+### Fixed the same day: warm indexes, and a group that froze
+
+**Warm indexes.** The first search of a kind now records the kind in the workspace (a
+replicated record). Every node, followers included, builds the recorded kinds when it starts
+and catches them up every second. One index with words and vectors now answers all three
+kinds of search on the same collections. Rerun on three nodes, stopping the leader after each
+step (`server_scale.py --nodes 3`):
+
+| chunks | hybrid p50 / p95 | new leader after | first search on the new leader: vector / hybrid | the client's first call after the failover |
+|---:|---:|---:|---:|---:|
+| 10,000 | 8.1 / 10.3 ms | 1.8 s | 13 / 16 ms | 2.2 s |
+| 30,000 | 15.3 / 21.5 ms | 1.5 s | 21 / 36 ms | 2.2 s |
+| 60,000 | 25.1 / 54.9 ms | 0.8 s | 43 / 52 ms | 2.2 s |
+
+Before this fix, the new leader's first search built its index from every record: 7 to 17 s
+at 100,000 chunks. The client's first call after a failover takes 2.2 s at any size: it
+goes to the node that stopped and waits 2 s to fail to connect, then tries the next node. A
+shorter connect timeout in the client would cut that. The run stopped at 60,000 chunks
+because of disk space: three nodes held 8.4 GB. Loading slowed from 750 to 320 chunks/s as
+the group grew (three replicas, JSON log).
+
+**A group that froze.** Measuring this found an older bug. After a node restarted, the next
+leader change could stop the group for good: no writes and no searches. A node that falls
+behind is sent its missing entries in one AppendEntries message. With large documents (100
+documents of 1,024 dimensions log as about 1.5 MB of JSON) that message passed the 8 MiB
+limit, so it was refused every time, and the node never caught up. While the other two nodes
+were up, they carried on as a majority. When one of them stopped, the two left could not
+agree on anything. Fixed in driply-server:
+- a batch is cut to what fits in one message; the follower acknowledges what it got, and
+  OpenRaft sends the rest;
+- a command that would log as more than 6 MiB is refused when it is sent, so every entry
+  fits (about 1.5 MB of values per command, as the log is JSON);
+- large messages are encoded and decoded off the async threads, so they do not hold up
+  heartbeats.
+
+The sequence that froze (restart a node, load 3,000 more documents, stop the leader) now
+runs through. A debug build still handles entries of a few hundred KB slowly enough for
+leadership to move during a load. The binary log format the design calls for would remove
+most of that cost.
+
 ## Not tested yet
 
 DocPipe's full stack on Driply (with Postgres, object storage and the queue running), documents
