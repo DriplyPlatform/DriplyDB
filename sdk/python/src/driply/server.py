@@ -308,6 +308,8 @@ class Server:
     them the client follows the leader: a node that answers "not the leader" names the
     one that is, and a node that cannot be reached is skipped for the next. A write
     retried on another node keeps its command ID, so the server applies it once.
+    ``connect_timeout`` is how long, with ``nodes``, the client waits for a node it is not
+    connected to before trying the next (a stopped node can take seconds to refuse).
     """
 
     def __init__(
@@ -320,6 +322,7 @@ class Server:
         timeout: float = 10.0,
         retries: int = 3,
         nodes: Mapping[int, str] | None = None,
+        connect_timeout: float = 0.5,
     ) -> None:
         try:
             import grpc
@@ -332,11 +335,14 @@ class Server:
         self._addresses = [address] + [a for a in (nodes or {}).values() if a != address]
         self._node_address = {int(k): v for k, v in (nodes or {}).items()}
         self._apis: dict[str, _Api] = {}
+        self._states: dict[str, Any] = {}
+        self._watchers: dict[str, Any] = {}
         self._current = address
         self._api = self._connect(address)
         self._metadata = (("authorization", f"Bearer {token}"),)
         self._timeout = timeout
         self._retries = retries
+        self._connect_timeout = connect_timeout
 
     @property
     def address(self) -> str:
@@ -344,7 +350,9 @@ class Server:
         return self._current
 
     def close(self) -> None:
-        for api in self._apis.values():
+        for address, api in self._apis.items():
+            if address in self._watchers:
+                api.channel.unsubscribe(self._watchers.pop(address))
             api.channel.close()
         self._apis.clear()
 
@@ -352,6 +360,12 @@ class Server:
         if address not in self._apis:
             channel = self._grpc.secure_channel(address, self._credentials, options=self._options)
             self._apis[address] = _Api(channel)
+            # Kept current by gRPC, so a call on a connected channel is not slowed down.
+            def watch(state: Any, a: str = address) -> None:
+                self._states[a] = state
+
+            channel.subscribe(watch)
+            self._watchers[address] = watch
         return self._apis[address]
 
     def _switch(self, address: str) -> None:
@@ -373,15 +387,18 @@ class Server:
         hops = 0
         while True:
             try:
+                if len(self._addresses) > 1 and not self._reachable():
+                    raise UnavailableError(f"unavailable: {self._current} did not connect")
                 return self._api.calls[method](request, timeout=self._timeout, metadata=self._metadata)
-            except self._grpc.RpcError as e:
-                error = self._error(e)
+            except (self._grpc.RpcError, UnavailableError) as e:
+                error = e if isinstance(e, UnavailableError) else self._error(e)
                 known = error.leader in self._node_address if isinstance(error, NotLeaderError) else False
                 if isinstance(error, NotLeaderError) and known and hops < 2 * len(self._addresses):
                     hops += 1
                     self._switch(self._node_address[error.leader])  # type: ignore[index]
                     continue
-                retry = isinstance(error, UnavailableError) or (isinstance(error, NotLeaderError) and len(self._addresses) > 1)
+                many = len(self._addresses) > 1
+                retry = isinstance(error, UnavailableError) or (isinstance(error, NotLeaderError) and many)
                 attempt += 1
                 if not retry or attempt > self._retries * len(self._addresses):
                     raise error from None
@@ -390,6 +407,19 @@ class Server:
                     i = self._addresses.index(self._current) if self._current in self._addresses else -1
                     self._switch(self._addresses[(i + 1) % len(self._addresses)])
                 time.sleep(min(0.1 * attempt, 1.0))
+
+    def _reachable(self) -> bool:
+        """Whether the current node's channel is connected, or connects within
+        ``connect_timeout``."""
+        if self._states.get(self._current) == self._grpc.ChannelConnectivity.READY:
+            return True
+        future = self._grpc.channel_ready_future(self._api.channel)
+        try:
+            future.result(timeout=self._connect_timeout)
+            return True
+        except self._grpc.FutureTimeoutError:
+            future.cancel()
+            return False
 
     def _error(self, e: Any) -> DriplyError:
         message = e.details() or str(e.code())
