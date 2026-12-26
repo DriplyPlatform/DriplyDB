@@ -220,19 +220,21 @@ pub enum Op {
 }
 
 impl Command {
-    /// An upper bound of this command's size in the log, without encoding it: the pilot
-    /// log is JSON, where a byte can take 4 characters ("255,"), a string byte 6 (an
-    /// escape) and an f32 16. Used to keep every entry small enough to replicate.
+    /// An upper bound of this command's size in the log ([`crate::codec`]), without
+    /// encoding its values: a byte costs one byte, a string or byte list ten more for its
+    /// length, an f32 four, and a number at most ten. Used to keep every entry small
+    /// enough to replicate.
     pub fn logged_bytes_bound(&self) -> usize {
-        let reads = serde_json::to_vec(&self.reads).map_or(usize::MAX / 2, |v| v.len());
+        let reads = crate::codec::encode(&self.reads).map_or(usize::MAX / 2, |v| v.len());
         let ops: usize = self.ops.iter().map(Op::logged_bytes_bound).fold(0, usize::saturating_add);
-        (1024 + 6 * (self.command_id.len() + self.principal.len())).saturating_add(reads).saturating_add(ops)
+        (256 + self.command_id.len() + self.principal.len()).saturating_add(reads).saturating_add(ops)
     }
 }
 
 impl Op {
-    /// Whether every number this op carries is finite. The log is JSON, which has no
-    /// NaN or infinity: such an entry could be written and never read back.
+    /// Whether every number this op carries is finite. NaN and infinity mean nothing in
+    /// an embedding or a confidence, and the JSON log of earlier builds could not hold
+    /// them: they are refused before they are proposed.
     pub fn finite(&self) -> bool {
         match self {
             Op::Remember { embedding, confidence, .. } => {
@@ -243,9 +245,10 @@ impl Op {
     }
 
     fn logged_bytes_bound(&self) -> usize {
-        let s = |x: &String| 6 * x.len();
-        let b = |x: &Vec<u8>| 4 * x.len();
-        64 + match self {
+        let s = |x: &String| 10 + x.len();
+        let b = |x: &Vec<u8>| 10 + x.len();
+        // The op's tag and up to eight numbers.
+        96 + match self {
             Op::Put { collection, id, value } | Op::PutIf { collection, id, value, .. } => {
                 s(collection) + s(id) + b(value)
             }
@@ -263,13 +266,15 @@ impl Op {
                     + s(kind)
                     + s(content)
                     + s(model)
-                    + 16 * embedding.len()
-                    + source_refs.iter().map(|r| s(r) + 3).sum::<usize>()
+                    + 10
+                    + 4 * embedding.len()
+                    + 10
+                    + source_refs.iter().map(s).sum::<usize>()
             }
             Op::Forget { memory_id } => s(memory_id),
             Op::SearchKind { kind } => s(kind),
             Op::TokenIssue { token_id, agents, secret_hash, .. } => {
-                s(token_id) + s(secret_hash) + agents.iter().map(|a| s(a) + 3).sum::<usize>()
+                s(token_id) + s(secret_hash) + 10 + agents.iter().map(s).sum::<usize>()
             }
             Op::TokenRevoke { token_id } => s(token_id),
             Op::AuditAnchor { hash, .. } => s(hash),

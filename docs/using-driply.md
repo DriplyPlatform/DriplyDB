@@ -44,9 +44,9 @@ one process owns the file and serves the others (the DocPipe adapter's
   about 16 s at 100,000 chunks of 1,024 dimensions. At most 100 hits per call, and further
   pages with `offset` (or `search_all` in Python) down to 1,000.
 - **Command size:** a command must log as at most 6 MiB, so it can be replicated in one
-  message. The pilot log is JSON, about four bytes per byte of value: about 1.5 MB of
-  values per command. Larger loads go in several commands (100 documents of 1,024
-  dimensions take about 0.5 MB).
+  message. The log is binary (a byte of a value costs one byte, a vector number four), so
+  that is about 6 MB of values per command; larger loads go in several commands. Logs
+  written as JSON by earlier pilot builds are still read.
 - **Documents** are records in driply-search's document shape (`Document::to_value` in Rust,
   `Server.put_document` in Python), so any client that can `Put` can index.
 - **The Python client** `driply.server.Server` is pure Python (`pip install "driply[server]"`:

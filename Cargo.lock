@@ -979,6 +979,7 @@ dependencies = [
 name = "driply-server"
 version = "0.2.0-alpha"
 dependencies = [
+ "bincode",
  "driply-core",
  "driply-memory",
  "driply-search",

@@ -996,7 +996,7 @@ fn pack_snapshot(
         None => Sink::Plain(file),
     };
     let mut out = HashingWriter { inner: sink, hash: <sha2::Sha256 as sha2::Digest>::new() };
-    let meta_bytes = serde_json::to_vec(meta).map_err(io_err)?;
+    let meta_bytes = crate::codec::encode(meta).map_err(io_err)?;
     out.write_all(SNAPSHOT_MAGIC)?;
     out.write_all(&(meta_bytes.len() as u32).to_be_bytes())?;
     out.write_all(&meta_bytes)?;
@@ -1040,7 +1040,7 @@ fn read_snapshot_meta(input: &mut impl io::Read) -> io::Result<SnapshotMeta> {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "not a Driply group snapshot"));
     }
     let len = read_u32(input)? as usize;
-    serde_json::from_slice(&read_exact_vec(input, len, 1 << 20)?).map_err(io_err)
+    crate::codec::decode(&read_exact_vec(input, len, 1 << 20)?).map_err(io_err)
 }
 
 /// Walk a whole snapshot file, decrypting it if sealed and checking its structure and its

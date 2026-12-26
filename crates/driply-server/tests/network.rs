@@ -964,25 +964,23 @@ async fn every_node_keeps_the_search_indexes_warm_so_a_new_leader_is_ready() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     debug_assertions,
-    ignore = "release only: a debug build takes minutes over entries this large (the pilot's JSON log); \
-              transport's unit tests check the splitting in every build"
+    ignore = "release only: a debug build seals, hashes and stores 12 MB too slowly (about 0.8 s per 300 KB \
+              write); transport's unit tests check the splitting in every build"
 )]
 async fn a_node_catches_up_through_entries_too_big_to_send_together() {
-    // Each command below logs as about 300 KB (bytes are JSON numbers in the pilot
-    // log), so the 40 entries a new node needs come to about 12 MB: more than one
-    // replication message may carry. They are sent a few at a time.
+    // Each command below logs as about 300 KB, so the 40 entries a new node needs come
+    // to about 12 MB: more than one replication message may carry. They are sent a few
+    // at a time.
     let mut c = Cluster::start("big-entries").await;
     let writer = c.issue(9, pb::Role::Writer, &[], day_from_now()).await;
     let big = |i: u8| pb::Op {
         op: Some(pb::op::Op::Put(pb::Put {
             collection: "blobs".into(),
             id: format!("b{i}"),
-            value: Value::Bytes(vec![i; 80 * 1024]).encode().unwrap(),
+            value: Value::Bytes(vec![i; 300 * 1024]).encode().unwrap(),
         })),
     };
-    // A debug build handles entries this large slowly enough for leadership to move
-    // now and then (the JSON log; a release build does this in seconds): every call goes
-    // to whichever node leads at the time.
+    // Leadership may move during the load: every call goes to whichever node leads.
     for i in 0..40u8 {
         let req = execute(&format!("big-{i:02}-padding"), vec![big(i)]);
         at_leader(&c, |l| {
@@ -997,7 +995,7 @@ async fn a_node_catches_up_through_entries_too_big_to_send_together() {
         op: Some(pb::op::Op::Put(pb::Put {
             collection: "blobs".into(),
             id: "huge".into(),
-            value: Value::Bytes(vec![255; 2 * 1024 * 1024]).encode().unwrap(),
+            value: Value::Bytes(vec![255; 6 * 1024 * 1024 + 512 * 1024]).encode().unwrap(),
         })),
     };
     let e =
@@ -1020,7 +1018,7 @@ async fn a_node_catches_up_through_entries_too_big_to_send_together() {
     })
     .await;
     let got = four.sm.view(9, |tx| driply_core::Read::get(tx, "blobs", "b39")).unwrap().flatten().unwrap();
-    assert_eq!(got.value, Value::Bytes(vec![39; 80 * 1024]));
+    assert_eq!(got.value, Value::Bytes(vec![39; 300 * 1024]));
     c.stop().await;
 }
 

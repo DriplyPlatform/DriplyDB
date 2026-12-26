@@ -1,8 +1,8 @@
 // Node-to-node Raft transport, milestone S1 (pilot). Cluster listener only, mutual TLS.
 //
-// OpenRaft says the application owns the encoding of its messages. PILOT NOTE: they
-// travel as serde_json bytes, like the log entries; the binary command format of S2
-// replaces both.
+// OpenRaft says the application owns the encoding of its messages. They travel in the
+// binary format of the log entries (src/codec.rs: bincode with a two-byte header). The
+// field is still named `json`: the pilot sent JSON, which is still read.
 
 syntax = "proto3";
 
@@ -12,7 +12,7 @@ service Raft {
   rpc AppendEntries(RaftMessage) returns (RaftMessage);
   rpc Vote(RaftMessage) returns (RaftMessage);
   rpc PreVote(RaftMessage) returns (RaftMessage);
-  // The first chunk carries `head` (vote and snapshot meta, JSON); every chunk carries
+  // The first chunk carries `head` (vote and snapshot meta, in the same format); every chunk carries
   // the next bytes of the snapshot file. The file ends with its own SHA-256.
   rpc InstallSnapshot(stream SnapshotChunk) returns (RaftMessage);
   // A follower hands the leader the head of its local audit chain (`json`: node, seq,

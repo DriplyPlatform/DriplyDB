@@ -553,7 +553,7 @@ Everything is in `crates/driply-server`; no other crate was changed. Every build
   order). Windows has no directory sync, so the `.new`-then-rename step relies on NTFS journaling there.
 - Real processes, real network failures, load, latency numbers, Linux runs on this branch.
 - A client library, `Query`/`Recall`/`Subscribe` and the other calls of the draft API.
-- Raft messages are JSON inside protobuf (pilot choice: OpenRaft types are serde, not protobuf).
+- Raft messages were JSON inside protobuf (pilot choice: OpenRaft types are serde, not protobuf). Since 2026-12-27 they and the log use a binary encoding, `src/codec.rs` (bincode 1 with a two-byte header); JSON is still read.
 - Static membership means a node's address and ID come from configuration (`openraft::Node` is `()`).
 
 **Decisions the owner may want to revisit**
@@ -663,7 +663,7 @@ code does about it today, and which test shows it. Numbers N1–N5 refer to the 
 **Not covered at all yet:** per-source connection and request rate limits on the public listener; denial of
 service in general; certificate revocation (a stolen node certificate stays valid until the CA is
 replaced); certificate rotation without restart; client certificates for clients; a fuzzed wire format
-(Raft messages are JSON inside protobuf for the pilot); rotation of the server key file (one stolen key file reads every file and every backup of the node); limits on backup size or count; an independent review by a person (the code review below was done by Claude, reading the code).
+(Raft messages are bincode inside protobuf); rotation of the server key file (one stolen key file reads every file and every backup of the node); limits on backup size or count; an independent review by a person (the code review below was done by Claude, reading the code).
 
 ### Code review, 2026-12-26 (read by Claude, then fixed)
 

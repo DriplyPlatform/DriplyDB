@@ -527,7 +527,7 @@ impl NodeCore {
                 let leader: u64 =
                     s.metadata().get("driply-leader").and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0);
                 let mut client = self.network.client(leader).ok_or_else(|| status("unavailable", "leader unknown"))?;
-                let json = serde_json::to_vec(&(self.id, seq, hash)).map_err(|e| status("io", e))?;
+                let json = crate::codec::encode(&(self.id, seq, hash)).map_err(|e| status("io", e))?;
                 client.propose_anchor(crate::proto::cluster::RaftMessage { from: self.id, json }).await.map(|_| ())
             }
             Err(s) => Err(s),

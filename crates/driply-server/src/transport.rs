@@ -5,7 +5,7 @@
 //! tonic only sees already-encrypted streams.
 //!
 //! Node to node: each Raft RPC is one gRPC call on the cluster listener, carrying
-//! OpenRaft's own message as JSON (`proto/raft.proto`). A snapshot is streamed in
+//! OpenRaft's own message in the log's binary format ([`crate::codec`], `proto/raft.proto`). A snapshot is streamed in
 //! 1 MiB chunks, written to the receiver's disk, synced, checked against the hash at the
 //! end of the file, and only then installed. The receiver refuses any request whose
 //! claimed sender does not match the sender's client certificate, and any append or
@@ -247,7 +247,7 @@ impl GrpcConnection {
         F: FnOnce(RaftClient<Channel>, Request<RaftMessage>) -> Fut,
         Fut: Future<Output = Result<Response<RaftMessage>, Status>>,
     {
-        let json = serde_json::to_vec(req).map_err(|e| RPCError::Unreachable(unreachable(e)))?;
+        let json = crate::codec::encode(req).map_err(|e| RPCError::Unreachable(unreachable(e)))?;
         self.call_json(json, option, f).await
     }
 
@@ -269,7 +269,7 @@ impl GrpcConnection {
             .await
             .map_err(|_| RPCError::Unreachable(unreachable("timed out")))?
             .map_err(|s| RPCError::Unreachable(unreachable(format!("{}: {}", s.code(), s.message()))))?;
-        serde_json::from_slice(&response.into_inner().json).map_err(|e| RPCError::Unreachable(unreachable(e)))
+        crate::codec::decode(&response.into_inner().json).map_err(|e| RPCError::Unreachable(unreachable(e)))
     }
 }
 
@@ -288,9 +288,9 @@ impl RaftNetworkV2<TypeConfig> for GrpcConnection {
         // Encoding megabytes of entries takes a while: off the async threads, so this
         // node's heartbeats to its other followers are not held up behind it.
         let json = if rpc.entries.is_empty() {
-            serde_json::to_vec(&rpc)
+            crate::codec::encode(&rpc)
         } else {
-            tokio::task::spawn_blocking(move || serde_json::to_vec(&rpc))
+            tokio::task::spawn_blocking(move || crate::codec::encode(&rpc))
                 .await
                 .map_err(|e| RPCError::Unreachable(unreachable(e)))?
         }
@@ -324,7 +324,7 @@ impl RaftNetworkV2<TypeConfig> for GrpcConnection {
         _option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
         let mut client = self.client()?;
-        let head = serde_json::to_vec(&(vote, snapshot.meta.clone()))
+        let head = crate::codec::encode(&(vote, snapshot.meta.clone()))
             .map_err(|e| StreamingError::Unreachable(unreachable(e)))?;
         let (tx, rx) = tokio::sync::mpsc::channel::<SnapshotChunk>(4);
         let path = snapshot.snapshot.path.clone();
@@ -357,7 +357,7 @@ impl RaftNetworkV2<TypeConfig> for GrpcConnection {
         let _ = reader.await;
         let response =
             response.map_err(|s| StreamingError::Unreachable(unreachable(format!("{}: {}", s.code(), s.message()))))?;
-        serde_json::from_slice(&response.into_inner().json).map_err(|e| StreamingError::Unreachable(unreachable(e)))
+        crate::codec::decode(&response.into_inner().json).map_err(|e| StreamingError::Unreachable(unreachable(e)))
     }
 }
 
@@ -433,11 +433,11 @@ impl RaftService {
 }
 
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Status> {
-    serde_json::from_slice(bytes).map_err(|_| Status::invalid_argument("invalid_input: undecodable Raft message"))
+    crate::codec::decode(bytes).map_err(|_| Status::invalid_argument("invalid_input: undecodable Raft message"))
 }
 
 fn encode<T: serde::Serialize>(me: u64, value: &T) -> Result<Response<RaftMessage>, Status> {
-    let json = serde_json::to_vec(value).map_err(|_| Status::internal("io: cannot encode"))?;
+    let json = crate::codec::encode(value).map_err(|_| Status::internal("io: cannot encode"))?;
     Ok(Response::new(RaftMessage { from: me, json }))
 }
 
@@ -590,8 +590,8 @@ mod tests {
 
     #[test]
     fn a_batch_too_big_for_one_message_is_cut_to_what_fits() {
-        // 30 entries of 300 KB of value: about 36 MB as logged, far over one message.
-        let rpc = fit_append(request((1..=30).map(|i| entry(i, 300 * 1024)).collect(), 30));
+        // 30 entries of 1 MB of value: about 30 MB as logged, far over one message.
+        let rpc = fit_append(request((1..=30).map(|i| entry(i, 1024 * 1024)).collect(), 30));
         let kept = rpc.entries.len();
         assert!((1..30).contains(&kept), "kept {kept}");
         let bound: usize = rpc
@@ -604,7 +604,7 @@ mod tests {
             .sum();
         assert!(bound <= APPEND_BUDGET, "{bound}");
         // Every entry sent is encoded within the bound, and the whole fits a message.
-        assert!(serde_json::to_vec(&rpc).unwrap().len() < MAX_MESSAGE_BYTES);
+        assert!(crate::codec::encode(&rpc).unwrap().len() < MAX_MESSAGE_BYTES);
         // The follower is not told to commit beyond what it was sent.
         assert_eq!(rpc.leader_commit, Some(log_id(kept as u64)));
 
@@ -612,7 +612,7 @@ mod tests {
         let small = fit_append(request((1..=30).map(|i| entry(i, 1024)).collect(), 25));
         assert_eq!((small.entries.len(), small.leader_commit), (30, Some(log_id(25))));
         // One entry is always sent, even alone over the budget (propose refuses such).
-        let one = fit_append(request(vec![entry(1, 3 * 1024 * 1024)], 1));
+        let one = fit_append(request(vec![entry(1, 9 * 1024 * 1024)], 1));
         assert_eq!(one.entries.len(), 1);
     }
 
@@ -638,6 +638,6 @@ mod tests {
                 },
             ],
         );
-        assert!(cmd.logged_bytes_bound() >= serde_json::to_vec(&cmd).unwrap().len());
+        assert!(cmd.logged_bytes_bound() >= crate::codec::encode(&cmd).unwrap().len());
     }
 }

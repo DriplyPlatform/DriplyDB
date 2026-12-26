@@ -25,6 +25,7 @@
 pub mod at_rest;
 pub mod audit;
 pub mod auth;
+pub mod codec;
 pub mod command;
 pub mod inproc;
 pub mod log_store;

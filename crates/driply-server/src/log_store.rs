@@ -149,7 +149,7 @@ impl RedbLogStore {
     }
 
     fn decode_entry(&self, index: u64, stored: &[u8]) -> io::Result<Entry> {
-        let entry: Entry = serde_json::from_slice(&self.open_value(&entry_key(index), stored)?).map_err(io_err)?;
+        let entry: Entry = crate::codec::decode(&self.open_value(&entry_key(index), stored)?).map_err(io_err)?;
         if entry.index() != index {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "a log entry is stored under the wrong index"));
         }
@@ -163,7 +163,7 @@ impl RedbLogStore {
             return Ok(None);
         };
         let plain = self.open_value(&meta_key(key), bytes.value())?;
-        serde_json::from_slice(&plain).map(Some).map_err(io_err)
+        crate::codec::decode(&plain).map(Some).map_err(io_err)
     }
 
     /// Number of entries currently stored. For tests and metrics.
@@ -218,7 +218,7 @@ impl RedbLogStore {
 
     /// Store a vote durably.
     pub fn store_vote(&self, vote: &Vote) -> io::Result<()> {
-        let bytes = self.seal(&meta_key(VOTE), serde_json::to_vec(vote).map_err(io_err)?)?;
+        let bytes = self.seal(&meta_key(VOTE), crate::codec::encode(vote).map_err(io_err)?)?;
         let txn = self.db.begin_write().map_err(io_err)?;
         txn.open_table(META).map_err(io_err)?.insert(VOTE, bytes.as_slice()).map_err(io_err)?;
         txn.commit().map_err(io_err)
@@ -230,7 +230,7 @@ impl RedbLogStore {
         {
             let mut table = txn.open_table(LOG).map_err(io_err)?;
             for entry in entries {
-                let bytes = self.seal(&entry_key(entry.index()), serde_json::to_vec(&entry).map_err(io_err)?)?;
+                let bytes = self.seal(&entry_key(entry.index()), crate::codec::encode(&entry).map_err(io_err)?)?;
                 table.insert(entry.index(), bytes.as_slice()).map_err(io_err)?;
             }
         }
@@ -251,7 +251,7 @@ impl RedbLogStore {
 
     /// Remove every entry up to and including `log_id`, and remember that it was removed.
     pub fn purge_upto(&self, log_id: LogId) -> io::Result<()> {
-        let marker = self.seal(&meta_key(PURGED), serde_json::to_vec(&log_id).map_err(io_err)?)?;
+        let marker = self.seal(&meta_key(PURGED), crate::codec::encode(&log_id).map_err(io_err)?)?;
         let txn = self.db.begin_write().map_err(io_err)?;
         {
             // Marker and removal in one transaction: a crash cannot leave a hole whose
@@ -309,5 +309,59 @@ impl<RT: AsyncRuntime> RaftLogStorage<Types<RT>> for RedbLogStore {
 
     async fn purge(&mut self, log_id: LogId) -> Result<(), io::Error> {
         self.purge_upto(log_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Command, Op};
+    use openraft::EntryPayload;
+
+    fn log_id(term: u64, index: u64) -> LogId {
+        serde_json::from_str(&format!(r#"{{"leader_id":{{"term":{term},"node_id":1}},"index":{index}}}"#)).unwrap()
+    }
+
+    fn entry(index: u64) -> Entry {
+        let op = Op::Put { collection: "c".into(), id: format!("{index}"), value: vec![index as u8; 8] };
+        openraft::impls::Entry {
+            log_id: log_id(1, index),
+            payload: EntryPayload::Normal(Command::batch(1, format!("cmd-{index}"), 1, vec![op])),
+        }
+    }
+
+    #[test]
+    fn a_log_written_as_json_by_an_earlier_build_is_still_read() {
+        let dir = std::env::temp_dir().join(format!("driply-log-json-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = RedbLogStore::open(dir.join("log.redb"), &AtRest::plaintext()).unwrap();
+        // What an earlier build wrote: JSON entries and a JSON vote.
+        let vote = openraft::impls::Vote::new_committed(1, 1);
+        {
+            let txn = store.db.begin_write().unwrap();
+            {
+                let mut log = txn.open_table(LOG).unwrap();
+                for i in 1..=3 {
+                    log.insert(i, serde_json::to_vec(&entry(i)).unwrap().as_slice()).unwrap();
+                }
+                let mut meta = txn.open_table(META).unwrap();
+                meta.insert(VOTE, serde_json::to_vec(&vote).unwrap().as_slice()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        // This build appends in its own format; old and new entries read alike.
+        store.store_entries([entry(4)]).unwrap();
+        let got = store.entries(1..=4).unwrap();
+        let want: Vec<Entry> = (1..=4).map(entry).collect();
+        assert_eq!(got, want);
+        assert_eq!(store.vote().unwrap(), Some(vote));
+        assert_eq!(store.state().unwrap().1, Some(log_id(1, 4)));
+        let txn = store.db.begin_read().unwrap();
+        let log = txn.open_table(LOG).unwrap();
+        assert_eq!(log.get(1).unwrap().unwrap().value()[0], b'{');
+        assert_eq!(log.get(4).unwrap().unwrap().value()[0], crate::codec::MAGIC);
+        drop((log, txn, store));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
