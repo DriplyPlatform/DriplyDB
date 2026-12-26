@@ -279,6 +279,21 @@ on the real corpus above.
   (`command.rs`): the design calls for a binary log format.
 - Loading ran at about 1,000 chunks/s in batches of 100 (one replicated command each).
 
+### Binary log (2026-12-27)
+
+The Raft log and Raft messages now use a binary encoding (`crates/driply-server/src/codec.rs`)
+instead of JSON. One node, same chunks as above:
+
+| chunks | load, JSON log | load, binary log | disk, binary log |
+|---:|---:|---:|---:|
+| 10,000 | 1,023 chunks/s | 1,644 chunks/s | |
+| 30,000 | 1,107 chunks/s | 1,773 chunks/s | 0.89 GB (about 30 KB a chunk) |
+
+Loading is about 60% faster. Disk fell only from about 35 to about 30 KB a chunk, so the log
+was not most of it: the database records (text, a 4 KB vector and chunk data per chunk,
+sealed at rest) and their indexes are. Search times did not change. A command may now hold
+about 6 MB of values instead of 1.5 MB.
+
 ### Fixed the same day: warm indexes, and a group that froze
 
 **Warm indexes.** The first search of a kind now records the kind in the workspace (a
