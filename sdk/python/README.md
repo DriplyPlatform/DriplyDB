@@ -119,6 +119,13 @@ with Server("127.0.0.1:7443", token, ca_file="ca.pem", server_name="api.driply.t
     s.finish_task("job-1", "agent-a", lease.fencing_token, "completed")
 ```
 
+For a group of nodes, pass the others too: `Server(address, token, ..., nodes={1: "10.0.0.1:7443",
+2: "10.0.0.2:7443", 3: "10.0.0.3:7443"})`. The client then follows the leader, and a write it
+retries on another node keeps its command ID, so it is applied once.
+
+A search returns at most 100 hits; `search(..., offset=100)` gets the next page, and
+`search_all(...)` follows the pages, best first, down to 1,000 hits.
+
 Several operations go in one command with `execute([s.op_put(...), s.op_put_if(...)])`: all or
 nothing. Messages are built at run time from `server_api.binpb`, a copy of the server's
 protocol that a Rust test keeps current. `tests/test_server.py` runs against a real server when

@@ -25,6 +25,8 @@ use std::time::Instant;
 /// Indexes a node keeps at once. The least recently used goes when another is needed.
 pub const MAX_INDEXES: usize = 32;
 pub const MAX_LIMIT: usize = 100;
+/// How deep pages go: offset + limit.
+pub const MAX_DEPTH: usize = 1000;
 pub const MAX_TEXT_BYTES: usize = 4096;
 pub const MAX_DIMENSIONS: usize = 8192;
 pub const MAX_COLLECTIONS: usize = 16;
@@ -38,6 +40,8 @@ pub struct Query {
     pub vector: Option<Vec<f32>>,
     pub model: String,
     pub limit: usize,
+    /// Hits skipped (paging).
+    pub offset: usize,
     pub principals: Vec<String>,
     pub memories: bool,
 }
@@ -52,7 +56,12 @@ impl Query {
         limit: u32,
         principals: Vec<String>,
         memories: bool,
+        offset: u32,
     ) -> Result<Query> {
+        let offset = offset as usize;
+        if offset >= MAX_DEPTH {
+            return Err(Error::invalid(format!("search pages go {MAX_DEPTH} hits deep")));
+        }
         let text = (!text.trim().is_empty()).then_some(text);
         let vector = (!vector.is_empty()).then_some(vector);
         if text.is_none() && vector.is_none() {
@@ -90,7 +99,8 @@ impl Query {
             text,
             vector,
             model,
-            limit: (limit as usize).clamp(1, MAX_LIMIT),
+            limit: (limit as usize).clamp(1, MAX_LIMIT).min(MAX_DEPTH - offset),
+            offset,
             principals,
             memories,
         })
@@ -153,23 +163,31 @@ pub struct Indexes {
 impl Indexes {
     /// Run `query` against workspace `workspace`, whose database on this replica is `db`.
     /// Blocking: the first search of a kind builds its index from every record.
-    pub fn search(&self, workspace: u64, db: Arc<Db>, query: &Query, now_ms: u64) -> Result<Vec<Found>> {
+    /// Returns the page and whether another may follow.
+    pub fn search(&self, workspace: u64, db: Arc<Db>, query: &Query, now_ms: u64) -> Result<(Vec<Found>, bool)> {
+        let depth = query.offset + query.limit;
         let index = self.index(workspace, &db, query)?;
         let mut request = SearchRequest {
             text: query.text.clone(),
             vector: query.vector.clone(),
-            ..SearchRequest::keyword("", query.limit)
+            // One more than the page needs, to know whether another follows.
+            ..SearchRequest::keyword("", depth + 1)
         }
         .strict();
-        request.limit = query.limit;
+        request.limit = depth + 1;
         let access =
             if query.principals.is_empty() { Access::all() } else { Access::principals(query.principals.clone()) };
         let response = index.search(&db, &request, &access)?;
         let tx = db.read()?;
-        let mut out = Vec::with_capacity(response.hits.len());
+        let mut out = Vec::with_capacity(query.limit);
+        let mut seen = 0;
         for hit in response.hits {
             let Some(record) = tx.get(&hit.collection, &hit.document.id)? else { continue };
             if query.memories && expired(&record.value, now_ms) {
+                continue;
+            }
+            seen += 1;
+            if seen <= query.offset || seen > depth {
                 continue;
             }
             out.push(Found {
@@ -181,7 +199,8 @@ impl Indexes {
                 chunk: hit.chunk,
             });
         }
-        Ok(out)
+        let more = seen > depth && depth < MAX_DEPTH;
+        Ok((out, more))
     }
 
     /// Indexes this node holds now.

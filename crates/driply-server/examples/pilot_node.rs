@@ -8,6 +8,10 @@
 //! every node's, the certificate authority file, the name in the server certificates,
 //! and a writer and a reader token for the workspace (default 1). It stops when its
 //! standard input closes.
+//!
+//! Lines on standard input, each answered with one JSON line on stdout:
+//! `stop <node>` stops a node (as a crash would, from the group's side), `start <node>`
+//! starts it again on the same addresses and data, and `leader` names the leader.
 
 use driply_server::auth::ServerKey;
 use driply_server::command::Role;
@@ -17,7 +21,7 @@ use driply_server::tls::{self, TlsMaterial};
 use openraft::async_runtime::watch::WatchReceiver as _;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read as _;
+use std::io::BufRead as _;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
@@ -63,15 +67,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut listeners = BTreeMap::new();
     let mut members = BTreeMap::new();
+    let mut bound = BTreeMap::new();
     for id in 1..=count {
         let bind = || TcpListener::bind("127.0.0.1:0");
         let l = Listeners { public: bind().await?, cluster: bind().await?, private: bind().await? };
         members.insert(id, l.cluster.local_addr()?);
+        bound.insert(id, [l.public.local_addr()?, l.cluster.local_addr()?, l.private.local_addr()?]);
         listeners.insert(id, l);
     }
-    let mut nodes = BTreeMap::new();
-    for (id, l) in listeners {
-        let config = NodeConfig {
+    let config = |id: u64| -> Result<NodeConfig, Box<dyn std::error::Error>> {
+        Ok(NodeConfig {
             id,
             data_dir: dir.join(format!("node-{id}")),
             key_file: key_file.clone(),
@@ -88,8 +93,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             anchor_every: Duration::from_secs(5),
             backup_dir: None,
             accept_pilot_data_loss: true,
-        };
-        nodes.insert(id, Node::start(config, l).await?);
+        })
+    };
+    let mut nodes = BTreeMap::new();
+    for (id, l) in listeners {
+        nodes.insert(id, Node::start(config(id)?, l).await?);
     }
     nodes[&1].initialize((1..=count).collect::<BTreeSet<_>>()).await?;
 
@@ -129,14 +137,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     println!("{ready}");
 
-    // Serve until standard input closes.
-    tokio::task::spawn_blocking(|| {
-        let mut sink = Vec::new();
-        let _ = std::io::stdin().read_to_end(&mut sink);
-    })
-    .await?;
+    // Serve until standard input closes, taking commands from it.
+    let (lines_tx, mut lines) = tokio::sync::mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            if lines_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    while let Some(line) = lines.recv().await {
+        let mut words = line.split_whitespace();
+        let (verb, id) = (words.next().unwrap_or(""), words.next().and_then(|w| w.parse::<u64>().ok()));
+        let answer = match (verb, id) {
+            ("stop", Some(id)) => match nodes.remove(&id) {
+                Some(node) => match node.stop().await {
+                    Ok(()) => serde_json::json!({ "stopped": id }),
+                    Err(e) => serde_json::json!({ "error": e.to_string() }),
+                },
+                None => serde_json::json!({ "error": format!("node {id} is not running") }),
+            },
+            ("start", Some(id)) if bound.contains_key(&id) && !nodes.contains_key(&id) => {
+                match restart(&bound[&id], config(id)?).await {
+                    Ok(node) => {
+                        nodes.insert(id, node);
+                        serde_json::json!({ "started": id })
+                    }
+                    Err(e) => serde_json::json!({ "error": e.to_string() }),
+                }
+            }
+            ("leader", _) => {
+                let leader = nodes.values().find_map(|n| n.core.raft.metrics().borrow_watched().current_leader);
+                serde_json::json!({ "leader": leader, "running": nodes.keys().collect::<Vec<_>>() })
+            }
+            _ => serde_json::json!({ "error": format!("unknown command {line:?}") }),
+        };
+        println!("{answer}");
+    }
     for (_, node) in nodes {
         node.stop().await?;
     }
     Ok(())
+}
+
+/// Start a stopped node again on its old addresses. A port can stay taken for a moment
+/// after its listener closes, so binding is retried for a while.
+async fn restart(addrs: &[std::net::SocketAddr; 3], config: NodeConfig) -> Result<Node, Box<dyn std::error::Error>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let bind = |a: std::net::SocketAddr| async move {
+        loop {
+            match TcpListener::bind(a).await {
+                Ok(l) => return Ok(l),
+                Err(e) if tokio::time::Instant::now() < deadline => {
+                    let _ = e;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    let l = Listeners { public: bind(addrs[0]).await?, cluster: bind(addrs[1]).await?, private: bind(addrs[2]).await? };
+    Ok(Node::start(config, l).await?)
 }

@@ -759,15 +759,23 @@ impl Driply for ClientService {
         let core = self.0.clone();
         let p = core.check(&request, "Search", Need::Read)?;
         let r = request.into_inner();
-        let query =
-            crate::search::Query::new(r.collections, r.text, r.vector, r.model, r.limit, r.principals, r.memories)
-                .map_err(core_err)?;
+        let query = crate::search::Query::new(
+            r.collections,
+            r.text,
+            r.vector,
+            r.model,
+            r.limit,
+            r.principals,
+            r.memories,
+            r.offset,
+        )
+        .map_err(core_err)?;
         core.linearize().await?;
         let Some(db) = core.sm.workspace_db(p.workspace) else {
-            return Ok(Response::new(pb::SearchResponse { hits: Vec::new() }));
+            return Ok(Response::new(pb::SearchResponse { hits: Vec::new(), more: false }));
         };
         let now = now_ms();
-        let found = tokio::task::spawn_blocking(move || core.search.search(p.workspace, db, &query, now))
+        let (found, more) = tokio::task::spawn_blocking(move || core.search.search(p.workspace, db, &query, now))
             .await
             .map_err(|_| status("io", "the search stopped unexpectedly"))?
             .map_err(core_err)?;
@@ -788,7 +796,7 @@ impl Driply for ClientService {
                 })
             })
             .collect::<Result<_, Status>>()?;
-        Ok(Response::new(pb::SearchResponse { hits }))
+        Ok(Response::new(pb::SearchResponse { hits, more }))
     }
 
     async fn task_get(&self, request: Request<pb::TaskGetRequest>) -> Result<Response<pb::TaskState>, Status> {

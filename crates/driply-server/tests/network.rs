@@ -695,6 +695,7 @@ fn search(text: &str, vector: Vec<f32>, model: &str, principals: &[&str], memori
         limit: 10,
         principals: principals.iter().map(|p| p.to_string()).collect(),
         memories,
+        offset: 0,
     }
 }
 
@@ -840,5 +841,53 @@ async fn agents_search_lease_finish_and_remember_through_the_server() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(!c.nodes[&leader].core.search.is_empty());
+    c.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn search_pages_fit_together() {
+    let c = Cluster::start("pages").await;
+    let writer = c.issue(9, pb::Role::Writer, &[], day_from_now()).await;
+    let reader = c.issue(9, pb::Role::Reader, &[], day_from_now()).await;
+    let mut client = c.client(c.leader().await);
+    let embedder = driply_search::HashEmbedder::new(16);
+    // 25 documents with the word "report", repeated a different number of times so the
+    // ranking has no ties.
+    let docs = (0..25)
+        .map(|i| document(&format!("d{i:02}"), &format!("{} filler words", "report ".repeat(i + 1)), &["*"], &embedder))
+        .collect();
+    client.execute(authed(&writer, execute("pages", docs))).await.unwrap();
+
+    let page = |offset: u32, limit: u32| {
+        let mut r = search("report", vec![], "", &[], false);
+        r.offset = offset;
+        r.limit = limit;
+        r
+    };
+    let all = client.search(authed(&reader, page(0, 25))).await.unwrap().into_inner();
+    assert_eq!(all.hits.len(), 25);
+    assert!(!all.more);
+    let all: Vec<String> = all.hits.into_iter().map(|h| h.id).collect();
+
+    let mut paged = Vec::new();
+    let mut offset = 0;
+    let mut pages = Vec::new();
+    loop {
+        let r = client.search(authed(&reader, page(offset, 10))).await.unwrap().into_inner();
+        pages.push((r.hits.len(), r.more));
+        paged.extend(r.hits.into_iter().map(|h| h.id));
+        if !pages.last().unwrap().1 {
+            break;
+        }
+        offset += 10;
+    }
+    assert_eq!(pages, [(10, true), (10, true), (5, false)]);
+    assert_eq!(paged, all, "pages put together give the one long answer");
+
+    // Past the end: nothing; past the depth limit: refused.
+    let past = client.search(authed(&reader, page(30, 10))).await.unwrap().into_inner();
+    assert!(past.hits.is_empty() && !past.more);
+    let deep = client.search(authed(&reader, page(1000, 10))).await.unwrap_err();
+    assert_eq!(code_of(&deep), "invalid_input");
     c.stop().await;
 }

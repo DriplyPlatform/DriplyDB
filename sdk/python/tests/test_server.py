@@ -157,3 +157,44 @@ def test_agents_lease_finish_and_remember(node: dict[str, Any]) -> None:
 
 def test_the_descriptor_copy_is_shipped_with_the_package() -> None:
     assert (Path(__file__).parents[1] / "src" / "driply" / "server_api.binpb").stat().st_size > 1000
+
+
+def test_search_pages_follow_one_another(node: dict[str, Any]) -> None:
+    with connect(node, "writer") as s:
+        for i in range(23):
+            s.put_document("pages", f"p{i:02}", ("budget " * (i + 1)) + "filler")
+        whole = [h.id for h in s.search(["pages"], text="budget", limit=23)]
+        assert len(whole) == 23
+        assert [h.id for h in s.search(["pages"], text="budget", limit=10, offset=10)] == whole[10:20]
+        assert [h.id for h in s.search_all(["pages"], text="budget", page=10)] == whole
+        assert s.search(["pages"], text="budget", offset=40) == []
+
+
+def test_the_client_follows_the_leader_of_a_group(tmp_path: Path) -> None:
+    process = subprocess.Popen(
+        [str(EXE), str(tmp_path / "group"), "3"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+    assert process.stdin is not None and process.stdout is not None
+
+    def command(line: str) -> dict[str, Any]:
+        process.stdin.write(line + "\n")
+        process.stdin.flush()
+        return json.loads(process.stdout.readline())
+
+    try:
+        ready = json.loads(process.stdout.readline())
+        nodes = {int(k): v for k, v in ready["addresses"].items()}
+        follower = next(a for k, a in nodes.items() if k != ready["leader"])
+        with Server(
+            follower, ready["writer"], ca_file=ready["ca_file"], server_name=ready["server_name"], nodes=nodes
+        ) as s:
+            s.put("notes", "a", {"n": 1})  # sent on to the leader
+            assert s.address == nodes[ready["leader"]]
+            assert command(f"stop {ready['leader']}") == {"stopped": ready["leader"]}
+            s.put("notes", "b", {"n": 2})  # the group elects another; the client finds it
+            assert s.address != nodes[ready["leader"]]
+            assert s.get("notes", "a") is not None and s.get("notes", "b") is not None
+    finally:
+        process.stdin.close()
+        process.wait(timeout=60)
+        process.stdout.close()

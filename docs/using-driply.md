@@ -37,7 +37,7 @@ one process owns the file and serves the others (the DocPipe adapter's
 - **Search on the server** keeps an in-memory index on each node, per workspace and kind of
   query. It is built by the first search and kept in step from the workspace's change feed.
   It never writes to the database, so the replicas stay identical. The first search of a
-  kind after a start reads every document once; at most 100 hits per search.
+  kind after a start reads every document once; at most 100 hits per call, and further pages with `offset` (or `search_all` in Python) down to 1,000.
 - **Documents** are records in driply-search's document shape (`Document::to_value` in Rust,
   `Server.put_document` in Python), so any client that can `Put` can index.
 - **The Python client** `driply.server.Server` is pure Python (`pip install "driply[server]"`:

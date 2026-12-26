@@ -29,7 +29,7 @@ import uuid
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from .errors import (
     CancelledError,
@@ -274,6 +274,7 @@ class _Api:
     server's build writes (server_api.binpb), so no generated code is needed."""
 
     def __init__(self, channel: Any) -> None:
+        self.channel = channel
         from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
         raw = resources.files("driply").joinpath("server_api.binpb").read_bytes()
@@ -302,6 +303,11 @@ class Server:
     ``ca_file`` is the certificate authority (PEM) that signed the server's certificate;
     without it the system's roots are used. ``server_name`` is the name in that
     certificate, when it differs from the host in ``address``.
+
+    ``nodes`` (node ID to ``host:port``) are the group's other public listeners. With
+    them the client follows the leader: a node that answers "not the leader" names the
+    one that is, and a node that cannot be reached is skipped for the next. A write
+    retried on another node keeps its command ID, so the server applies it once.
     """
 
     def __init__(
@@ -313,6 +319,7 @@ class Server:
         server_name: str | None = None,
         timeout: float = 10.0,
         retries: int = 3,
+        nodes: Mapping[int, str] | None = None,
     ) -> None:
         try:
             import grpc
@@ -320,15 +327,36 @@ class Server:
             raise ImportError('driply.server needs grpcio and protobuf: pip install "driply[server]"') from e
         self._grpc = grpc
         roots = Path(ca_file).read_bytes() if ca_file else None
-        options = [("grpc.ssl_target_name_override", server_name)] if server_name else []
-        self._channel = grpc.secure_channel(address, grpc.ssl_channel_credentials(roots), options=options)
-        self._api = _Api(self._channel)
+        self._credentials = grpc.ssl_channel_credentials(roots)
+        self._options = [("grpc.ssl_target_name_override", server_name)] if server_name else []
+        self._addresses = [address] + [a for a in (nodes or {}).values() if a != address]
+        self._node_address = {int(k): v for k, v in (nodes or {}).items()}
+        self._apis: dict[str, _Api] = {}
+        self._current = address
+        self._api = self._connect(address)
         self._metadata = (("authorization", f"Bearer {token}"),)
         self._timeout = timeout
         self._retries = retries
 
+    @property
+    def address(self) -> str:
+        """The node this client sends to now."""
+        return self._current
+
     def close(self) -> None:
-        self._channel.close()
+        for api in self._apis.values():
+            api.channel.close()
+        self._apis.clear()
+
+    def _connect(self, address: str) -> _Api:
+        if address not in self._apis:
+            channel = self._grpc.secure_channel(address, self._credentials, options=self._options)
+            self._apis[address] = _Api(channel)
+        return self._apis[address]
+
+    def _switch(self, address: str) -> None:
+        self._current = address
+        self._api = self._connect(address)
 
     def __enter__(self) -> Server:
         return self
@@ -339,17 +367,29 @@ class Server:
     # --- plumbing ---------------------------------------------------------
 
     def _call(self, method: str, request: Any) -> Any:
-        """One call, retried (same request, so the same command ID) while unavailable."""
+        """One call, retried (same request, so the same command ID) while unavailable,
+        and sent on to the leader when this node is not it (with ``nodes``)."""
         attempt = 0
+        hops = 0
         while True:
             try:
                 return self._api.calls[method](request, timeout=self._timeout, metadata=self._metadata)
             except self._grpc.RpcError as e:
                 error = self._error(e)
+                known = error.leader in self._node_address if isinstance(error, NotLeaderError) else False
+                if isinstance(error, NotLeaderError) and known and hops < 2 * len(self._addresses):
+                    hops += 1
+                    self._switch(self._node_address[error.leader])  # type: ignore[index]
+                    continue
+                retry = isinstance(error, UnavailableError) or (isinstance(error, NotLeaderError) and len(self._addresses) > 1)
                 attempt += 1
-                if not isinstance(error, UnavailableError) or attempt > self._retries:
+                if not retry or attempt > self._retries * len(self._addresses):
                     raise error from None
-                time.sleep(0.2 * attempt)
+                if len(self._addresses) > 1:
+                    # Another node may lead now, or be the one still up.
+                    i = self._addresses.index(self._current) if self._current in self._addresses else -1
+                    self._switch(self._addresses[(i + 1) % len(self._addresses)])
+                time.sleep(min(0.1 * attempt, 1.0))
 
     def _error(self, e: Any) -> DriplyError:
         message = e.details() or str(e.code())
@@ -605,9 +645,44 @@ class Server:
         model: str = "",
         limit: int = 10,
         principals: Iterable[str] = (),
+        offset: int = 0,
     ) -> list[Hit]:
         """Documents by words, by a query vector (from ``model``), or both fused.
-        ``principals``: the end user's; empty means no ACL filter."""
+        ``principals``: the end user's; empty means no ACL filter. At most 100 hits a
+        call; ``offset`` skips hits, for the next page (see ``search_all``)."""
+        return self._search_page(collections, text, vector, model, limit, principals, offset)[0]
+
+    def search_all(
+        self,
+        collections: Sequence[str],
+        *,
+        text: str = "",
+        vector: Sequence[float] | None = None,
+        model: str = "",
+        principals: Iterable[str] = (),
+        page: int = 100,
+    ) -> Iterator[Hit]:
+        """Every hit, best first, a page at a time: at most 1000 (the server's depth).
+        Pages agree only while nothing is written between them."""
+        principals = list(principals)
+        offset = 0
+        while True:
+            hits, more = self._search_page(collections, text, vector, model, page, principals, offset)
+            yield from hits
+            if not more or not hits:
+                return
+            offset += len(hits)
+
+    def _search_page(
+        self,
+        collections: Sequence[str],
+        text: str,
+        vector: Sequence[float] | None,
+        model: str,
+        limit: int,
+        principals: Iterable[str],
+        offset: int,
+    ) -> tuple[list[Hit], bool]:
         request = self._api.m["SearchRequest"](
             collections=list(collections),
             text=text,
@@ -615,8 +690,10 @@ class Server:
             model=model,
             limit=limit,
             principals=list(principals),
+            offset=offset,
         )
-        return [_hit(h) for h in self._call("Search", request).hits]
+        response = self._call("Search", request)
+        return [_hit(h) for h in response.hits], response.more
 
     def recall(
         self,
