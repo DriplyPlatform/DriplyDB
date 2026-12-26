@@ -231,6 +231,17 @@ impl Command {
 }
 
 impl Op {
+    /// Whether every number this op carries is finite. The log is JSON, which has no
+    /// NaN or infinity: such an entry could be written and never read back.
+    pub fn finite(&self) -> bool {
+        match self {
+            Op::Remember { embedding, confidence, .. } => {
+                confidence.is_finite() && embedding.iter().all(|x| x.is_finite())
+            }
+            _ => true,
+        }
+    }
+
     fn logged_bytes_bound(&self) -> usize {
         let s = |x: &String| 6 * x.len();
         let b = |x: &Vec<u8>| 4 * x.len();

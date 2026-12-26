@@ -47,6 +47,10 @@ pub struct Limits {
     pub txn_lifetime: Duration,
     pub txn_idle: Duration,
     pub read_set_entries: usize,
+    /// Rows the scans of one transaction may cover, summed: commit checks them all again.
+    pub read_set_rows: u64,
+    /// Bytes of records one Scan or Search response holds; more go to the next page.
+    pub response_bytes: usize,
     pub ops_per_command: usize,
     pub open_txns_per_token: usize,
     pub open_txns_per_node: usize,
@@ -60,6 +64,8 @@ impl Default for Limits {
             txn_lifetime: Duration::from_secs(30),
             txn_idle: Duration::from_secs(10),
             read_set_entries: 10_000,
+            read_set_rows: 100_000,
+            response_bytes: 6 * 1024 * 1024,
             ops_per_command: 1_000,
             open_txns_per_token: 16,
             open_txns_per_node: 4_096,
@@ -173,6 +179,19 @@ fn to_op(op: pb::Op) -> Result<Op, Status> {
             outcome: p.outcome,
         },
         P::TaskReconcile(p) => Op::TaskReconcile { id: p.id, status: p.status, outcome: p.outcome },
+        P::Remember(p)
+            if p.embedding.len() > crate::search::MAX_DIMENSIONS
+                || !p.embedding.iter().all(|x| x.is_finite())
+                || !(0.0..=1.0).contains(&p.confidence) =>
+        {
+            return Err(status(
+                "invalid_input",
+                format!(
+                    "a memory's embedding is at most {} finite numbers and its confidence 0 to 1",
+                    crate::search::MAX_DIMENSIONS
+                ),
+            ))
+        }
         P::Remember(p) => Op::Remember {
             memory_id: p.memory_id,
             owner: p.owner,
@@ -236,8 +255,25 @@ fn bearer<T>(request: &Request<T>) -> Option<String> {
     v.strip_prefix("Bearer ").map(str::to_string)
 }
 
+/// Where a request came from, for the audit rate limit: an IPv4 address, or an IPv6
+/// /64 network (one host usually holds a whole /64).
 fn source<T>(request: &Request<T>) -> String {
-    peer_addr(request).map_or_else(|| "-".to_string(), |a| a.ip().to_string())
+    match peer_addr(request).map(|a| a.ip()) {
+        None => "-".to_string(),
+        Some(std::net::IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_none() => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+        Some(ip) => ip.to_canonical().to_string(),
+    }
+}
+
+/// Reserved names (starting with '_') hold the server's own records: no client reads them.
+fn client_name(kind: &str, name: &str) -> Result<(), Status> {
+    if name.starts_with('_') {
+        return Err(status("invalid_input", format!("{kind} names starting with '_' are reserved")));
+    }
+    Ok(())
 }
 
 impl NodeCore {
@@ -301,6 +337,9 @@ impl NodeCore {
         // Every log entry must fit in one replication message (transport::fit_append
         // splits batches, not entries). The log encodes values as JSON, about four bytes
         // per byte of a vector, so this is checked on the encoded command.
+        if !cmd.ops.iter().all(Op::finite) {
+            return Err(status("invalid_input", "numbers must be finite"));
+        }
         let size = cmd.logged_bytes_bound();
         if size > crate::transport::MAX_ENTRY_BYTES {
             self.metrics.limit_hits.fetch_add(1, Ordering::Relaxed);
@@ -348,6 +387,9 @@ impl NodeCore {
     ) -> Result<Command, Status> {
         if !(16..=64).contains(&command_id.len()) {
             return Err(status("invalid_input", "a command ID must be 16 to 64 bytes"));
+        }
+        if command_id.starts_with('_') {
+            return Err(status("invalid_input", "command IDs starting with '_' are the server's own"));
         }
         let now = now_ms();
         if first_attempt_ms == 0 || first_attempt_ms > now + MAX_CLIENT_CLOCK_AHEAD_MS {
@@ -452,7 +494,7 @@ impl NodeCore {
             version: COMMAND_VERSION,
             workspace,
             epoch: 1,
-            command_id: format!("search-kind-{}", kind.id()),
+            command_id: format!("_search-kind-{}", kind.id()),
             issued_ms: now,
             now_ms: now,
             principal: "search".to_string(),
@@ -544,7 +586,9 @@ impl NodeCore {
         }
         s.last_used = Instant::now();
         let out = f(s)?;
-        if s.reads.len() > self.limits.read_set_entries {
+        let rows: u64 =
+            s.reads.iter().map(|r| if let ReadCheck::Range { limit, .. } = r { u64::from(*limit) } else { 1 }).sum();
+        if s.reads.len() > self.limits.read_set_entries || rows > self.limits.read_set_rows {
             sessions.remove(&key);
             self.metrics.limit_hits.fetch_add(1, Ordering::Relaxed);
             return Err(status("quota_exhausted", "the transaction read too much; it was aborted"));
@@ -673,7 +717,13 @@ impl Driply for ClientService {
     async fn commit(&self, request: Request<pb::CommitRequest>) -> Result<Response<pb::CommitResponse>, Status> {
         let core = &self.0;
         let ops: Vec<Op> = request.get_ref().ops.iter().cloned().map(to_op).collect::<Result<_, _>>()?;
-        let p = core.check(&request, "Commit", Need::Write(&ops))?;
+        // A commit without writes (a read-only transaction) needs only read access.
+        let need = if ops.is_empty() { Need::Read } else { Need::Write(&ops) };
+        let p = core.check(&request, "Commit", need)?;
+        if p.agent_scoped() {
+            core.audit_denial(&source(&request), &p.token_id, "Commit", "agent-scoped tokens have no transactions");
+            return Err(status("unauthorized", "this token may not do that"));
+        }
         let req = request.into_inner();
         let key = crate::system::hex(&req.txn);
         core.sweep_sessions();
@@ -691,11 +741,14 @@ impl Driply for ClientService {
             // No session here: a retry after the leader changed, or an expired transaction.
             // Once leadership is confirmed, the command table says whether it committed.
             core.linearize().await?;
-            return match core.sm.remembers_command(p.workspace, &req.command_id).map_err(core_err)? {
+            return match core.sm.remembers_command(p.workspace, &req.command_id, &p.token_id).map_err(core_err)? {
                 Some(r) => Ok(Response::new(pb::CommitResponse { results: results(r)? })),
                 None => Err(status("unavailable", "the transaction is unknown here and did not commit; re-run it")),
             };
         };
+        if !session.read_only && ops.is_empty() && p.role == Role::Reader {
+            return Err(status("unauthorized", "this token may not do that"));
+        }
         if session.read_only {
             if !ops.is_empty() {
                 return Err(status("invalid_input", "a read-only transaction cannot write"));
@@ -727,6 +780,7 @@ impl Driply for ClientService {
         let core = &self.0;
         let p = core.check(&request, "Get", Need::Read)?;
         let req = request.into_inner();
+        client_name("collection", &req.collection)?;
         if req.txn.is_empty() {
             core.linearize().await?;
         }
@@ -748,31 +802,59 @@ impl Driply for ClientService {
         let core = &self.0;
         let p = core.check(&request, "Scan", Need::Read)?;
         let req = request.into_inner();
+        client_name("collection", &req.collection)?;
         if req.txn.is_empty() {
             core.linearize().await?;
         }
         let limit = req.limit.clamp(1, core.limits.scan_rows);
         let after = (!req.after.is_empty()).then_some(req.after.clone());
-        // One row more than asked, to tell whether there is more.
-        let rows = core
+        // Read in small pages, up to one row more than asked (to tell whether there is
+        // more), and stop early once the records returned hold `response_bytes`.
+        let budget = core.limits.response_bytes;
+        let want = limit as usize;
+        let (records, read) = core
             .sm
-            .view(p.workspace, |tx| tx.scan(&req.collection, after.as_deref(), limit as usize + 1))
+            .view(p.workspace, |tx| {
+                let mut records: Vec<pb::Record> = Vec::new();
+                let mut read: Vec<(String, u64)> = Vec::new();
+                let mut bytes = 0usize;
+                let mut cursor = after.clone();
+                'pages: while read.len() <= want {
+                    let page = tx.scan(&req.collection, cursor.as_deref(), (want + 1 - read.len()).min(32))?;
+                    let done = page.len() < (want + 1 - read.len()).min(32);
+                    for r in page {
+                        cursor = Some(r.id.clone());
+                        read.push((r.id.clone(), r.version));
+                        if records.len() == want || (!records.is_empty() && bytes >= budget) {
+                            // The row after the last returned: only to tell there is more.
+                            break 'pages;
+                        }
+                        let value = r.value.encode()?;
+                        bytes += r.id.len() + value.len();
+                        records.push(pb::Record { id: r.id, version: r.version, value });
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                Ok((records, read))
+            })
             .map_err(core_err)?
             .unwrap_or_default();
+        let more = read.len() > records.len();
         if !req.txn.is_empty() {
-            let digest = range_digest(rows.iter().map(|r| (r.id.as_str(), r.version)));
+            // The commit check re-reads what was returned and the row after it.
+            let digest = range_digest(read.iter().map(|(id, v)| (id.as_str(), *v)));
             core.with_session(&req.txn, &p, |s| {
                 s.reads.push(ReadCheck::Range {
                     collection: req.collection.clone(),
                     after: after.clone(),
-                    limit: limit + 1,
+                    limit: records.len() as u32 + 1,
                     digest,
                 });
                 Ok(())
             })?;
         }
-        let more = rows.len() > limit as usize;
-        let records = rows.into_iter().take(limit as usize).map(record).collect::<Result<_, _>>()?;
         Ok(Response::new(pb::ScanResponse { records, more }))
     }
 
@@ -800,6 +882,9 @@ impl Driply for ClientService {
         let core = self.0.clone();
         let p = core.check(&request, "Search", Need::Read)?;
         let r = request.into_inner();
+        for c in &r.collections {
+            client_name("collection", c)?;
+        }
         let query = crate::search::Query::new(
             r.collections,
             r.text,
@@ -833,6 +918,20 @@ impl Driply for ClientService {
                 });
             }
         }
+        // Hits up to `response_bytes` of records; the rest is the next page.
+        let budget = self.0.limits.response_bytes;
+        let total = found.len();
+        let mut bytes = 0usize;
+        let found: Vec<_> = found
+            .into_iter()
+            .enumerate()
+            .take_while(|(i, f)| {
+                bytes += f.record.id.len() + f.record.value.encode().map_or(0, |v| v.len());
+                *i == 0 || bytes <= budget
+            })
+            .map(|(_, f)| f)
+            .collect();
+        let more = more || found.len() < total;
         let hits = found
             .into_iter()
             .map(|f| {

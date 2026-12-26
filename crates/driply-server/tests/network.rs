@@ -88,6 +88,7 @@ struct Cluster {
     members: BTreeMap<u64, SocketAddr>,
     nodes: BTreeMap<u64, Node>,
     operator: String,
+    limits: Limits,
 }
 
 fn raft_config() -> openraft::Config {
@@ -105,6 +106,10 @@ async fn bind() -> TcpListener {
 
 impl Cluster {
     async fn start(name: &str) -> Cluster {
+        Cluster::start_with(name, Limits::default()).await
+    }
+
+    async fn start_with(name: &str, limits: Limits) -> Cluster {
         let dir = std::env::temp_dir().join(format!("driply-net-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -119,7 +124,8 @@ impl Cluster {
             members.insert(id, l.cluster.local_addr().unwrap());
             listeners.insert(id, l);
         }
-        let mut cluster = Cluster { dir, ca, key_file, members, nodes: BTreeMap::new(), operator: String::new() };
+        let mut cluster =
+            Cluster { dir, ca, key_file, members, nodes: BTreeMap::new(), operator: String::new(), limits };
         for (id, l) in listeners {
             let node = Node::start(cluster.config(id), l).await.unwrap();
             cluster.nodes.insert(id, node);
@@ -147,7 +153,7 @@ impl Cluster {
             cluster_tls: self.ca.issue(&tls::node_name(id)),
             api_tls: self.ca.issue(API_NAME),
             raft: raft_config(),
-            limits: Limits::default(),
+            limits: self.limits.clone(),
             anchor_every: Duration::from_millis(300),
             backup_dir: Some(self.dir.join(format!("backups-{id}"))),
             accept_pilot_data_loss: true,
@@ -834,7 +840,9 @@ async fn agents_search_lease_finish_and_remember_through_the_server() {
     loop {
         let dumps: Vec<Vec<String>> = c.nodes.values().map(|n| n.core.sm.dump(9).unwrap()).collect();
         if dumps.windows(2).all(|w| w[0] == w[1]) {
-            assert!(dumps[0].iter().all(|l| !l.contains("_search")), "an index wrote to the database");
+            // (The server's own record of which kinds to keep warm has its command ID.)
+            let index_rows = dumps[0].iter().filter(|l| l.replace("_search-kind-", "").contains("_search"));
+            assert_eq!(index_rows.count(), 0, "an index wrote to the database");
             break;
         }
         assert!(tokio::time::Instant::now() < deadline, "the replicas differ");
@@ -1040,4 +1048,117 @@ where
             Err(e) => panic!("{e:?}"),
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_server_refuses_what_could_break_it_or_reach_another_tokens_data() {
+    let limits = Limits { response_bytes: 2048, read_set_rows: 50, ..Limits::default() };
+    let c = Cluster::start_with("refusals", limits).await;
+    let writer = c.issue(9, pb::Role::Writer, &[], day_from_now()).await;
+    let other = c.issue(9, pb::Role::Writer, &[], day_from_now()).await;
+    let reader = c.issue(9, pb::Role::Reader, &[], day_from_now()).await;
+    let agent_a = c.issue(9, pb::Role::Writer, &["agent-a"], day_from_now()).await;
+    let agent_b = c.issue(9, pb::Role::Writer, &["agent-b"], day_from_now()).await;
+    let mut client = c.client(c.leader().await);
+    let embedder = driply_search::HashEmbedder::new(16);
+    let code = |r: Result<tonic::Response<pb::ExecuteResponse>, Status>| code_of(&r.unwrap_err()).to_string();
+
+    // Numbers JSON cannot hold never reach the log (they could not be read back).
+    for (embedding, confidence) in
+        [(vec![f32::NAN; 16], 0.5), (vec![f32::INFINITY; 16], 0.5), (vec![0.1; 16], f64::NAN), (vec![0.1; 16], 2.0)]
+    {
+        let mut op = remember("m-bad", "agent-a", "s", "x", &embedder);
+        if let Some(pb::op::Op::Remember(r)) = op.op.as_mut() {
+            r.embedding = embedding;
+            r.confidence = confidence;
+        }
+        assert_eq!(code(client.execute(authed(&agent_a, execute("bad-number", vec![op]))).await), "invalid_input");
+    }
+
+    // A memory is its owner's: another agent cannot replace it.
+    let mine = remember("m-1", "agent-a", "s", "agent a's note", &embedder);
+    client.execute(authed(&agent_a, execute("mem-a-1", vec![mine]))).await.unwrap();
+    let theirs = remember("m-1", "agent-b", "s", "overwritten", &embedder);
+    assert_eq!(code(client.execute(authed(&agent_b, execute("mem-b-1", vec![theirs]))).await), "conflict");
+    // Its owner still can.
+    let again = remember("m-1", "agent-a", "s", "agent a's newer note", &embedder);
+    client.execute(authed(&agent_a, execute("mem-a-2", vec![again]))).await.unwrap();
+
+    // Command IDs starting with '_' are the server's own.
+    assert_eq!(
+        code(client.execute(authed(&writer, execute("_search-kind-0123456789abcdef", vec![put("c", "a", 1)]))).await),
+        "invalid_input"
+    );
+
+    // A command ID's result is only its own token's, whether retried or asked for by Commit.
+    client.execute(authed(&writer, execute("writers-command", vec![put("c", "a", 1)]))).await.unwrap();
+    assert_eq!(
+        code(client.execute(authed(&other, execute("writers-command", vec![put("c", "b", 1)]))).await),
+        "conflict"
+    );
+    let ask = |token: &str| {
+        authed(
+            token,
+            pb::CommitRequest {
+                txn: vec![1; 16],
+                command_id: format!("{:-<16}", "writers-command"),
+                first_attempt_ms: now_ms(),
+                ops: vec![],
+            },
+        )
+    };
+    assert!(client.commit(ask(&writer)).await.is_ok());
+    assert_eq!(code_of(&client.commit(ask(&other)).await.unwrap_err()), "unavailable");
+
+    // Reserved collections are not for clients to read.
+    let e = client.get(authed(&reader, get(&[], "_memory", "m-1"))).await.unwrap_err();
+    assert_eq!(code_of(&e), "invalid_input");
+    let scan = |token: &str, txn: Vec<u8>, collection: &str, after: &str, limit: u32| {
+        authed(token, pb::ScanRequest { txn, collection: collection.into(), after: after.into(), limit })
+    };
+    assert_eq!(code_of(&client.scan(scan(&reader, vec![], "_cmd", "", 10)).await.unwrap_err()), "invalid_input");
+
+    // A Scan response holds about `response_bytes` of records; the rest come in pages.
+    let blobs: Vec<pb::Op> = (0..10)
+        .map(|i| {
+            op(pb::op::Op::Put(pb::Put {
+                collection: "blobs".into(),
+                id: format!("b{i}"),
+                value: Value::Bytes(vec![7; 900]).encode().unwrap(),
+            }))
+        })
+        .collect();
+    client.execute(authed(&writer, execute("blobs-load", blobs))).await.unwrap();
+    let mut seen = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = client.scan(scan(&reader, vec![], "blobs", &after, 100)).await.unwrap().into_inner();
+        assert!((1..=3).contains(&page.records.len()), "{}", page.records.len());
+        seen.extend(page.records.iter().map(|r| r.id.clone()));
+        if !page.more {
+            break;
+        }
+        after = page.records.last().unwrap().id.clone();
+    }
+    assert_eq!(seen, (0..10).map(|i| format!("b{i}")).collect::<Vec<_>>());
+
+    // The scans of one transaction may cover `read_set_rows` rows in all (the rows they
+    // read: commit reads them all again).
+    let rows: Vec<pb::Op> = (0..40).map(|i| put("many", &format!("r{i:02}"), i)).collect();
+    client.execute(authed(&writer, execute("many-load", rows))).await.unwrap();
+    let txn = client.begin(authed(&writer, pb::BeginRequest { read_only: false })).await.unwrap().into_inner().txn;
+    client.scan(scan(&writer, txn.clone(), "many", "", 30)).await.unwrap();
+    let e = client.scan(scan(&writer, txn.clone(), "many", "", 30)).await.unwrap_err();
+    assert_eq!(code_of(&e), "quota_exhausted");
+
+    // A reader can commit a read-only transaction, and only that.
+    let txn = client.begin(authed(&reader, pb::BeginRequest { read_only: true })).await.unwrap().into_inner().txn;
+    client.get(authed(&reader, get(&txn, "c", "a"))).await.unwrap();
+    let commit = pb::CommitRequest {
+        txn,
+        command_id: format!("{:-<16}", "reader-commit"),
+        first_attempt_ms: now_ms(),
+        ops: vec![],
+    };
+    client.commit(authed(&reader, commit)).await.unwrap();
 }

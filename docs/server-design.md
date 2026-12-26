@@ -663,7 +663,32 @@ code does about it today, and which test shows it. Numbers N1–N5 refer to the 
 **Not covered at all yet:** per-source connection and request rate limits on the public listener; denial of
 service in general; certificate revocation (a stolen node certificate stays valid until the CA is
 replaced); certificate rotation without restart; client certificates for clients; a fuzzed wire format
-(Raft messages are JSON inside protobuf for the pilot); rotation of the server key file (one stolen key file reads every file and every backup of the node); limits on backup size or count; the independent review.
+(Raft messages are JSON inside protobuf for the pilot); rotation of the server key file (one stolen key file reads every file and every backup of the node); limits on backup size or count; an independent review by a person (the code review below was done by Claude, reading the code).
+
+### Code review, 2026-12-26 (read by Claude, then fixed)
+
+A review that read the server's code found one high, four medium and three low issues. All
+are fixed and tested (`the_server_refuses_what_could_break_it_or_reach_another_tokens_data`
+in `tests/network.rs`), except where noted.
+
+| # | Severity | Issue | Fix |
+|---|---|---|---|
+| 1 | High | A memory with NaN or infinity in its embedding or confidence was accepted into the log. JSON has no NaN, so the entry was written as `null` and could never be read back: the node stopped, and would not start again. Any writer could do this to each leader in turn. | Refused before proposing: embeddings of at most 8,192 finite numbers, confidence 0 to 1, and every number of a command finite. |
+| 2 | Medium | An agent-scoped token could replace another agent's memory (same memory ID). | At apply, a memory owned by someone else is refused (`conflict`). |
+| 3 | Medium | A reader could make every node build and keep up to 32 indexes for its workspace, and push other workspaces' indexes out every second. | At most 8 recorded kinds and 8 indexes per workspace on a node, which makes room among its own; keeping indexes warm never pushes one out. 64 indexes per node. Recorded kinds cannot be deleted yet. |
+| 4 | Medium | A Scan could load and encode 1,001 records of up to 1.5 MB each before the message limit refused the answer. | Scans read 32 rows at a time and stop at 6 MiB of records (`more` is set); Search pages too. A search page still loads its 100 hits first. |
+| 5 | Medium | One commit could make every replica re-read up to 10 million rows (10,000 scans of 1,000 rows). | The scans of one transaction may cover 100,000 rows in all, counting the rows they read. |
+| 6 | Low-medium | The per-node audit chain's cap on sources was not enforced, and each IPv6 address counted alone. | Sources past 10,000 share one window; IPv6 sources count per /64. Not fixed: the audit write still runs on the request's thread, and the node chain has no retention. |
+| 7 | Low | The accept loop spun when out of file descriptors. | It waits 50 ms after an accept error. Not fixed: per-source connection limits. |
+| 8 | Low | Command IDs were shared by all tokens of a workspace: a sessionless Commit returned any command's result, and a client could take the ID of the server's own internal command. | A stored result records its token and is given only to it; another token's reuse of the ID is refused; agent-scoped tokens have no Commit; IDs starting with `_` are the server's. |
+| - | Low | Readers could Get and Scan reserved collections (`_cmd`, `_memory`, ...), seeing expired memories that Search hides. | Reads of names starting with `_` are refused. |
+| - | Bug | A reader could not commit a read-only transaction. | A commit without writes needs read access only. |
+
+What the review found sound: token parsing and constant-time checks, workspace binding, the
+access check of every call, that no client path reaches internal or system operations, agent
+scoping of tasks and checkpoints, search input limits, the cluster listener's mutual TLS and
+sender checks, snapshot limits and paths, TLS settings, backup names, value nesting depth, and
+that secrets never reach logs.
 
 ## 17. What `driply-core` must add
 

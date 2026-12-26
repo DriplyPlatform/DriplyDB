@@ -77,6 +77,9 @@ impl NodeAudit {
             if windows.len() >= MAX_SOURCES && !windows.contains_key(source) {
                 windows.retain(|_, w| now_ms.saturating_sub(w.start_ms) < 60_000);
             }
+            // Past MAX_SOURCES sources at once, the new ones share one window: many
+            // addresses get no more entries than one.
+            let source = if windows.len() >= MAX_SOURCES && !windows.contains_key(source) { "(many)" } else { source };
             let w = windows.entry(source.to_string()).or_insert(Window { start_ms: now_ms, written: 0, suppressed: 0 });
             if now_ms.saturating_sub(w.start_ms) >= 60_000 {
                 w.start_ms = now_ms;

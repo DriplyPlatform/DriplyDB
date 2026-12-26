@@ -155,15 +155,20 @@ fn read_u64(tx: &impl driply_core::Read, id: &str) -> Result<Option<u64>, Error>
     Ok(tx.get(RAFT, id)?.and_then(|r| r.value.as_int()).map(|i| i as u64))
 }
 
-/// A remembered command: its result and when it was applied (the command's time).
+/// A remembered command: its result, when it was applied (the command's time) and the
+/// token that sent it. Only that token is given the result again.
 #[derive(Serialize, Deserialize)]
 struct StoredResult {
     at_ms: u64,
     result: CommandResult,
+    /// Empty in results stored before tokens were recorded: any token may see those.
+    #[serde(default)]
+    principal: String,
 }
 
-fn stored_result(tx: &impl driply_core::Read, command_id: &str) -> Result<Option<CommandResult>, Error> {
-    Ok(read_json_in::<StoredResult>(tx, CMD, command_id)?.map(|s| s.result))
+/// The stored result of `command_id`, and the token that sent it.
+fn stored_result(tx: &impl driply_core::Read, command_id: &str) -> Result<Option<(CommandResult, String)>, Error> {
+    Ok(read_json_in::<StoredResult>(tx, CMD, command_id)?.map(|s| (s.result, s.principal)))
 }
 
 fn expiry_id(at_ms: u64, command_id: &str) -> String {
@@ -234,7 +239,11 @@ fn run(tx: &mut WriteTxn<'_>, cmd: &Command, now: u64) -> Result<Vec<OpResult>, 
     if issued > now.saturating_add(MAX_CLIENT_CLOCK_AHEAD_MS) {
         return Err(reject("invalid_input", "the command's first-attempt time is in the future"));
     }
-    if let Some(previous) = stored_result(tx, &cmd.command_id)? {
+    if let Some((previous, sender)) = stored_result(tx, &cmd.command_id)? {
+        if !sender.is_empty() && sender != cmd.principal {
+            // Another token's command: its result is not this token's to see.
+            return Err(reject("conflict", "this command ID was used by another token; choose a new one"));
+        }
         return Err(Stop::Retry(previous));
     }
     let epoch = read_u64(tx, EPOCH)?.unwrap_or(1);
@@ -316,6 +325,12 @@ fn run(tx: &mut WriteTxn<'_>, cmd: &Command, now: u64) -> Result<Vec<OpResult>, 
                 expires_at_ms,
             } => {
                 let kind = driply_memory::Kind::parse(kind)?;
+                // A memory belongs to its owner: another agent may not replace it.
+                if let Some(existing) = driply_memory::get(tx, memory_id)? {
+                    if existing.owner_id != *owner {
+                        return Err(reject("conflict", format!("memory {memory_id} belongs to another owner")));
+                    }
+                }
                 let mut record = driply_memory::MemoryRecord::new(memory_id, owner, scope, kind, content, now);
                 record.embedding_model_id = Some(model.clone());
                 record.source_refs = source_refs.clone();
@@ -423,7 +438,7 @@ pub fn apply_command(db: &Db, log_id: &LogId, cmd: &Command) -> Result<(CommandR
     let mut tx = db.write()?;
     if let Some(done) = read_json::<LogId>(&tx, APPLIED)? {
         if done.index() >= log_id.index() {
-            let stored = stored_result(&tx, &cmd.command_id).ok().flatten();
+            let stored = stored_result(&tx, &cmd.command_id).ok().flatten().map(|(r, _)| r);
             return Ok((stored.unwrap_or(CommandResult::NoCommand), Applied::SkippedReplay));
         }
     }
@@ -447,8 +462,10 @@ pub fn apply_command(db: &Db, log_id: &LogId, cmd: &Command) -> Result<(CommandR
         }
     };
     let valid_id = !cmd.command_id.is_empty() && cmd.command_id.len() <= MAX_COMMAND_ID_LEN;
-    if valid_id {
-        let stored = StoredResult { at_ms: now, result: result.clone() };
+    // The first result of a command ID stays: another token's refused reuse of the ID
+    // must not replace it.
+    if valid_id && stored_result(&tx, &cmd.command_id).ok().flatten().is_none() {
+        let stored = StoredResult { at_ms: now, result: result.clone(), principal: cmd.principal.clone() };
         match write_json_in(&mut tx, CMD, &cmd.command_id, &stored) {
             Ok(()) => {
                 tx.put(CMD_EXPIRY, &expiry_id(now, &cmd.command_id), &Value::Null)?;
@@ -1295,9 +1312,16 @@ impl GroupStateMachine {
         Ok(out.unwrap_or_default())
     }
 
-    /// Whether this replica still remembers `command_id` in `workspace`.
-    pub fn remembers_command(&self, workspace: u64, command_id: &str) -> Result<Option<CommandResult>, Error> {
-        Ok(self.view(workspace, |tx| stored_result(tx, command_id))?.flatten())
+    /// Whether this replica still remembers `command_id` in `workspace`, sent by the token
+    /// `principal` (or by a token not recorded).
+    pub fn remembers_command(
+        &self,
+        workspace: u64,
+        command_id: &str,
+        principal: &str,
+    ) -> Result<Option<CommandResult>, Error> {
+        let found = self.view(workspace, |tx| stored_result(tx, command_id))?.flatten();
+        Ok(found.filter(|(_, sender)| sender.is_empty() || sender == principal).map(|(r, _)| r))
     }
 }
 

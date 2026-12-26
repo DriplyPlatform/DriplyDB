@@ -32,11 +32,13 @@ use std::time::Instant;
 
 /// The collection recording a workspace's search kinds (written only by the server).
 pub const KINDS: &str = "_kinds";
-/// Search kinds a workspace may record.
-pub const MAX_KINDS: usize = 32;
+/// Search kinds a workspace may record, and indexes a node keeps for one workspace (its
+/// own least recently used goes when it needs another).
+pub const MAX_KINDS: usize = 8;
 
-/// Indexes a node keeps at once. The least recently used goes when another is needed.
-pub const MAX_INDEXES: usize = 32;
+/// Indexes a node keeps at once, over all workspaces. When full, a search that needs a
+/// new index replaces the least recently used; keeping recorded kinds warm never does.
+pub const MAX_INDEXES: usize = 64;
 pub const MAX_LIMIT: usize = 100;
 /// How deep pages go: offset + limit.
 pub const MAX_DEPTH: usize = 1000;
@@ -292,7 +294,9 @@ impl Indexes {
     pub fn warm(&self, workspace: u64, db: &Arc<Db>) -> Result<usize> {
         let mut warmed = 0;
         for kind in recorded_kinds(db)? {
-            let (index, _) = self.index(workspace, db, &kind)?;
+            // Never by pushing out another index: with the table full, a recorded kind
+            // waits for its first search.
+            let Some((index, _)) = self.index_within(workspace, db, &kind, false)? else { continue };
             index.sync(db)?;
             warmed += 1;
         }
@@ -302,12 +306,24 @@ impl Indexes {
     /// The index for `kind`: one of that kind, or one that covers it, else a new one.
     /// The flag says whether it was built now.
     fn index(&self, workspace: u64, db: &Arc<Db>, kind: &Kind) -> Result<(Arc<SearchIndex>, bool)> {
+        Ok(self.index_within(workspace, db, kind, true)?.expect("a new index may push another out"))
+    }
+
+    /// [`Indexes::index`]; `None` when a new one is needed, the table is full and `evict`
+    /// is false.
+    fn index_within(
+        &self,
+        workspace: u64,
+        db: &Arc<Db>,
+        kind: &Kind,
+        evict: bool,
+    ) -> Result<Option<(Arc<SearchIndex>, bool)>> {
         let key = (workspace, kind.key());
         let mut map = self.map.lock().map_err(|_| Error::Io("the search index table was poisoned".into()))?;
         if let Some(entry) = map.get_mut(&key) {
             if Arc::ptr_eq(&entry.db, db) {
                 entry.last_used = Instant::now();
-                return Ok((entry.index.clone(), false));
+                return Ok(Some((entry.index.clone(), false)));
             }
         }
         let covering = map
@@ -316,17 +332,31 @@ impl Indexes {
             .min_by_key(|(_, e)| (e.kind.words, e.kind.dims));
         if let Some((_, entry)) = covering {
             entry.last_used = Instant::now();
-            return Ok((entry.index.clone(), false));
+            return Ok(Some((entry.index.clone(), false)));
         }
-        if !map.contains_key(&key) && map.len() >= MAX_INDEXES {
-            if let Some(oldest) = map.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| k.clone()) {
+        if !map.contains_key(&key) {
+            // A workspace makes room among its own indexes first, so one tenant's many
+            // kinds of search do not push out another's.
+            let own = map.keys().filter(|(w, _)| *w == workspace).count();
+            let full = own >= MAX_KINDS || map.len() >= MAX_INDEXES;
+            if full && !evict {
+                return Ok(None);
+            }
+            let oldest = if own >= MAX_KINDS {
+                map.iter().filter(|((w, _), _)| *w == workspace).min_by_key(|(_, e)| e.last_used)
+            } else if map.len() >= MAX_INDEXES {
+                map.iter().min_by_key(|(_, e)| e.last_used)
+            } else {
+                None
+            };
+            if let Some(oldest) = oldest.map(|(k, _)| k.clone()) {
                 map.remove(&oldest);
             }
         }
         // Opening reads the database only; the first strict search fills the index.
         let index = Arc::new(SearchIndex::open(db, kind.config())?);
         map.insert(key, Entry { kind: kind.clone(), db: db.clone(), index: index.clone(), last_used: Instant::now() });
-        Ok((index, true))
+        Ok(Some((index, true)))
     }
 }
 

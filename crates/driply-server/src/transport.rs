@@ -61,7 +61,11 @@ pub async fn serve_tls(
     let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<tokio_rustls::server::TlsStream<TcpStream>>>(64);
     let accept = tokio::spawn(async move {
         loop {
-            let Ok((tcp, _)) = listener.accept().await else { continue };
+            let Ok((tcp, _)) = listener.accept().await else {
+                // Out of file descriptors, say: wait a little rather than spin.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            };
             let (acceptor, tx) = (acceptor.clone(), tx.clone());
             tokio::spawn(async move {
                 // A failed or slow handshake (no certificate, wrong CA, TLS 1.2) is dropped here.
