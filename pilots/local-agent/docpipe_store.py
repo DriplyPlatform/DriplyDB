@@ -61,6 +61,9 @@ def rows(output: Path, namespaces: dict[str, uuid.UUID]) -> list[ChunkRow]:
         source = json.loads(source_file.read_text("utf-8"))
         if "scanned" in source["filename"]:
             continue  # the round-2 copy of the Thai report: keep one copy of it
+        if not (folder / "chunks.json").exists() or not any(folder.glob("vectors-bge-m3-int8-*.f32")):
+            print(f"skipped {source['filename']}: no chunks or no vectors")
+            continue
         chunks = json.loads((folder / "chunks.json").read_text("utf-8"))["chunks"]
         vectors = cached_vectors(folder)
         document = uuid.uuid5(uuid.NAMESPACE_URL, source["sha256"])
@@ -87,9 +90,9 @@ def rows(output: Path, namespaces: dict[str, uuid.UUID]) -> list[ChunkRow]:
     return out
 
 
-async def run(output: Path, exe: Path, store: Path, pilot_node: Path | None) -> None:
+async def run(output: Path, exe: Path, store: Path, pilot_node: Path | None, questions: list[dict]) -> None:
     if pilot_node is not None:
-        await run_on_server(output, exe, store, pilot_node)
+        await run_on_server(output, exe, store, pilot_node, questions)
         return
     store.mkdir(parents=True, exist_ok=True)
     token, port = secrets.token_urlsafe(24), free_port()
@@ -113,13 +116,13 @@ async def run(output: Path, exe: Path, store: Path, pilot_node: Path | None) -> 
         print(f"service up on {url}; a request without the token: HTTP {refused}")
 
         index = RemoteDriplyIndex(url, token)
-        await evaluate(index, output, exe, "over HTTP")
+        await evaluate(index, output, exe, "over HTTP", questions)
     finally:
         service.terminate()
         service.wait(timeout=30)
 
 
-async def run_on_server(output: Path, exe: Path, store: Path, pilot_node: Path) -> None:
+async def run_on_server(output: Path, exe: Path, store: Path, pilot_node: Path, questions: list[dict]) -> None:
     """The same, with DocPipe on driply-server (a one-node pilot group, throwaway certificates)."""
     from docpipe.vectors_driply_server import ServerDriplyIndex
 
@@ -134,14 +137,14 @@ async def run_on_server(output: Path, exe: Path, store: Path, pilot_node: Path) 
         index = ServerDriplyIndex(
             ready["address"], ready["writer"], 1024, ca_file=ready["ca_file"], server_name=ready["server_name"]
         )
-        await evaluate(index, output, exe, "over gRPC")
+        await evaluate(index, output, exe, "over gRPC", questions)
     finally:
         node.stdin.close()
         node.wait(timeout=60)
         node.stdout.close()
 
 
-async def evaluate(index: Any, output: Path, exe: Path, how: str) -> None:
+async def evaluate(index: Any, output: Path, exe: Path, how: str, questions: list[dict]) -> None:
     if True:  # the body below was the service run; kept as it was
         namespaces = {"reports": uuid.uuid4(), "scans": uuid.uuid4()}
         all_rows = rows(output, namespaces)
@@ -158,8 +161,8 @@ async def evaluate(index: Any, output: Path, exe: Path, how: str) -> None:
             files[str(uuid.uuid5(uuid.NAMESPACE_URL, source["sha256"]))] = source["filename"]
 
         embed = ResidentEmbedder(exe, "bge-m3-int8")
-        questions = json.loads((HERE / "questions.json").read_text("utf-8"))
         first = top5 = 0
+        alone = {"dense": [0, 0], "bm25": [0, 0]}  # right file first, in the top 5
         times: list[float] = []
         for q in questions:
             wanted = q["expect"]["file"].split()
@@ -174,12 +177,19 @@ async def evaluate(index: Any, output: Path, exe: Path, how: str) -> None:
             ranked = [files[str(c.chunk.document_id)] for c in fuse({"dense": dense, "bm25": bm25})[:5]]
             first += bool(ranked) and ranked[0] in wanted
             top5 += any(f in wanted for f in ranked)
+            for name, hits in (("dense", dense), ("bm25", bm25)):
+                one = [files[str(c.chunk.document_id)] for c in fuse({name: hits})[:5]]
+                alone[name][0] += bool(one) and one[0] in wanted
+                alone[name][1] += any(f in wanted for f in one)
         embed.close()
         # A namespace sees only itself.
         crossed = await index.search_bm25(COLLECTION, Scope(namespaces["scans"]), "household debt", 5)
         print(f"{len(questions)} questions, DocPipe's fusion over Driply: right file first {first}, in top 5 {top5}")
+        for name, (f1, f5) in alone.items():
+            print(f"  {name} alone: right file first {f1}, in top 5 {f5}")
         times.sort()
-        print(f"dense + BM25 {how}: median {times[len(times) // 2]:.1f} ms, max {times[-1]:.1f} ms")
+        median, p95 = times[len(times) // 2], times[int(len(times) * 0.95)]
+        print(f"dense + BM25 {how}: median {median:.1f} ms, p95 {p95:.1f} ms, max {times[-1]:.1f} ms")
         print(f"report words searched in the scans' namespace: {len(crossed)} hits")
         await index.close()
 
@@ -191,8 +201,15 @@ def main() -> None:
     parser.add_argument("--embed", type=Path, required=True)
     parser.add_argument("--store", type=Path, default=Path("C:/Claude/pilot-docpipe-store"))
     parser.add_argument("--server", type=Path, metavar="PILOT_NODE", help="use driply-server: the built pilot_node example")
+    parser.add_argument("--questions", type=Path, default=HERE / "questions.json")
+    parser.add_argument("--titles", type=Path, metavar="MANIFEST", help="ask each paper's title (fetch_corpus.py manifest)")
     args = parser.parse_args()
-    asyncio.run(run(args.output, args.embed, args.store, args.server))
+    if args.titles:
+        manifest = json.loads(args.titles.read_text("utf-8"))
+        questions = [{"q": r["title"], "expect": {"file": r["file"]}} for r in manifest if r.get("file")]
+    else:
+        questions = json.loads(args.questions.read_text("utf-8"))
+    asyncio.run(run(args.output, args.embed, args.store, args.server, questions))
 
 
 if __name__ == "__main__":

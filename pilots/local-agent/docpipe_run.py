@@ -57,7 +57,7 @@ def write(path: Path, data: bytes | str) -> None:
     tmp.replace(path)
 
 
-async def run(inputs: Path, output: Path, pageread: Path) -> int:
+async def run(inputs: Path, output: Path, pageread: Path, shard: tuple[int, int] = (0, 1)) -> int:
     settings = Settings()
     docling = DoclingProvider(wiring.docling_config(settings), slots=1)
     ocr = PageReadProvider(pageread)
@@ -65,7 +65,9 @@ async def run(inputs: Path, output: Path, pageread: Path) -> int:
     limits = wiring.limits(settings)
     failed = 0
     files = sorted(p for p in inputs.rglob("*") if p.is_file() and p.suffix.lower() in SUFFIXES)
-    print(f"{len(files)} files in {inputs}")
+    part, parts = shard
+    files = files[part::parts]
+    print(f"{len(files)} files in {inputs}" + (f" (part {part + 1} of {parts})" if parts > 1 else ""))
     try:
         for path in files:
             data = path.read_bytes()
@@ -90,6 +92,10 @@ async def run(inputs: Path, output: Path, pageread: Path) -> int:
             except ExtractionError as exc:
                 failed += 1
                 print(f"  {path.name}: FAILED: {exc}")
+                continue
+            except Exception as exc:  # noqa: BLE001 - one bad file does not stop a corpus
+                failed += 1
+                print(f"  {path.name}: FAILED ({type(exc).__name__}): {exc}")
                 continue
             chunk_set = await chunker.chunk(result.document, result.markdown)
             chunks = chunk_set.chunks
@@ -133,9 +139,13 @@ def main() -> None:
     parser.add_argument("inputs", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--pageread", type=Path, default=Path(os.environ.get("PAGEREAD_DIR", "C:/Claude/PageRead")))
+    parser.add_argument("--shard", default="1/1", help="run part i of n (i/n): n processes share a folder")
     args = parser.parse_args()
+    part, parts = (int(x) for x in args.shard.split("/"))
+    if not 1 <= part <= parts:
+        parser.error("--shard is i/n with 1 <= i <= n")
     logging.basicConfig(level=os.environ.get("DOCPIPE_LOG_LEVEL", "WARNING"))
-    sys.exit(asyncio.run(run(args.inputs, args.output, args.pageread)))
+    sys.exit(asyncio.run(run(args.inputs, args.output, args.pageread, (part - 1, parts))))
 
 
 if __name__ == "__main__":

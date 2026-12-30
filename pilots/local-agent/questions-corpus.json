@@ -1,0 +1,194 @@
+[
+ {
+  "q": "does a person's body clock look different depending on which signal you measure it from, like phone use versus meetings",
+  "expect": {
+   "file": "2502.20602.pdf"
+  }
+ },
+ {
+  "q": "retrieving pages by looking at their images instead of extracting the text first",
+  "expect": {
+   "file": "2407.01449.pdf"
+  }
+ },
+ {
+  "q": "predicting what brain cells will do next directly from microscope recordings of the whole brain",
+  "expect": {
+   "file": "2503.00073.pdf"
+  }
+ },
+ {
+  "q": "using symmetries of a system to speed up building controllers that reach a goal while avoiding obstacles",
+  "expect": {
+   "file": "2403.11816.pdf"
+  }
+ },
+ {
+  "q": "error estimates for finite element methods applied to games with many players",
+  "expect": {
+   "file": "2402.00685.pdf"
+  }
+ },
+ {
+  "q": "generating test cases with a language model to check the rules that validate cancer registry data",
+  "expect": {
+   "file": "2404.03664.pdf"
+  }
+ },
+ {
+  "q": "an impurity particle dressed by the excitations of a supersolid made of magnetic atoms",
+  "expect": {
+   "file": "2407.03505.pdf"
+  }
+ },
+ {
+  "q": "neural network that lowers power peaks in fiber optic OFDM signals",
+  "expect": {
+   "file": "2408.14248.pdf"
+  }
+ },
+ {
+  "q": "large automatically labelled dataset of immune cells in stained tumour tissue slides",
+  "expect": {
+   "file": "2406.02618.pdf"
+  }
+ },
+ {
+  "q": "review of computer vision for following and counting fish on farms",
+  "expect": {
+   "file": "2406.17800.pdf"
+  }
+ },
+ {
+  "q": "a pretrained model that reads emergency brain CT scans for injuries",
+  "expect": {
+   "file": "2502.21106.pdf"
+  }
+ },
+ {
+  "q": "low-rank numerical method for radiation transport that stays stable and gives the right diffusion limit",
+  "expect": {
+   "file": "2402.16746.pdf"
+  }
+ },
+ {
+  "q": "how well an economic model fitted in one setting predicts behaviour in another setting",
+  "expect": {
+   "file": "2202.04796.pdf"
+  }
+ },
+ {
+  "q": "Bayesian optimization with several objectives that can be measured separately at different costs",
+  "expect": {
+   "file": "2302.01310.pdf"
+  }
+ },
+ {
+  "q": "arranging training documents so related ones sit together helps models use long context",
+  "expect": {
+   "file": "2312.17296.pdf"
+  }
+ },
+ {
+  "q": "optimal control theory for diffusion bridges in infinite-dimensional spaces",
+  "expect": {
+   "file": "2405.20630.pdf"
+  }
+ },
+ {
+  "q": "classifying types of nerve cells by their shape with machine learning",
+  "expect": {
+   "file": "2502.11591.pdf"
+  }
+ },
+ {
+  "q": "is the brain network for switching between languages stable over time in people learning a second language",
+  "expect": {
+   "file": "2401.12616.pdf"
+  }
+ },
+ {
+  "q": "automating the response to cyber attacks on smart electricity meters",
+  "expect": {
+   "file": "2403.06907.pdf"
+  }
+ },
+ {
+  "q": "computing the true value of an estimand in simulation studies by Monte Carlo",
+  "expect": {
+   "file": "2406.15285.pdf"
+  }
+ },
+ {
+  "q": "trade-off between protecting privacy and usefulness when running language models on private prompts",
+  "expect": {
+   "file": "2405.20681.pdf"
+  }
+ },
+ {
+  "q": "recovering the 3D shape of neurons from diffusion MRI with a differentiable simulator",
+  "expect": {
+   "file": "2502.01988.pdf"
+  }
+ },
+ {
+  "q": "reconstructing many shapes of a protein from electron microscopy images",
+  "expect": {
+   "file": "2407.01574.pdf"
+  }
+ },
+ {
+  "q": "what tools exist for auditing artificial intelligence systems and what is missing, based on interviews",
+  "expect": {
+   "file": "2402.17861.pdf"
+  }
+ },
+ {
+  "q": "predicting nonlinear noise for four-dimensional shaped signals with short blocks in optical fiber",
+  "expect": {
+   "file": "2502.20605.pdf"
+  }
+ },
+ {
+  "q": "self-driving car planner that learns a model of how the scene will evolve",
+  "expect": {
+   "file": "2406.08481.pdf"
+  }
+ },
+ {
+  "q": "how connected are the world's banks and how much of it is from shared shocks",
+  "expect": {
+   "file": "2402.02482.pdf"
+  }
+ },
+ {
+  "q": "compressing images so that parts relevant to a task can be sent separately",
+  "expect": {
+   "file": "2305.02586.pdf"
+  }
+ },
+ {
+  "q": "choosing the controller and key size for control systems that compute on encrypted data",
+  "expect": {
+   "file": "2302.12154.pdf"
+  }
+ },
+ {
+  "q": "atoms in a cavity forming spin patterns, helped by Doppler broadening",
+  "expect": {
+   "file": "2407.19706.pdf"
+  }
+ },
+ {
+  "q": "more than two polarization states in 2D ferroelectrics by layers sliding",
+  "expect": {
+   "file": "2403.11813.pdf"
+  }
+ },
+ {
+  "q": "hidden trigger attacks on super-resolution models that use a reference image",
+  "expect": {
+   "file": "2502.20943.pdf"
+  }
+ }
+]

@@ -28,6 +28,7 @@ files ──► DocPipe (docpipe_run.py) ──► extraction.json, document.md,
 | `docpipe_store.py` | DocPipe's environment, `driply-index` branch | DocPipe with Driply as its vector store: starts `docpipe.driply_service`, loads the chunks as DocPipe rows, scores the questions through DocPipe's own fusion. With `--server <pilot_node>`, the same on driply-server. |
 | `cluster_agents.py` | Driply's Python SDK with grpcio | six agent processes on one task queue on a three-node driply-server group while the leader is stopped three times, an agent is killed and another freezes past its lease; checks every task was done once. |
 | `server_scale.py` | Driply's Python SDK with grpcio and numpy | driply-server search time at 10,000 to 100,000 chunks, and the first search after a restart (`--nodes 3`: on a new leader after a failover). |
+| `fetch_corpus.py`, `questions-corpus.json` | Python (standard library) | fetches openly licensed arXiv papers (CC BY, CC BY-SA, CC0 only; one request every 3 s) with a manifest of titles and licenses, within a size budget; 32 questions written about them. Use with `docpipe_run.py --shard i/n` and `docpipe_store.py --questions` or `--titles`. |
 | `scan_test.py` | DocPipe's environment | makes a scanned copy of a text PDF and scores the OCR against its text layer. |
 
 ## Running it

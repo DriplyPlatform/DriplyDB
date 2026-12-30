@@ -334,8 +334,51 @@ runs through. A debug build still handles entries of a few hundred KB slowly eno
 leadership to move during a load. The binary log format the design calls for would remove
 most of that cost.
 
+## Round 4, 27 to 30 December 2026: 270 real papers through DocPipe into driply-server
+
+**The corpus.** `fetch_corpus.py` took 270 papers from arXiv: from its OAI-PMH listing, only
+papers under CC BY 4.0 (243), CC BY-SA 4.0 (20) or CC0 (7), and PDFs fetched one every 3
+seconds. They span 7 subject groups (statistics 49, computer science 47, physics 47,
+quantitative biology 45, electrical engineering 39, economics 28, finance 15). 936 MB in
+all, 8 of them long papers (up to 8 MB). The papers, DocPipe's output and the databases stay
+out of git.
+
+**DocPipe.** `docpipe_run.py --shard i/n` split the papers across three processes. 266 of
+the 270 went through: 6,383 pages, a median of 20 pages a paper (153 the most), 26 of them
+needing OCR on some pages, 13,006 chunks. The 4 that failed: three have more than DocPipe's
+200-page limit (202, 202 and 206 pages), and on one Docling passed its 600-second limit.
+Extraction took a median of 92 s a paper on this laptop's CPU. The longest times (up to 19
+hours for one paper) were the laptop in modern standby, not DocPipe: Windows logged standby
+periods each time.
+
+**Embedding.** `bridge.py --embed` gave each chunk a bge-m3 (int8) vector at 0.7 to 2.4
+chunks a second, about 3 hours for 13,006 chunks on the CPU. This is the slowest step by far.
+
+**driply-server.** `docpipe_store.py --server` loaded the chunks into a one-node group
+(release build, TLS) as DocPipe's index worker writes them, 64 rows a batch, and searched
+through DocPipe's own retrievers and rank fusion:
+
+| | 32 handwritten questions: first / top 5 | each paper's title (270): first / top 5 |
+|---|---:|---:|
+| fused (dense + BM25) | 32 / 32 | 266 / 266 |
+| dense alone | 31 / 32 | 266 / 266 |
+| BM25 alone | 30 / 30 | 266 / 266 |
+
+- Loading 13,006 rows: 8.1 s and 12.1 s on two runs (about 1,100 to 1,600 rows a second).
+- Dense + BM25 together over gRPC: median 58 to 59 ms, p95 80 to 90 ms. The first search
+  builds the indexes: 2.0 to 3.2 s.
+- A search in the other namespace found none of these papers' words.
+
+The questions in `questions-corpus.json` are paraphrases written from the abstracts, avoiding
+the titles' words. The 4 title misses are the 4 papers DocPipe could not read. Titles are an
+easy test (each names its paper in words that appear in it); they show that nothing is lost
+on the way from PDF to index, not how good the search is. Fusion found every handwritten
+question's paper first, where either retriever alone missed one or two.
+
+One run's load took 44,000 s: the laptop was in standby for most of it. It was run again.
+
 ## Not tested yet
 
 DocPipe's full stack on Driply (with Postgres, object storage and the queue running), documents
-over 100 pages and a corpus of a few hundred real documents (only search time at that size was measured, with made-up chunks), scans of real paper (these scans
+over 200 pages, scans of real paper (these scans
 were made from a clean PDF), and a `driply-server` group across machines.
