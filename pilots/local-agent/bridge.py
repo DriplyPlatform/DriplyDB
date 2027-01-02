@@ -38,6 +38,61 @@ def open_db(path: Path) -> driply.Database:
     return driply.open(path, passphrase=os.environ.get("DRIPLY_PILOT_PASSPHRASE") or None)
 
 
+def vector_prefix(folder: Path, model: str, texts: list[str]) -> Path:
+    digest = hashlib.sha256("\x00".join(texts).encode()).hexdigest()[:16]
+    return folder / f"vectors-{model}-{digest}"
+
+
+def embed_all(folders: list[Path], exe: Path, model: str, processes: int = 2) -> None:
+    """Embed every document's missing vectors in one run, so the model loads once (6 to 11 s)
+    rather than once per document, then split them into each document's file.
+
+    The run is `processes` embed-corpus processes, each on its share of the cores, one text
+    at a time. Measured on 240 of the pilot's chunks (12 cores): 2 processes at batch size 1
+    embed 2.3 chunks/s, one process at batch 8 0.85. Batch size 1 also keeps each vector
+    independent of its neighbours: the int8 model quantizes a batch as a whole, so the same
+    chunk in another batch came out at a cosine of 0.976 to 1.0 to itself."""
+    dims = DIMENSIONS[model]
+    pending: list[tuple[Path, list[str]]] = []
+    for folder in folders:
+        texts: list[str] = json.loads((folder / "embedding.json").read_text("utf-8"))
+        out = vector_prefix(folder, model, texts).with_suffix(".f32")
+        if texts and (not out.exists() or out.stat().st_size < len(texts) * dims * 4):
+            pending.append((out, texts))
+    if not pending:
+        return
+    every = [t for _, texts in pending for t in texts]
+    print(f"embedding {len(every)} chunks of {len(pending)} documents in one run")
+    # Named by what it holds, so a run that stops resumes where it was.
+    digest = hashlib.sha256("\x00\x01".join("\x00".join(t) for _, t in pending).encode()).hexdigest()[:16]
+    processes = max(1, min(processes, len(every)))
+    threads = max(1, (os.cpu_count() or 1) // processes)
+    step = -(-len(every) // processes)
+    runs = []
+    for i in range(processes):
+        work = folders[0].parent / f"_embedding-{model}-{digest}-{i}"
+        jsonl = work.with_suffix(".jsonl")
+        if not jsonl.exists():
+            part = every[i * step : (i + 1) * step]
+            jsonl.write_text("".join(json.dumps({"text": t}, ensure_ascii=False) + "\n" for t in part), "utf-8")
+        env = {**os.environ, "EMBED_THREADS": str(threads)}
+        runs.append((work, subprocess.Popen([str(exe), model, str(jsonl), str(work), "8192", "1"], env=env)))
+    if any(process.wait() != 0 for _, process in runs):
+        raise RuntimeError("embed-corpus failed; run again to resume")
+    combined = b"".join(work.with_suffix(".f32").read_bytes() for work, _ in runs)
+    if len(combined) != len(every) * dims * 4:
+        raise RuntimeError("embed-corpus wrote the wrong number of vectors")
+    at = 0
+    for out, texts in pending:
+        size = len(texts) * dims * 4
+        out.with_suffix(".part").write_bytes(combined[at : at + size])
+        out.with_suffix(".part").replace(out)
+        at += size
+    for work, _ in runs:
+        work.with_suffix(".f32").unlink()
+        work.with_suffix(".jsonl").unlink()
+
+
 def embed(exe: Path, model: str, texts: list[str], prefix: Path) -> list[list[float]]:
     """Vectors for texts, through embed-corpus (which resumes from what prefix.f32 already holds)."""
     dims = DIMENSIONS[model]
@@ -47,7 +102,7 @@ def embed(exe: Path, model: str, texts: list[str], prefix: Path) -> list[list[fl
         with tempfile.TemporaryDirectory() as tmp:
             jsonl = Path(tmp) / "texts.jsonl"
             jsonl.write_text("".join(json.dumps({"text": t}, ensure_ascii=False) + "\n" for t in texts), "utf-8")
-            subprocess.run([str(exe), model, str(jsonl), str(prefix), "8192", "8"], check=True)
+            subprocess.run([str(exe), model, str(jsonl), str(prefix), "8192", "1"], check=True)
     values = array.array("f")
     values.frombytes(out.read_bytes()[: len(texts) * dims * 4])
     if sys.byteorder != "little":
@@ -93,8 +148,7 @@ def load(folder: Path, db: driply.Database, exe: Path | None, model: str) -> tup
     doc_id = folder.name
     vectors: list[list[float]] | None = None
     if exe is not None and texts:
-        digest = hashlib.sha256("\x00".join(texts).encode()).hexdigest()[:16]
-        vectors = embed(exe, model, texts, folder / f"vectors-{model}-{digest}")
+        vectors = embed(exe, model, texts, vector_prefix(folder, model, texts))
 
     previous = db.get(SOURCES, doc_id)
     old_count = int(previous.value.get("chunks", 0)) if previous else 0
@@ -138,8 +192,11 @@ def main() -> None:
     parser.add_argument("db", type=Path)
     parser.add_argument("--embed", type=Path, help="embed-corpus executable; without it chunks are keyword-only")
     parser.add_argument("--model", default="bge-m3-int8", choices=sorted(DIMENSIONS))
+    parser.add_argument("--processes", type=int, default=2, help="embed-corpus processes sharing the cores")
     args = parser.parse_args()
     folders = sorted(p.parent for p in args.docpipe_output.glob("*/source.json"))
+    if args.embed is not None:
+        embed_all(folders, args.embed, args.model, args.processes)
     with open_db(args.db) as db:
         for folder in folders:
             name, count, new = load(folder, db, args.embed, args.model)

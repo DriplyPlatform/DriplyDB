@@ -377,6 +377,48 @@ question's paper first, where either retriever alone missed one or two.
 
 One run's load took 44,000 s: the laptop was in standby for most of it. It was run again.
 
+## Faster embedding, and no slow first search (2 January 2027)
+
+**Embedding.** Round 4 embedded 13,006 chunks in about 3 hours. Two things cost most of it:
+`bridge.py` started `embed-corpus` once per paper, and the model takes 6 to 11 s to load
+(266 loads), and it embedded 8 texts a batch. Timed on 240 of the pilot's chunks (12 cores,
+on mains power; runs on this laptop vary by up to a third, so compare within one run):
+
+| setup | chunks/s |
+|---|---:|
+| 1 process, batch 8 (round 4) | 0.85 |
+| 1 process, batch 32 | 0.73 |
+| 1 process, batch 1 | 1.17 (1.86 in a later run) |
+| 2 processes x 6 threads, batch 8 | 1.20 |
+| 2 processes x 6 threads, batch 1 | 2.29 |
+| 4 processes x 3 threads, batch 1 | 2.32 |
+
+Batches cost time here: the chunks are much the same length (about 1,500 characters), so
+padding is not the reason; ONNX Runtime simply runs one text at a time faster on this CPU.
+Batches also change the vectors: the int8 model quantizes a batch as a whole, so the same
+chunk embedded beside other chunks came out at a cosine of 0.976 to 1.0 to itself. At batch
+size 1 a vector depends on its text only (two runs gave identical bytes), as a query's does.
+
+`bridge.py` now embeds every paper's missing vectors in one run of two processes at batch 1
+(`--processes`, `EMBED_THREADS` in `embed-corpus`), loading the model once per process.
+From the table, about 2.7 times round 4's rate: roughly 1.5 hours for the corpus instead of 3.
+
+**The first search.** A node built a kind of search index the first time it was asked one,
+from every record: 2.0 to 3.2 s at 13,006 chunks. driply-server now has `PrepareSearch`:
+a writer names the kind before loading, every node builds it then and keeps it up every
+second as records arrive. DocPipe's adapter prepares words and vectors for each collection
+it ensures. Rerun of the 32 questions:
+
+| | before | prepared |
+|---|---:|---:|
+| load 13,006 rows | 8.1 to 12.1 s | 10.7 s |
+| dense + BM25, median / p95 | 58 / 90 ms | 42 / 59 ms |
+| slowest search (the first) | 2,000 to 3,200 ms | 61 ms |
+| right paper first (fused) | 32 of 32 | 32 of 32 |
+
+The median fell too: one index with words and vectors now answers both of DocPipe's
+searches, where before each built its own.
+
 ## Not tested yet
 
 DocPipe's full stack on Driply (with Postgres, object storage and the queue running), documents

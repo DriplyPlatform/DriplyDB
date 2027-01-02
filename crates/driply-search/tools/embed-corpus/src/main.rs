@@ -15,7 +15,7 @@
 //! so a long-running agent pays for loading the model once.
 //!
 //! The model is downloaded into `FASTEMBED_CACHE_DIR` (default `.fastembed_cache` in
-//! the current directory).
+//! the current directory). `EMBED_THREADS` sets ONNX Runtime's threads (default: every core).
 
 use fastembed::{Bgem3Embedding, Bgem3InitOptions, Bgem3Model, EmbeddingModel, TextEmbedding, TextInitOptions};
 use std::io::{BufRead, Write};
@@ -47,32 +47,25 @@ fn main() {
     let batch: usize = args.get(5).map_or(16, |s| s.parse().unwrap());
     let cache: std::path::PathBuf =
         std::env::var("FASTEMBED_CACHE_DIR").unwrap_or_else(|_| ".fastembed_cache".into()).into();
+    let threads: Option<usize> = std::env::var("EMBED_THREADS").ok().map(|s| s.parse().expect("EMBED_THREADS"));
     let text_model = |model: EmbeddingModel| {
-        Model::Text(
-            TextEmbedding::try_new(
-                TextInitOptions::new(model)
-                    .with_max_length(max_tokens)
-                    .with_cache_dir(cache.clone())
-                    .with_show_download_progress(true),
-            )
-            .expect("load model"),
-        )
+        let mut options = TextInitOptions::new(model)
+            .with_max_length(max_tokens)
+            .with_cache_dir(cache.clone())
+            .with_show_download_progress(true);
+        options.intra_threads = threads;
+        Model::Text(TextEmbedding::try_new(options).expect("load model"))
     };
     let (mut model, dims, prefix) = match args[1].as_str() {
         "bge-m3" => (text_model(EmbeddingModel::BGEM3), 1024, ""),
-        "bge-m3-int8" => (
-            Model::Bgem3(
-                Bgem3Embedding::try_new(
-                    Bgem3InitOptions::new(Bgem3Model::BGEM3Q)
-                        .with_max_length(max_tokens)
-                        .with_cache_dir(cache.clone())
-                        .with_show_download_progress(true),
-                )
-                .expect("load model"),
-            ),
-            1024,
-            "",
-        ),
+        "bge-m3-int8" => {
+            let mut options = Bgem3InitOptions::new(Bgem3Model::BGEM3Q)
+                .with_max_length(max_tokens)
+                .with_cache_dir(cache.clone())
+                .with_show_download_progress(true);
+            options.intra_threads = threads;
+            (Model::Bgem3(Bgem3Embedding::try_new(options).expect("load model")), 1024, "")
+        }
         "multilingual-e5-small" => (text_model(EmbeddingModel::MultilingualE5Small), 384, "passage: "),
         other => panic!("unknown model {other}"),
     };
