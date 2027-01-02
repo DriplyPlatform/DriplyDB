@@ -22,16 +22,19 @@ use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, VoteRequest, VoteResponse};
 use openraft::OptionalSend;
 use rustls::pki_types::ServerName;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::io::{self, Read as _, Write as _};
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt as _;
-use tonic::transport::server::{Router, TcpConnectInfo, TlsConnectInfo};
+use tonic::transport::server::{Connected, Router, TcpConnectInfo, TlsConnectInfo};
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status, Streaming};
 
@@ -49,6 +52,102 @@ const CHUNK: usize = 1024 * 1024;
 pub const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// A TLS handshake that takes longer than this is dropped.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connections (handshakes included) one listener keeps open from one source: an IPv4
+/// address, or an IPv6 /64. Past this a new one is closed at once. PILOT VALUE.
+pub const MAX_CONNECTIONS_PER_SOURCE: usize = 64;
+/// Connections one listener keeps open in all. PILOT VALUE.
+pub const MAX_CONNECTIONS: usize = 4096;
+
+/// The source a connection is counted under: IPv6 addresses per /64, since one host
+/// commonly holds a whole /64.
+fn source_of(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+        v4 => v4,
+    }
+}
+
+/// Open connections of one listener, per source and in all.
+#[derive(Default)]
+struct Connections {
+    open: Mutex<HashMap<IpAddr, usize>>,
+}
+
+/// One open connection: its slot is given back when it is dropped.
+struct Slot {
+    connections: Arc<Connections>,
+    source: IpAddr,
+}
+
+impl Connections {
+    fn take(self: &Arc<Self>, ip: IpAddr) -> Option<Slot> {
+        let source = source_of(ip);
+        let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
+        let total: usize = open.values().sum();
+        let mine = open.get(&source).copied().unwrap_or(0);
+        if total >= MAX_CONNECTIONS || mine >= MAX_CONNECTIONS_PER_SOURCE {
+            return None;
+        }
+        open.insert(source, mine + 1);
+        Some(Slot { connections: self.clone(), source })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut open = self.connections.open.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = open.get_mut(&self.source) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.source);
+            }
+        }
+    }
+}
+
+/// A TLS stream that holds its connection's slot while it is open.
+struct Counted {
+    stream: tokio_rustls::server::TlsStream<TcpStream>,
+    _slot: Slot,
+}
+
+impl Connected for Counted {
+    type ConnectInfo = <tokio_rustls::server::TlsStream<TcpStream> as Connected>::ConnectInfo;
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.stream.connect_info()
+    }
+}
+
+impl AsyncRead for Counted {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+}
 
 /// Serve `router` on `listener`, TLS only, until `shutdown` completes.
 pub async fn serve_tls(
@@ -58,19 +157,22 @@ pub async fn serve_tls(
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), tonic::transport::Error> {
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
-    let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<tokio_rustls::server::TlsStream<TcpStream>>>(64);
+    let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Counted>>(64);
+    let connections = Arc::new(Connections::default());
     let accept = tokio::spawn(async move {
         loop {
-            let Ok((tcp, _)) = listener.accept().await else {
+            let Ok((tcp, from)) = listener.accept().await else {
                 // Out of file descriptors, say: wait a little rather than spin.
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 continue;
             };
+            // Over the source's or the listener's limit: closed before the handshake.
+            let Some(slot) = connections.take(from.ip()) else { continue };
             let (acceptor, tx) = (acceptor.clone(), tx.clone());
             tokio::spawn(async move {
                 // A failed or slow handshake (no certificate, wrong CA, TLS 1.2) is dropped here.
                 if let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
-                    let _ = tx.send(Ok(stream)).await;
+                    let _ = tx.send(Ok(Counted { stream, _slot: slot })).await;
                 }
             });
         }
@@ -565,6 +667,31 @@ mod tests {
     use super::*;
     use crate::{Command, Op};
     use openraft::EntryPayload;
+
+    #[test]
+    fn connections_are_limited_per_source_and_in_all() {
+        let c = Arc::new(Connections::default());
+        let one: IpAddr = "10.0.0.1".parse().unwrap();
+        let mut held: Vec<Slot> = (0..MAX_CONNECTIONS_PER_SOURCE).map(|_| c.take(one).unwrap()).collect();
+        assert!(c.take(one).is_none(), "one source is capped");
+        assert!(c.take("10.0.0.2".parse().unwrap()).is_some(), "another source is not");
+        held.pop();
+        assert!(c.take(one).is_some(), "a closed connection gives its slot back");
+        drop(held);
+        // An IPv6 /64 is one source; an IPv4-mapped address is its IPv4 address.
+        let v6 = |i: u16| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, i));
+        let held: Vec<Slot> = (0..MAX_CONNECTIONS_PER_SOURCE as u16).map(|i| c.take(v6(i)).unwrap()).collect();
+        assert!(c.take(v6(999)).is_none());
+        assert_eq!(source_of("::ffff:10.0.0.1".parse().unwrap()), one);
+        drop(held);
+        // The listener's cap counts every source.
+        let held: Vec<Slot> = (0..MAX_CONNECTIONS)
+            .map(|i| c.take(IpAddr::V4(std::net::Ipv4Addr::from(0x0a01_0000 + i as u32))).unwrap())
+            .collect();
+        assert!(c.take("192.168.1.1".parse().unwrap()).is_none());
+        drop(held);
+        assert!(c.open.lock().unwrap().is_empty());
+    }
 
     fn log_id(index: u64) -> crate::LogId {
         serde_json::from_str(&format!(r#"{{"leader_id":{{"term":1,"node_id":1}},"index":{index}}}"#)).unwrap()

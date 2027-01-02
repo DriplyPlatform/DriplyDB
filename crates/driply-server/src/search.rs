@@ -28,7 +28,7 @@ use driply_search::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The collection recording a workspace's search kinds (written only by the server).
 pub const KINDS: &str = "_kinds";
@@ -44,6 +44,10 @@ pub const MAX_LIMIT: usize = 100;
 pub const MAX_DEPTH: usize = 1000;
 pub const MAX_TEXT_BYTES: usize = 4096;
 pub const MAX_DIMENSIONS: usize = 8192;
+/// How long a node keeps an index whose kind is not recorded after its last search.
+pub const UNRECORDED_IDLE: Duration = Duration::from_secs(60);
+/// The longest embedding model name a prepared kind may give.
+pub const MAX_MODEL_BYTES: usize = 256;
 pub const MAX_COLLECTIONS: usize = 16;
 pub const MAX_PRINCIPALS: usize = 256;
 
@@ -147,6 +151,35 @@ pub struct Kind {
 }
 
 impl Kind {
+    /// The kind a client asks to prepare ([`Indexes::warm`] then keeps it built), checked
+    /// as a search's would be.
+    pub fn new(collections: Vec<String>, words: bool, model: String, dims: usize, memories: bool) -> Result<Kind> {
+        let mut collections = collections;
+        collections.sort();
+        collections.dedup();
+        if memories {
+            collections = vec![driply_memory::COLLECTION.to_string()];
+        } else {
+            if collections.is_empty() || collections.len() > MAX_COLLECTIONS {
+                return Err(Error::invalid(format!("search 1 to {MAX_COLLECTIONS} collections")));
+            }
+            if collections.iter().any(|c| c.starts_with('_')) {
+                return Err(Error::invalid("collection names starting with '_' are reserved"));
+            }
+        }
+        if dims > MAX_DIMENSIONS || (dims == 0) != model.is_empty() || model.len() > MAX_MODEL_BYTES {
+            return Err(Error::invalid(format!(
+                "vectors need a model name (at most {MAX_MODEL_BYTES} bytes) and 1 to {MAX_DIMENSIONS} dimensions"
+            )));
+        }
+        if !words && dims == 0 {
+            return Err(Error::invalid("a search kind needs words, vectors, or both"));
+        }
+        let kind = Kind { memories, collections, words, model, dims };
+        debug_assert!(kind.valid());
+        Ok(kind)
+    }
+
     fn key(&self) -> String {
         let words = if self.words { "words" } else { "" };
         let kind = if self.memories { "memories" } else { "documents" };
@@ -293,7 +326,16 @@ impl Indexes {
     /// this replica's database `db`. Blocking. Kinds that cannot be read are skipped.
     pub fn warm(&self, workspace: u64, db: &Arc<Db>) -> Result<usize> {
         let mut warmed = 0;
-        for kind in recorded_kinds(db)? {
+        let recorded = recorded_kinds(db)?;
+        // An index whose kind is not recorded (dropped, or never recorded because the
+        // workspace's kinds were full) is let go once no search has used it for a while.
+        {
+            let mut map = self.map.lock().map_err(|_| Error::Io("the search index table was poisoned".into()))?;
+            map.retain(|(w, key), e| {
+                *w != workspace || e.last_used.elapsed() < UNRECORDED_IDLE || recorded.iter().any(|k| k.key() == *key)
+            });
+        }
+        for kind in recorded {
             // Never by pushing out another index: with the table full, a recorded kind
             // waits for its first search.
             let Some((index, _)) = self.index_within(workspace, db, &kind, false)? else { continue };

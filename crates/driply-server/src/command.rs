@@ -217,6 +217,13 @@ pub enum Op {
         action: String,
         target: String,
     },
+
+    // --- added later: the binary log names a variant by its place, so new ones go last ---
+    /// Stop recording a kind of search index in the workspace (by `Kind::id`): nodes
+    /// then drop its index once it goes unused. Proposed by the server (DropSearch).
+    SearchKindDrop {
+        kind_id: String,
+    },
 }
 
 impl Command {
@@ -279,6 +286,7 @@ impl Op {
             Op::TokenRevoke { token_id } => s(token_id),
             Op::AuditAnchor { hash, .. } => s(hash),
             Op::AuditNote { action, target } => s(action) + s(target),
+            Op::SearchKindDrop { kind_id } => s(kind_id),
         }
     }
 

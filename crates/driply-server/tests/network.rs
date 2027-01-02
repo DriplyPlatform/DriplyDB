@@ -961,6 +961,142 @@ async fn every_node_keeps_the_search_indexes_warm_so_a_new_leader_is_ready() {
     c.stop().await;
 }
 
+fn prepare(collections: &[&str], words: bool, model: &str, dims: u32) -> pb::PrepareSearchRequest {
+    pb::PrepareSearchRequest {
+        collections: collections.iter().map(|c| c.to_string()).collect(),
+        words,
+        model: model.into(),
+        dims,
+        memories: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prepared_search_kind_is_built_before_the_first_search() {
+    let c = Cluster::start("prepare").await;
+    let writer = c.issue(9, pb::Role::Writer, &[], day_from_now()).await;
+    let reader = c.issue(9, pb::Role::Reader, &[], day_from_now()).await;
+    let agent = c.issue(9, pb::Role::Writer, &["a1"], day_from_now()).await;
+    let embedder = driply_search::HashEmbedder::new(16);
+    let model = driply_search::Embedder::model_id(&embedder).to_string();
+    let leader = c.leader().await;
+
+    // Readers and agent-scoped tokens may not; a kind is checked as a search would be.
+    for token in [&reader, &agent] {
+        let e = c.client(leader).prepare_search(authed(token, prepare(&["docs"], true, "", 0))).await.unwrap_err();
+        assert_eq!(code_of(&e), "unauthorized");
+    }
+    for bad in [
+        prepare(&["docs"], false, "", 0),
+        prepare(&["docs"], true, &model, 0),
+        prepare(&["docs"], true, "", 16),
+        prepare(&["_search_kinds"], true, "", 0),
+        prepare(&[], true, "", 0),
+        prepare(&["docs"], true, &model, 9000),
+    ] {
+        let e = c.client(leader).prepare_search(authed(&writer, bad)).await.unwrap_err();
+        assert_eq!(code_of(&e), "invalid_input", "{e}");
+    }
+
+    // Prepared before any record: every node builds it and keeps it up as records arrive.
+    let r = c.client(leader).prepare_search(authed(&writer, prepare(&["docs"], true, &model, 16))).await.unwrap();
+    assert!(r.into_inner().recorded);
+    for node in c.nodes.values() {
+        let core = node.core.clone();
+        eventually("every node builds the prepared kind", || core.search.len() == 1).await;
+    }
+    let docs = (0..50).map(|i| document(&format!("d{i:02}"), &format!("tariff report number {i}"), &["*"], &embedder));
+    c.client(leader).execute(authed(&writer, execute("prep-1", docs.collect()))).await.unwrap();
+    // The same kind again, or one it covers, records nothing.
+    for again in
+        [prepare(&["docs"], true, &model, 16), prepare(&["docs"], true, "", 0), prepare(&["docs"], false, &model, 16)]
+    {
+        assert!(!c.client(leader).prepare_search(authed(&writer, again)).await.unwrap().into_inner().recorded);
+    }
+    // Searches of each part are answered by the prepared index: none builds another.
+    let v = embedder.embed_one("tariff report");
+    for q in [
+        search("tariff", v.clone(), &model, &[], false),
+        search("tariff", vec![], "", &[], false),
+        search("", v, &model, &[], false),
+    ] {
+        assert_eq!(c.client(leader).search(authed(&reader, q)).await.unwrap().into_inner().hits.len(), 10);
+    }
+    assert!(c.nodes.values().all(|n| n.core.search.len() == 1), "no search built an index");
+    let db = c.nodes[&leader].core.sm.workspace_db(9).unwrap();
+    assert_eq!(driply_server::search::recorded_kinds(&db).unwrap().len(), 1);
+
+    // A workspace records at most MAX_KINDS kinds.
+    for i in 1..driply_server::search::MAX_KINDS {
+        let name = format!("c{i}");
+        c.client(leader).prepare_search(authed(&writer, prepare(&[&name], true, "", 0))).await.unwrap();
+    }
+    let e =
+        c.client(leader).prepare_search(authed(&writer, prepare(&["one-too-many"], true, "", 0))).await.unwrap_err();
+    assert_eq!(code_of(&e), "quota_exhausted");
+
+    // Dropping a kind frees its place; only the exact kind is dropped.
+    let e = c.client(leader).drop_search(authed(&reader, prepare(&["c1"], true, "", 0))).await.unwrap_err();
+    assert_eq!(code_of(&e), "unauthorized");
+    let dropped = c.client(leader).drop_search(authed(&writer, prepare(&["c1"], true, "", 0))).await.unwrap();
+    assert!(dropped.into_inner().dropped);
+    assert!(
+        !c.client(leader)
+            .drop_search(authed(&writer, prepare(&["c1"], true, "", 0)))
+            .await
+            .unwrap()
+            .into_inner()
+            .dropped
+    );
+    assert!(
+        !c.client(leader)
+            .drop_search(authed(&writer, prepare(&["docs"], true, "", 0)))
+            .await
+            .unwrap()
+            .into_inner()
+            .dropped
+    );
+    assert_eq!(driply_server::search::recorded_kinds(&db).unwrap().len(), driply_server::search::MAX_KINDS - 1);
+    // Recorded again later, it is recorded (not taken for a retry of the first record).
+    let again = c.client(leader).prepare_search(authed(&writer, prepare(&["c1"], true, "", 0))).await.unwrap();
+    assert!(again.into_inner().recorded);
+    assert_eq!(driply_server::search::recorded_kinds(&db).unwrap().len(), driply_server::search::MAX_KINDS);
+    c.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_source_may_hold_only_so_many_connections() {
+    use tokio::io::AsyncReadExt as _;
+    let c = Cluster::start("conns").await;
+    let writer = c.issue(9, pb::Role::Writer, &[], day_from_now()).await;
+    let leader = c.leader().await;
+    let addr = c.nodes[&leader].public_addr;
+    // Connections that never finish their handshake hold their places (up to the
+    // handshake timeout); the first client channel of the test holds none yet.
+    let mut held = Vec::new();
+    for _ in 0..driply_server::transport::MAX_CONNECTIONS_PER_SOURCE {
+        held.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+    }
+    // Let the listener take them all before the next one.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut extra = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), extra.read(&mut buf)).await;
+    assert!(matches!(read, Ok(Ok(0)) | Ok(Err(_))), "the connection past the limit is closed: {read:?}");
+    // Once they close, clients connect again.
+    drop(held);
+    let mut ok = false;
+    for _ in 0..50 {
+        if c.client(leader).info(authed(&writer, pb::InfoRequest {})).await.is_ok() {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok, "a client connects once the held connections are closed");
+    c.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     debug_assertions,

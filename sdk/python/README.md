@@ -128,6 +128,10 @@ a leader stops takes about 0.6 to 1 s.
 A search returns at most 100 hits; `search(..., offset=100)` gets the next page, and
 `search_all(...)` follows the pages, best first, down to 1,000 hits.
 
+Call `prepare_search(["docs"], model="bge-m3", dims=1024)` before loading a collection, so
+every node builds its index as records arrive and the first search does not build it from
+every record. `drop_search(...)` with the same arguments stops that. Writers only.
+
 Several operations go in one command with `execute([s.op_put(...), s.op_put_if(...)])`: all or
 nothing. Messages are built at run time from `server_api.binpb`, a copy of the server's
 protocol that a Rust test keeps current. `tests/test_server.py` runs against a real server when

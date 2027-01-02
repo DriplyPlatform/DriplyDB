@@ -231,6 +231,9 @@ pub enum Need<'a> {
     CheckpointRead(&'a str),
     /// Anything a valid client token may do (Info).
     AnyClient,
+    /// Have every node keep a search index of a new kind (PrepareSearch): it costs
+    /// memory on every node, so writers only.
+    PrepareSearch,
     /// Operator calls (private listener).
     Operator,
 }
@@ -269,6 +272,12 @@ pub fn authorize(p: &Principal, need: Need<'_>) -> Result<(), &'static str> {
     }
     match need {
         Need::AnyClient | Need::Read | Need::CheckpointRead(_) => Ok(()),
+        Need::PrepareSearch => {
+            if p.role < Role::Writer {
+                return Err("a reader token cannot prepare a search index");
+            }
+            Ok(())
+        }
         Need::Write(ops) => {
             if p.role < Role::Writer {
                 return Err("a reader token cannot write");

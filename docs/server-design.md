@@ -675,14 +675,23 @@ in `tests/network.rs`), except where noted.
 |---|---|---|---|
 | 1 | High | A memory with NaN or infinity in its embedding or confidence was accepted into the log. JSON has no NaN, so the entry was written as `null` and could never be read back: the node stopped, and would not start again. Any writer could do this to each leader in turn. | Refused before proposing: embeddings of at most 8,192 finite numbers, confidence 0 to 1, and every number of a command finite. |
 | 2 | Medium | An agent-scoped token could replace another agent's memory (same memory ID). | At apply, a memory owned by someone else is refused (`conflict`). |
-| 3 | Medium | A reader could make every node build and keep up to 32 indexes for its workspace, and push other workspaces' indexes out every second. | At most 8 recorded kinds and 8 indexes per workspace on a node, which makes room among its own; keeping indexes warm never pushes one out. 64 indexes per node. Recorded kinds cannot be deleted yet. |
+| 3 | Medium | A reader could make every node build and keep up to 32 indexes for its workspace, and push other workspaces' indexes out every second. | At most 8 recorded kinds and 8 indexes per workspace on a node, which makes room among its own; keeping indexes warm never pushes one out. 64 indexes per node. Since 2027-01-02 a writer can drop a recorded kind (DropSearch); a node lets go of an index whose kind is not recorded after a minute unused. |
 | 4 | Medium | A Scan could load and encode 1,001 records of up to 1.5 MB each before the message limit refused the answer. | Scans read 32 rows at a time and stop at 6 MiB of records (`more` is set); Search pages too. A search page still loads its 100 hits first. |
 | 5 | Medium | One commit could make every replica re-read up to 10 million rows (10,000 scans of 1,000 rows). | The scans of one transaction may cover 100,000 rows in all, counting the rows they read. |
-| 6 | Low-medium | The per-node audit chain's cap on sources was not enforced, and each IPv6 address counted alone. | Sources past 10,000 share one window; IPv6 sources count per /64. Not fixed: the audit write still runs on the request's thread, and the node chain has no retention. |
-| 7 | Low | The accept loop spun when out of file descriptors. | It waits 50 ms after an accept error. Not fixed: per-source connection limits. |
+| 6 | Low-medium | The per-node audit chain's cap on sources was not enforced, and each IPv6 address counted alone. | Sources past 10,000 share one window; IPv6 sources count per /64. Since 2027-01-02 the request thread only queues an entry; one writer thread appends queued entries in batches (a full queue drops and counts them, and the next entry carries the count), and the chain keeps its newest 1,000,000 entries. |
+| 7 | Low | The accept loop spun when out of file descriptors. | It waits 50 ms after an accept error. Since 2027-01-02 each listener keeps at most 64 connections (handshakes included) per source, an IPv4 address or an IPv6 /64, and 4,096 in all; past that a connection is closed before its handshake. |
 | 8 | Low | Command IDs were shared by all tokens of a workspace: a sessionless Commit returned any command's result, and a client could take the ID of the server's own internal command. | A stored result records its token and is given only to it; another token's reuse of the ID is refused; agent-scoped tokens have no Commit; IDs starting with `_` are the server's. |
 | - | Low | Readers could Get and Scan reserved collections (`_cmd`, `_memory`, ...), seeing expired memories that Search hides. | Reads of names starting with `_` are refused. |
 | - | Bug | A reader could not commit a read-only transaction. | A commit without writes needs read access only. |
+
+**Search indexes before the first search (2027-01-02).** A node builds an index for a
+kind of search the first time it is asked one, from every record: 2 to 3 s for 13,000
+chunks in the pilot. `PrepareSearch` records a kind before any search, so every node
+builds it at once and keeps it up (every second) as records arrive; the first search then
+finds it ready. DocPipe's adapter prepares words and vectors for each collection it
+ensures. `DropSearch` stops recording exactly one kind. Both need a writer token, as a
+kind costs memory on every node. The record and drop commands get a new ID each time, so a
+kind dropped and recorded again is not taken for a retry.
 
 What the review found sound: token parsing and constant-time checks, workspace binding, the
 access check of every call, that no client path reaches internal or system operations, agent

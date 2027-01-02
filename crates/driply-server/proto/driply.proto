@@ -42,6 +42,15 @@ service Driply {
   // workspace, built on the first search and kept in step from the workspace's change
   // feed; it is never written to the database, so replicas stay identical.
   rpc Search(SearchRequest) returns (SearchResponse);
+  // Have every node build and keep an index of this kind from now on, so it fills as
+  // records arrive and the first search does not build it from every record. Writers
+  // only. Idempotent: a kind already recorded, or covered by one, changes nothing. A
+  // workspace records at most 8 kinds (quota_exhausted past that).
+  rpc PrepareSearch(PrepareSearchRequest) returns (PrepareSearchResponse);
+  // Stop recording exactly this kind (not kinds that cover it). Each node drops its index
+  // once no search has used it for a minute; a later search of the kind records it again.
+  // Writers only.
+  rpc DropSearch(PrepareSearchRequest) returns (DropSearchResponse);
   // A task's current state. Linearizable.
   rpc TaskGet(TaskGetRequest) returns (TaskState);
 }
@@ -158,6 +167,21 @@ message SearchRequest {
   // Hits to skip, for the next page: ask again with offset = offset + limit while `more` is set.
   // offset + limit is at most 1000. Pages agree only while nothing is written between them.
   uint32 offset = 8;
+}
+message PrepareSearchRequest {
+  repeated string collections = 1;  // as in SearchRequest; ignored with `memories`
+  bool words = 2;                   // search by words
+  string model = 3;                 // with `dims`: search by vectors of this model
+  uint32 dims = 4;                  // 0: no vectors
+  bool memories = 5;
+}
+message PrepareSearchResponse {
+  string kind_id = 1;
+  bool recorded = 2;                // false: this kind, or one that covers it, was recorded already
+}
+message DropSearchResponse {
+  string kind_id = 1;
+  bool dropped = 2;                 // false: it was not recorded
 }
 message SearchHit {
   string collection = 1;

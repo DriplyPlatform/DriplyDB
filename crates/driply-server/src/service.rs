@@ -335,8 +335,7 @@ impl NodeCore {
     /// Propose a command and wait for its result.
     pub async fn propose(&self, cmd: Command) -> Result<CommandResult, Status> {
         // Every log entry must fit in one replication message (transport::fit_append
-        // splits batches, not entries). The log encodes values as JSON, about four bytes
-        // per byte of a vector, so this is checked on the encoded command.
+        // splits batches, not entries), so this is checked on a bound of the logged size.
         if !cmd.ops.iter().all(Op::finite) {
             return Err(status("invalid_input", "numbers must be finite"));
         }
@@ -489,21 +488,34 @@ impl NodeCore {
     /// Record a search kind in `workspace` (an internal command, see [`crate::search`]).
     pub async fn record_search_kind(&self, workspace: u64, kind: &crate::search::Kind) -> Result<(), Status> {
         let json = serde_json::to_string(kind).map_err(|_| status("internal", "a search kind did not encode"))?;
+        self.propose_search(workspace, "kind", &kind.id(), Op::SearchKind { kind: json }).await.map(|_| ())
+    }
+
+    /// Stop recording `kind` in `workspace`; whether it was recorded.
+    pub async fn drop_search_kind(&self, workspace: u64, kind: &crate::search::Kind) -> Result<bool, Status> {
+        let id = kind.id();
+        let result = self.propose_search(workspace, "drop", &id, Op::SearchKindDrop { kind_id: id.clone() }).await?;
+        Ok(matches!(result, CommandResult::Applied { results } if results == [OpResult::Deleted(true)]))
+    }
+
+    /// An internal search command. Its ID is new each time (applying it is idempotent),
+    /// so a kind dropped and later recorded again is not taken for a retry.
+    async fn propose_search(&self, workspace: u64, what: &str, id: &str, op: Op) -> Result<CommandResult, Status> {
         let now = now_ms();
         let cmd = Command {
             version: COMMAND_VERSION,
             workspace,
             epoch: 1,
-            command_id: format!("_search-kind-{}", kind.id()),
+            command_id: format!("_search-{what}-{id}-{}", random_hex(8)),
             issued_ms: now,
             now_ms: now,
             principal: "search".to_string(),
             reads: Vec::new(),
-            ops: vec![Op::SearchKind { kind: json }],
+            ops: vec![op],
         };
         match self.propose(cmd).await? {
             CommandResult::Rejected { code, message } => Err(status(&code, message)),
-            _ => Ok(()),
+            result => Ok(result),
         }
     }
 
@@ -637,6 +649,7 @@ impl NodeCore {
         out += &line("txns_expired_total", m.txns_expired.load(Ordering::Relaxed));
         out += &line("limit_hits_total", m.limit_hits.load(Ordering::Relaxed));
         out += &line("txns_open", self.sessions().len() as u64);
+        out += &line("search_indexes", self.search.len() as u64);
         out += &line("raft_term", rm.current_term);
         out += &line("raft_applied_index", rm.last_applied.map_or(0, |l| l.index));
         out += &line("raft_is_leader", u64::from(rm.current_leader == Some(self.id)));
@@ -950,6 +963,46 @@ impl Driply for ClientService {
             })
             .collect::<Result<_, Status>>()?;
         Ok(Response::new(pb::SearchResponse { hits, more }))
+    }
+
+    async fn prepare_search(
+        &self,
+        request: Request<pb::PrepareSearchRequest>,
+    ) -> Result<Response<pb::PrepareSearchResponse>, Status> {
+        let core = &self.0;
+        let p = core.check(&request, "PrepareSearch", Need::PrepareSearch)?;
+        let r = request.into_inner();
+        for c in &r.collections {
+            client_name("collection", c)?;
+        }
+        let kind =
+            crate::search::Kind::new(r.collections, r.words, r.model, r.dims as usize, r.memories).map_err(core_err)?;
+        let kind_id = kind.id();
+        core.linearize().await?;
+        let known = match core.sm.workspace_db(p.workspace) {
+            Some(db) => crate::search::is_recorded(&db, &kind).map_err(core_err)?,
+            None => false,
+        };
+        if !known {
+            core.record_search_kind(p.workspace, &kind).await?;
+        }
+        Ok(Response::new(pb::PrepareSearchResponse { kind_id, recorded: !known }))
+    }
+
+    async fn drop_search(
+        &self,
+        request: Request<pb::PrepareSearchRequest>,
+    ) -> Result<Response<pb::DropSearchResponse>, Status> {
+        let core = &self.0;
+        let p = core.check(&request, "DropSearch", Need::PrepareSearch)?;
+        let r = request.into_inner();
+        for c in &r.collections {
+            client_name("collection", c)?;
+        }
+        let kind =
+            crate::search::Kind::new(r.collections, r.words, r.model, r.dims as usize, r.memories).map_err(core_err)?;
+        let dropped = core.drop_search_kind(p.workspace, &kind).await?;
+        Ok(Response::new(pb::DropSearchResponse { kind_id: kind.id(), dropped }))
     }
 
     async fn task_get(&self, request: Request<pb::TaskGetRequest>) -> Result<Response<pb::TaskState>, Status> {

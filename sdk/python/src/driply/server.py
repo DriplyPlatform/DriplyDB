@@ -437,6 +437,8 @@ class Server:
             return UnavailableError(message)
         if e.code() in (grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.PERMISSION_DENIED):
             return UnauthorizedError(message)
+        if e.code() == grpc.StatusCode.UNIMPLEMENTED:
+            return InternalError(f"unimplemented: this server does not have that call ({message})")
         return InternalError(message)
 
     def _op(self, op_name: str, **fields: Any) -> Any:
@@ -724,6 +726,39 @@ class Server:
         )
         response = self._call("Search", request)
         return [_hit(h) for h in response.hits], response.more
+
+    def prepare_search(
+        self,
+        collections: Sequence[str],
+        *,
+        words: bool = True,
+        model: str = "",
+        dims: int = 0,
+    ) -> bool:
+        """Have every node build and keep an index for searches of ``collections`` (by
+        words, and by ``dims``-dimensional vectors from ``model`` when given) from now on,
+        so the first search does not build it from every record. Call it before loading.
+        Writers only. True when the kind was new; a workspace records at most 8."""
+        request = self._api.m["PrepareSearchRequest"](
+            collections=list(collections), words=words, model=model, dims=dims
+        )
+        return bool(self._call("PrepareSearch", request).recorded)
+
+    def drop_search(
+        self,
+        collections: Sequence[str],
+        *,
+        words: bool = True,
+        model: str = "",
+        dims: int = 0,
+    ) -> bool:
+        """Stop keeping the index ``prepare_search`` asked for (exactly that kind). Nodes
+        let it go once no search has used it for a minute; a later search records it
+        again. Writers only. True when it was recorded."""
+        request = self._api.m["PrepareSearchRequest"](
+            collections=list(collections), words=words, model=model, dims=dims
+        )
+        return bool(self._call("DropSearch", request).dropped)
 
     def recall(
         self,

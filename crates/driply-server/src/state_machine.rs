@@ -354,6 +354,7 @@ fn run(tx: &mut WriteTxn<'_>, cmd: &Command, now: u64) -> Result<Vec<OpResult>, 
                     OpResult::Version(tx.put(crate::search::KINDS, &id, &Value::Str(kind.clone()))?)
                 }
             }
+            Op::SearchKindDrop { kind_id } => OpResult::Deleted(tx.delete(crate::search::KINDS, kind_id)?),
             Op::TokenIssue { token_id, workspace, role, agents, expires_at_ms, secret_hash } => {
                 if *role == Role::Operator && *workspace != SYSTEM_WORKSPACE {
                     return Err(reject("invalid_input", "an operator token is server-wide; give workspace 0"));

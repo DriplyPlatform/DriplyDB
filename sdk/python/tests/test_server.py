@@ -155,6 +155,21 @@ def test_agents_lease_finish_and_remember(node: dict[str, Any]) -> None:
         assert s.recall("user-7", vector=unit([1, 0, 0, 0]), model="test-4") == []
 
 
+def test_a_search_kind_is_prepared_before_loading(node: dict[str, Any]) -> None:
+    with connect(node, "reader") as s, pytest.raises(UnauthorizedError):
+        s.prepare_search(["prepared"], model="test-4", dims=4)
+    with connect(node, "writer") as s:
+        with pytest.raises(InvalidInputError):
+            s.prepare_search(["prepared"], words=False)
+        assert s.prepare_search(["prepared"], model="test-4", dims=4)
+        assert not s.prepare_search(["prepared"])  # covered by the kind above
+        s.put_document("prepared", "a", "solar panel subsidy", acl=["*"], chunks=[(0, 19, unit([1, 0, 0, 0]))], model="test-4")
+        assert [h.id for h in s.search(["prepared"], text="subsidy")] == ["a"]
+        assert [h.id for h in s.search(["prepared"], vector=unit([1, 0, 0, 0]), model="test-4")] == ["a"]
+        assert s.drop_search(["prepared"], model="test-4", dims=4)
+        assert not s.drop_search(["prepared"], model="test-4", dims=4)
+
+
 def test_the_descriptor_copy_is_shipped_with_the_package() -> None:
     assert (Path(__file__).parents[1] / "src" / "driply" / "server_api.binpb").stat().st_size > 1000
 

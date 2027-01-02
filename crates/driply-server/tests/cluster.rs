@@ -487,6 +487,22 @@ fn nodes<const N: usize>(ids: [u64; N]) -> BTreeMap<u64, openraft::BasicNode> {
 // S1 part 2: encryption at rest, change-feed followers, backups, membership
 // ---------------------------------------------------------------------------
 
+/// A stopped node's file. Another node's call in flight, or a blocking task, can hold
+/// its handle for a moment after the stop; on Windows the file stays locked until that
+/// handle closes (os error 33), so the read is retried for a few seconds.
+fn read_when_closed(p: &std::path::Path) -> Vec<u8> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::read(p) {
+            Ok(bytes) => return bytes,
+            Err(e) if e.raw_os_error() == Some(33) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("{}: {e}", p.display()),
+        }
+    }
+}
+
 /// Every file under `dir` (recursively) with its bytes.
 fn all_files(dir: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut out = Vec::new();
@@ -497,7 +513,7 @@ fn all_files(dir: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
             if p.is_dir() {
                 todo.push(p);
             } else {
-                out.push((p.clone(), std::fs::read(&p).unwrap()));
+                out.push((p.clone(), read_when_closed(&p)));
             }
         }
     }
